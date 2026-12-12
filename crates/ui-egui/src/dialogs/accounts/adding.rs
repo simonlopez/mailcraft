@@ -283,9 +283,7 @@ fn prefer_jmap(f: &mut AccountForm, s: &Session, email: &str) {
 /// A discovered endpoint is only a candidate, not an authenticated server. Manual endpoints
 /// remain usable; a discovered endpoint needs explicit approval for this address and URL.
 fn jmap_approved(f: &AccountForm) -> bool {
-    f.jmap_candidate.as_ref().is_none_or(|(email, url)| {
-        url != f.jmap_url.trim() || (f.jmap_approved && email.eq_ignore_ascii_case(f.email.trim()))
-    })
+    f.jmap_candidate.as_ref().is_none_or(|(email, url)| url != f.jmap_url.trim() || (f.jmap_approved && email.eq_ignore_ascii_case(f.email.trim())))
 }
 
 /// Show the final destination and ask for approval before the first authenticated check.
