@@ -72,6 +72,37 @@ impl SessionCapabilities {
     }
 }
 
+/// A complete bounded read of a collection of JMAP objects. Keep the opaque states
+/// separately: the query state describes membership/order, the get state describes
+/// the objects. An empty collection has no get state until a /get has been made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub query_state: String,
+    pub state: Option<String>,
+    pub objects: Vec<Value>,
+}
+
+fn service_result<'a>(response: &'a [Value], account: &str) -> Result<&'a Value> {
+    let result = response.first().ok_or_else(|| Error::Protocol("missing JMAP service response".into()))?;
+    if result.get("accountId").and_then(Value::as_str) != Some(account) {
+        return Err(Error::Protocol("JMAP service response names another account".into()));
+    }
+    Ok(result)
+}
+
+fn remember_service_state(kept: &mut Option<String>, response: &Value, key: &str) -> Result<()> {
+    let value = response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))?;
+    if let Some(old) = kept {
+        if old != value {
+            return Err(Error::Closed("JMAP collection changed during reading; retry the snapshot".into()));
+        }
+    } else {
+        *kept = Some(value.to_owned());
+    }
+    Ok(())
+}
+
 /// A signed-in JMAP session.
 pub struct Client<H> {
     pub(super) http: H,
@@ -275,6 +306,85 @@ impl<H: Http> Client<H> {
     /// List server-side Sieve scripts for an advertised Sieve account (RFC 9661).
     pub async fn sieve_scripts(&self, account: &str) -> Result<Vec<Value>> {
         self.service_collections("urn:ietf:params:jmap:sieve", account, "SieveScript/get").await
+    }
+
+    /// Fetch actual stored events, not synthetic recurrence instances. Recurrence rules,
+    /// exceptions, time zones and unknown JSCalendar properties remain in the raw objects.
+    pub async fn calendar_events(&self, account: &str) -> Result<ServiceSnapshot> {
+        self.service_snapshot("urn:ietf:params:jmap:calendars", account, "CalendarEvent/query", "CalendarEvent/get").await
+    }
+
+    /// Fetch all visible contact cards, preserving JSContact fields and memberships.
+    pub async fn contact_cards(&self, account: &str) -> Result<ServiceSnapshot> {
+        self.service_snapshot("urn:ietf:params:jmap:contacts", account, "ContactCard/query", "ContactCard/get").await
+    }
+
+    /// Read paginated /query and /get results before publishing any objects to the caller.
+    /// A concurrent change, incomplete response or resource limit returns an error rather
+    /// than a partial snapshot that a cache might mistake for remote deletions.
+    async fn service_snapshot(&self, capability: &str, account: &str, query: &str, get: &str) -> Result<ServiceSnapshot> {
+        const MAX_OBJECTS: usize = 10_000;
+        const MAX_BYTES: usize = 32 << 20;
+        const MAX_PAGES: usize = 512;
+        if self.capabilities.server(CORE).is_none() || self.capabilities.account(account, capability).is_none() {
+            return Err(Error::No("the requested JMAP service is unavailable for this account".into()));
+        }
+        let limit = self.max_get.min(100);
+        let mut objects = Vec::new();
+        let mut seen = HashSet::new();
+        let mut query_state: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut bytes = 0usize;
+        for _ in 0..MAX_PAGES {
+            let position = objects.len();
+            let response = self
+                .call(&[CORE, capability], vec![(query, json!({"accountId": account, "position": position, "limit": limit}))])
+                .await?;
+            let result = service_result(&response, account)?;
+            if result.get("position").and_then(Value::as_u64) != u64::try_from(position).ok() {
+                return Err(Error::Protocol("JMAP query returned an unexpected position".into()));
+            }
+            remember_service_state(&mut query_state, result, "queryState")?;
+            let ids = result.get("ids").and_then(Value::as_array).ok_or_else(|| Error::Protocol("missing JMAP query ids".into()))?;
+            if ids.is_empty() {
+                return Ok(ServiceSnapshot { query_state: query_state.unwrap_or_default(), state, objects });
+            }
+            if ids.len() > limit || position.saturating_add(ids.len()) > MAX_OBJECTS {
+                return Err(Error::Protocol("JMAP collaboration snapshot exceeds its object limit".into()));
+            }
+            let mut requested = HashSet::new();
+            for id in ids {
+                let id = id.as_str().filter(|id| !id.is_empty()).ok_or_else(|| Error::Protocol("invalid JMAP query id".into()))?;
+                if !seen.insert(id.to_owned()) || !requested.insert(id) {
+                    return Err(Error::Protocol("duplicate JMAP query id".into()));
+                }
+            }
+            let response = self.call(&[CORE, capability], vec![(get, json!({"accountId": account, "ids": ids}))]).await?;
+            let result = service_result(&response, account)?;
+            remember_service_state(&mut state, result, "state")?;
+            if !result.get("notFound").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                return Err(Error::Protocol("JMAP objects disappeared while reading the collection".into()));
+            }
+            let list = result.get("list").and_then(Value::as_array).ok_or_else(|| Error::Protocol("missing JMAP object list".into()))?;
+            for object in list {
+                let id = object.get("id").and_then(Value::as_str).ok_or_else(|| Error::Protocol("missing JMAP object id".into()))?;
+                if !requested.remove(id) {
+                    return Err(Error::Protocol("unexpected or duplicate JMAP object id".into()));
+                }
+                let size = serde_json::to_vec(object).map_err(|e| Error::Protocol(e.to_string()))?.len();
+                bytes = bytes.saturating_add(size);
+                if bytes > MAX_BYTES {
+                    return Err(Error::Protocol("JMAP collaboration snapshot exceeds its byte limit".into()));
+                }
+                objects.push(object.clone());
+            }
+            if !requested.is_empty() {
+                return Err(Error::Protocol("JMAP object list is incomplete".into()));
+            }
+            // Do not assume a short page means the end: the server may apply a smaller
+            // limit. Query again until an empty page confirms the same query state.
+        }
+        Err(Error::Protocol("too many JMAP collaboration query pages".into()))
     }
 
     async fn mail(&self, calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
