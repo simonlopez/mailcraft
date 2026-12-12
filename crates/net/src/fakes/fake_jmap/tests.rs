@@ -467,3 +467,49 @@ fn a_refusal_left_unseen_fails_the_test() {
     let server = serve(Data::default());
     assert_eq!(status_of(&server, "/events/?types=Email&closeafter=no&ping=1"), 400);
 }
+
+#[test]
+fn jmap_worker_reads_sieve_script_metadata_without_changing_filters() {
+    let scripts = vec![json!({"id": "S1", "name": "managed", "blobId": "B1", "isActive": true})];
+    let mut d = Data { sieve_scripts: Some(scripts), ..Default::default() };
+    d.mailbox("Inbox", None, Some("inbox"));
+    let server = serve(d);
+    let dir = crate::data_files::scratch::scratch("jmap-sieve-preview");
+    let store = Store::open(&dir).unwrap();
+    crate::fakes::fake_dav::looked_for_today(&store, "a1");
+    let mut pool = crate::worker::Pool::new(store, Arc::new(crate::worker::MemoryCredentials::default()));
+    pool.submit(Job::Start { account: account("a1", &server.base), password: Some(Secret(PASSWORD.into())) });
+    until(&pool, "online", |e| matches!(e, Event::Status { status: SyncStatus::Online { .. }, .. }));
+    pool.submit(Job::GetServerRules { account: "a1".into() });
+    let seen = until(&pool, "Sieve scripts", |e| matches!(e, Event::ServerRules { .. }));
+    let Some(Event::ServerRules { rules: Some(rules), error: None, .. }) = seen.last() else { panic!("{seen:?}") };
+    let scripts = rules.sieve_scripts.as_ref().unwrap();
+    assert_eq!(scripts[0].name.as_deref(), Some("managed"));
+    assert!(scripts[0].is_active && rules.rules.is_empty());
+    pool.submit(Job::SetServerRules { account: "a1".into(), ops: Vec::new(), drop_outlook_list: false, keywords: Vec::new() });
+    let seen = until(&pool, "refused change", |e| matches!(e, Event::ServerRules { .. }));
+    assert!(matches!(seen.last(), Some(Event::ServerRules { error: Some(_), .. })));
+    assert!(!server.data.lock().unwrap().calls.iter().any(|c| c == "SieveScript/set"));
+    drop(pool);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jmap_worker_does_not_request_sieve_without_the_capability() {
+    let mut d = Data::default();
+    d.mailbox("Inbox", None, Some("inbox"));
+    let server = serve(d);
+    let dir = crate::data_files::scratch::scratch("jmap-no-sieve");
+    let store = Store::open(&dir).unwrap();
+    crate::fakes::fake_dav::looked_for_today(&store, "a1");
+    let mut pool = crate::worker::Pool::new(store, Arc::new(crate::worker::MemoryCredentials::default()));
+    pool.submit(Job::Start { account: account("a1", &server.base), password: Some(Secret(PASSWORD.into())) });
+    until(&pool, "online", |e| matches!(e, Event::Status { status: SyncStatus::Online { .. }, .. }));
+    pool.submit(Job::GetServerRules { account: "a1".into() });
+    let seen = until(&pool, "Sieve not offered", |e| matches!(e, Event::ServerRules { .. }));
+    let Some(Event::ServerRules { rules: None, error: Some(error), .. }) = seen.last() else { panic!("{seen:?}") };
+    assert_eq!(error, mailcraft_model::organize::NO_JMAP_SERVER_RULES);
+    assert!(!server.data.lock().unwrap().calls.iter().any(|c| c.starts_with("SieveScript/")));
+    drop(pool);
+    let _ = std::fs::remove_dir_all(&dir);
+}

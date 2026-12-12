@@ -52,6 +52,7 @@ pub(super) fn forget_asked(ui: &Ui, s: &Session) {
 pub(super) fn sections(ui: &mut Ui, s: &Session, t: &Tokens, acts: &mut Vec<Action>) {
     for account in s.server_rule_accounts() {
         let email = s.account(&account).map(|a| a.config.email.clone()).unwrap_or_default();
+        let jmap = s.account(&account).is_some_and(|a| a.config.jmap.is_some());
         let state = s.server_rules(&account);
         ui.add_space(12.0);
         // New rule on the server by the heading, in sight before the rules (issue #214: it was
@@ -59,13 +60,17 @@ pub(super) fn sections(ui: &mut Ui, s: &Session, t: &Tokens, acts: &mut Vec<Acti
         let mut new = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(tf!("On the server: {account}", account = email)).strong());
-            if matches!(state, ServerRulesState::Loaded { .. }) {
+            if !jmap && matches!(state, ServerRulesState::Loaded { rules, .. } if rules.sieve_scripts.is_none()) {
                 ui.with_layout(crate::bidi::row_from_end(egui::Align::Center), |ui| {
                     new = ui.button(tl!("New rule on the server…")).clicked();
                 });
             }
         });
-        ui.label(RichText::new(tl!("The server runs these on new mail, even while MailCraft is closed.")).color(t.dim).small());
+        if jmap {
+            ui.label(RichText::new(format!("Sieve · {}", tl!("read-only"))).color(t.dim).small());
+        } else {
+            ui.label(RichText::new(tl!("The server runs these on new mail, even while MailCraft is closed.")).color(t.dim).small());
+        }
         ui.add_space(4.0);
         match state {
             ServerRulesState::Unknown => acts.push(Action::Run("rules.server", json!({"account": account}))),
@@ -87,7 +92,19 @@ pub(super) fn sections(ui: &mut Ui, s: &Session, t: &Tokens, acts: &mut Vec<Acti
                 if let Some(e) = error {
                     crate::dialogs::field_error(ui, t, e);
                 }
-                loaded(ui, s, t, &account, rules, new.then_some(Change::New), acts);
+                if let Some(scripts) = &rules.sieve_scripts {
+                    if scripts.is_empty() {
+                        ui.label(tl!("None"));
+                    }
+                    for script in scripts {
+                        ui.horizontal(|ui| {
+                            ui.label(tl!(if script.is_active { "On" } else { "Off" }));
+                            ui.add(egui::Label::new(script.name.as_deref().unwrap_or(&script.id)).truncate());
+                        });
+                    }
+                } else {
+                    loaded(ui, s, t, &account, rules, new.then_some(Change::New), acts);
+                }
             }
         }
     }
