@@ -221,10 +221,7 @@ fn sieve_edits_only_the_reviewed_inactive_script() {
     );
     let script = personal_script();
     for edit in [SieveEdit::Rename("Renamed".into()), SieveEdit::ReplaceBlob("B3".into()), SieveEdit::Destroy] {
-        assert_eq!(
-            block_on(c.edit_sieve("P", "s0", &script, edit)).unwrap(),
-            MutationOutcome::Applied { new_state: "s1".into(), id: "S2".into() }
-        );
+        assert_eq!(block_on(c.edit_sieve("P", "s0", &script, edit)).unwrap(), MutationOutcome::Applied { new_state: "s1".into(), id: "S2".into() });
     }
     let requests = c.http().1.borrow();
     let args = [
