@@ -1081,10 +1081,7 @@ fn sieve_creation_respects_negotiated_name_and_count_limits() {
     let mut session: Value = serde_json::from_slice(&collaboration_session(CAP, 2).body).unwrap();
     session["accounts"]["P"]["isReadOnly"] = json!(false);
     session["accounts"]["P"]["accountCapabilities"][CAP] = json!({"maxSizeScriptName":512,"maxNumberScripts":1});
-    let http = ServiceHttp(
-        vec![Response { status: 200, body: session.to_string().into_bytes() }, sieve_listing_reply()].into(),
-        Default::default(),
-    );
+    let http = ServiceHttp(vec![Response { status: 200, body: session.to_string().into_bytes() }, sieve_listing_reply()].into(), Default::default());
     let c = block_on(Client::connect(http, "mail.example.org", "me", "pw", false)).unwrap();
     assert!(matches!(block_on(c.create_sieve("P", "s0", &"é".repeat(257), "B2")), Err(Error::Bad(_))));
     assert!(matches!(block_on(c.create_sieve("P", "s0", "Personal", "B2")), Err(Error::No(message)) if message.contains("overQuota")));
