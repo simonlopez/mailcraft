@@ -180,6 +180,24 @@ pub fn send(req: &Request) -> Result<Response> {
     send_to(req, false)
 }
 
+/// JMAP requests carrying credentials must not follow a redirect to a different origin.
+/// Discovery follows redirects without credentials and gives the user the final Session URL;
+/// a subsequent origin change needs a new, explicit choice rather than forwarding a secret.
+pub(crate) fn send_jmap(req: &Request) -> Result<Response> {
+    follow_jmap(req, |req, url| exchange(&mut connect(url, false)?, req, url))
+}
+
+fn follow_jmap(req: &Request, mut once: impl FnMut(&Request, &Url) -> Result<Response>) -> Result<Response> {
+    let origin = Url::parse(&req.url)?.origin();
+    let authenticated = req.headers.iter().any(|(name, _)| secret_header(name));
+    follow(req, |req, url| {
+        if authenticated && url.origin() != origin {
+            return Err(NetError::Refused("the JMAP server redirected to another origin; check the Session URL".into()));
+        }
+        once(req, url)
+    })
+}
+
 /// GET from the internet only ([`stream::tcp_public`]), every redirect included: what a message
 /// asks for (its pictures) never reaches this computer or its network.
 pub fn get_public(url: &str, max: usize) -> Result<Response> {
