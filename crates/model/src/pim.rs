@@ -430,6 +430,77 @@ pub struct HeldInvite {
     pub from: String,
 }
 
+/// A read-only JMAP preview, independently complete for each supplied service.
+/// None means that service was not read; Some(empty) means it was read and is empty.
+/// Only namespaced JMAP entries may be replaced by this result, never DAV or local data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapPreview {
+    pub calendars: Option<(Vec<CalendarInfo>, Vec<StoredEvent>)>,
+    pub contacts: Option<(Vec<BookInfo>, Vec<StoredCard>)>,
+}
+
+pub fn is_jmap_collection(id: &str) -> bool {
+    id.starts_with("jmap:")
+}
+
+impl Pim {
+    /// Keep a writable DAV backend in preference to a read-only JMAP preview. A
+    /// cached remote collection or pending remote work also prevents switching.
+    pub fn jmap_calendar_preview_allowed(&self) -> bool {
+        !self.caldav_home.as_deref().is_some_and(|h| !h.is_empty())
+            && !self.calendars.iter().any(|c| is_server_calendar(&c.id) && !is_jmap_collection(&c.id))
+            && self.task_lists.is_empty()
+            && !self.events.iter().any(|e| e.dirty && e.calendar != LOCAL)
+            && !self.deleted.iter().any(|e| e.calendar != LOCAL && !is_jmap_collection(&e.calendar))
+            && self.notices.is_empty()
+    }
+
+    pub fn jmap_contact_preview_allowed(&self) -> bool {
+        !self.carddav_home.as_deref().is_some_and(|h| !h.is_empty())
+            && !self.books.iter().any(|b| b.id != LOCAL && !is_jmap_collection(&b.id))
+            && !self.cards.iter().any(|c| c.dirty && c.book != LOCAL)
+    }
+
+    /// Merge independently complete service previews. Preserve local edits and DAV
+    /// collections, and keep a writable local default. Preview IDs are never DAV URLs.
+    pub fn merge_jmap_preview(&mut self, preview: &JmapPreview) {
+        use std::collections::HashSet;
+        if self.jmap_calendar_preview_allowed() && let Some((calendars, events)) = &preview.calendars {
+            let ids: HashSet<_> = calendars.iter().filter(|c| is_jmap_collection(&c.id) && c.read_only).map(|c| c.id.as_str()).collect();
+            // The preview may not overwrite a local appointment or a dirty cached copy.
+            let retained: HashSet<_> = self.events.iter().filter(|e| !is_jmap_collection(&e.calendar) || e.dirty)
+                .map(|e| (e.event.uid.clone(), e.event.recurrence_id)).collect();
+            let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
+            self.calendars.retain(|c| !is_jmap_collection(&c.id));
+            self.events.retain(|e| !is_jmap_collection(&e.calendar) || e.dirty);
+            self.calendars.extend(calendars.iter().filter(|c| ids.contains(c.id.as_str())).cloned());
+            self.events.extend(events.iter().filter(|e| {
+                ids.contains(e.calendar.as_str()) && is_jmap_collection(&e.href) && !e.dirty
+                    && !deleted.contains(e.href.as_str()) && !retained.contains(&(e.event.uid.clone(), e.event.recurrence_id))
+            }).cloned());
+            if !self.calendars.iter().any(|c| c.id == LOCAL) {
+                self.calendars.insert(0, CalendarInfo::local());
+            }
+        }
+        if self.jmap_contact_preview_allowed() && let Some((books, cards)) = &preview.contacts {
+            let ids: HashSet<_> = books.iter().filter(|b| is_jmap_collection(&b.id) && b.read_only).map(|b| b.id.as_str()).collect();
+            let retained: HashSet<_> = self.cards.iter().filter(|c| !is_jmap_collection(&c.book) || c.dirty)
+                .map(|c| c.card.uid.clone()).collect();
+            let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
+            self.books.retain(|b| !is_jmap_collection(&b.id));
+            self.cards.retain(|c| !is_jmap_collection(&c.book) || c.dirty);
+            self.books.extend(books.iter().filter(|b| ids.contains(b.id.as_str())).cloned());
+            self.cards.extend(cards.iter().filter(|c| {
+                ids.contains(c.book.as_str()) && is_jmap_collection(&c.href) && !c.dirty
+                    && !deleted.contains(c.href.as_str()) && !retained.contains(&c.card.uid)
+            }).cloned());
+            if !self.books.iter().any(|b| b.id == LOCAL) {
+                self.books.insert(0, BookInfo::local());
+            }
+        }
+    }
+}
+
 /// What a CalDAV / CardDAV sync found, for the engine to merge into its [`Pim`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DavSync {
@@ -531,6 +602,9 @@ pub struct DavSync {
     /// the last of the syncs since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homes_kept: bool,
+    /// Optional read-only collaboration result, merged independently of DAV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jmap_preview: Option<Box<JmapPreview>>,
 }
 
 impl Pim {
@@ -749,3 +823,6 @@ mod default_calendar_tests;
 mod shared_uid_tests;
 #[cfg(test)]
 mod web_calendar_tests;
+
+#[cfg(test)]
+mod jmap_preview_tests;
