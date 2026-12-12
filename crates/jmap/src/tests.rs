@@ -732,3 +732,34 @@ fn queued_text_edit_can_reconcile_a_lost_set_response_without_replaying() {
     assert_eq!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().unwrap().status,None);
     assert_eq!(c.http().1.borrow().len(),2,"only Session and /get, no repeated /set");
 }
+
+#[test]
+fn session_endpoints_must_use_the_approved_origin() {
+    let session = json!({
+        "capabilities": {(CORE): {}, (MAIL): {}},
+        "primaryAccounts": {(MAIL): "A1"},
+        "apiUrl": "/api/",
+        "downloadUrl": "/d/{accountId}/{blobId}",
+        "uploadUrl": "/u/{accountId}/",
+        "eventSourceUrl": "/events?types={types}",
+    });
+    let connect = |v: &Value| {
+        block_on(Client::connect(
+            Canned(vec![Response { status: 200, body: v.to_string().into_bytes() }].into()),
+            "https://mail.example.org/session", "me", "pw", false,
+        ))
+    };
+    for key in ["apiUrl", "downloadUrl", "uploadUrl"] {
+        for address in ["https://other.example/path", "//other.example/path", "https://mail.example.org:8443/path", "http://mail.example.org/path"] {
+            let mut changed = session.clone();
+            changed[key] = json!(address);
+            assert!(matches!(connect(&changed), Err(Error::Tls(_))), "{key}: {address}");
+        }
+    }
+    let mut changed = session.clone();
+    changed["eventSourceUrl"] = json!("https://other.example/events");
+    assert_eq!(connect(&changed).unwrap().events_url(), None);
+    changed["apiUrl"] = json!("https://MAIL.example.org:443/api/");
+    assert_eq!(connect(&changed).unwrap().api, "https://mail.example.org/api/");
+    assert!(connect(&session).unwrap().events_url().is_some());
+}
