@@ -247,6 +247,36 @@ impl<H: Http> Client<H> {
         Ok(out)
     }
 
+    /// Read collections for a negotiated service. The account must explicitly advertise
+    /// the capability. No implicit reuse of the mail account, and no write operations.
+    async fn service_collections(&self, capability: &str, account: &str, method: &str) -> Result<Vec<Value>> {
+        if self.capabilities.server(CORE).is_none() || self.capabilities.account(account, capability).is_none() {
+            return Err(Error::No("the requested JMAP service is unavailable for this account".into()));
+        }
+        let response = self.call(&[CORE, capability], vec![(method, json!({"accountId": account, "ids": null}))]).await?;
+        let result = response.first().ok_or_else(|| Error::Protocol("missing JMAP collection response".into()))?;
+        if result.get("accountId").and_then(Value::as_str) != Some(account) {
+            return Err(Error::Protocol("JMAP collection response names another account".into()));
+        }
+        result.get("list").and_then(Value::as_array).cloned().ok_or_else(|| Error::Protocol("missing JMAP collection list".into()))
+    }
+
+    /// List calendars for a particular advertised calendar account (including read-only shares).
+    /// Raw objects preserve draft-dependent properties until the PIM mapping is implemented.
+    pub async fn calendars(&self, account: &str) -> Result<Vec<Value>> {
+        self.service_collections("urn:ietf:params:jmap:calendars", account, "Calendar/get").await
+    }
+
+    /// List address books for an advertised contacts account (RFC 9610).
+    pub async fn address_books(&self, account: &str) -> Result<Vec<Value>> {
+        self.service_collections("urn:ietf:params:jmap:contacts", account, "AddressBook/get").await
+    }
+
+    /// List server-side Sieve scripts for an advertised Sieve account (RFC 9661).
+    pub async fn sieve_scripts(&self, account: &str) -> Result<Vec<Value>> {
+        self.service_collections("urn:ietf:params:jmap:sieve", account, "SieveScript/get").await
+    }
+
     async fn mail(&self, calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
         self.call(&[CORE, MAIL], calls).await
     }
