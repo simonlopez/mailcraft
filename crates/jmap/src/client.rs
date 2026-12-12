@@ -4,6 +4,74 @@
 
 use super::*;
 
+/// Capability and account information from the authenticated Session (RFC 8620 §2).
+/// Retain extension values verbatim so standard and vendor-specific services can read their
+/// limits. A server-wide capability alone never grants access to an individual account.
+#[derive(Clone, Debug)]
+pub struct SessionCapabilities {
+    server: Map<String, Value>,
+    accounts: Map<String, Value>,
+    primary: Map<String, Value>,
+    // Older fixtures/servers did not include accounts. Only the existing mail transport
+    // can use the legacy primary-account fallback; new services must have explicit rights.
+    has_accounts: bool,
+}
+
+impl SessionCapabilities {
+    fn from_session(session: &Value) -> Self {
+        let map = |name| session.get(name).and_then(Value::as_object).cloned().unwrap_or_default();
+        Self {
+            server: map("capabilities"),
+            accounts: map("accounts"),
+            primary: map("primaryAccounts"),
+            has_accounts: session.get("accounts").is_some(),
+        }
+    }
+
+    /// The advertised server-wide settings for a capability, if they are an object.
+    pub fn server(&self, capability: &str) -> Option<&Map<String, Value>> {
+        self.server.get(capability)?.as_object()
+    }
+
+    /// All server-wide capability names, including extensions unknown to MailCraft.
+    pub fn advertised(&self) -> impl Iterator<Item = &str> {
+        self.server.iter().filter(|(_, value)| value.is_object()).map(|(name, _)| name.as_str())
+    }
+
+    /// Account-level settings, only when both the server and the account offer the capability.
+    pub fn account(&self, id: &str, capability: &str) -> Option<&Map<String, Value>> {
+        self.server(capability)?;
+        self.accounts.get(id)?.get("accountCapabilities")?.get(capability)?.as_object()
+    }
+
+    /// The account advertised as primary for this service, verified against its capabilities.
+    /// No implicit fallback to the mail account: calendars/contacts may have different IDs.
+    pub fn primary(&self, capability: &str) -> Option<&str> {
+        let id = self.primary.get(capability)?.as_str().filter(|id| !id.is_empty())?;
+        self.account(id, capability)?;
+        Some(id)
+    }
+
+    /// Accounts that explicitly offer this service (including shared accounts).
+    pub fn accounts_for<'a>(&'a self, capability: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.accounts.keys().filter(move |id| self.account(id, capability).is_some()).map(String::as_str)
+    }
+
+    /// True for read-only accounts; absent/malformed permission information is unknown,
+    /// not permission to write.
+    pub fn is_read_only(&self, id: &str) -> Option<bool> {
+        self.accounts.get(id)?.get("isReadOnly")?.as_bool()
+    }
+
+    fn legacy_mail_capability(&self, id: &str, capability: &str) -> bool {
+        if self.has_accounts {
+            self.account(id, capability).is_some()
+        } else {
+            self.server(capability).is_some()
+        }
+    }
+}
+
 /// A signed-in JMAP session.
 pub struct Client<H> {
     pub(super) http: H,
@@ -21,6 +89,7 @@ pub struct Client<H> {
     pub(super) quota: bool,
     pub(super) vacation: bool,
     pub(super) max_get: usize,
+    capabilities: SessionCapabilities,
 }
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -77,15 +146,17 @@ impl<H: Http> Client<H> {
         let resp = http.send(Request::get(&session, 1 << 20).authorized(&auth).header("Accept", "application/json")).await?;
         check(&resp)?;
         let v = json_body(&resp)?;
-        let caps = v.get("capabilities").cloned().unwrap_or(Value::Null);
-        if caps.get(MAIL).is_none() {
+        let capabilities = SessionCapabilities::from_session(&v);
+        if capabilities.server(MAIL).is_none() {
             return Err(Error::Protocol("this JMAP server doesn't offer mail".into()));
         }
-        let account = v
-            .get("primaryAccounts")
-            .and_then(|p| p.get(MAIL))
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Protocol("no mail account in the JMAP session".into()))?;
+        let account = if capabilities.has_accounts {
+            capabilities.primary(MAIL)
+        } else {
+            // Preserve the established mail-only path for older incomplete Session responses.
+            capabilities.primary.get(MAIL).and_then(Value::as_str).filter(|id| !id.is_empty())
+        }
+        .ok_or_else(|| Error::Protocol("no usable primary mail account in the JMAP session".into()))?;
         let base = Url::parse(&session)?;
         let resolve = |key: &str| -> Result<String> {
             let u = base.join(str_at(&v, key)?)?;
@@ -95,7 +166,7 @@ impl<H: Http> Client<H> {
             }
             Ok(u.full())
         };
-        let max_get = caps.get(CORE).and_then(|c| c.get("maxObjectsInGet")).and_then(Value::as_u64).unwrap_or(500);
+        let max_get = capabilities.server(CORE).and_then(|c| c.get("maxObjectsInGet")).and_then(Value::as_u64).unwrap_or(500);
         Ok(Client {
             api: resolve("apiUrl")?,
             // Templates keep their braces: resolve only the part before them.
@@ -103,14 +174,20 @@ impl<H: Http> Client<H> {
             upload: template_url(&base, str_at(&v, "uploadUrl")?)?,
             events: v.get("eventSourceUrl").and_then(Value::as_str).and_then(|t| template_url(&base, t).ok()),
             account: account.to_string(),
-            submission: caps.get(SUBMISSION).is_some(),
-            quota: caps.get(QUOTA).is_some(),
-            vacation: caps.get(VACATION).is_some(),
+            submission: capabilities.legacy_mail_capability(account, SUBMISSION),
+            quota: capabilities.legacy_mail_capability(account, QUOTA),
+            vacation: capabilities.legacy_mail_capability(account, VACATION),
             max_get: usize::try_from(max_get).unwrap_or(500).clamp(1, 1000),
             username: v.get("username").and_then(Value::as_str).map(|u| u.chars().take(320).collect()).unwrap_or_default(),
             auth,
             http,
+            capabilities,
         })
+    }
+
+    /// Service discovery information for this authenticated session. It contains no credentials.
+    pub fn capabilities(&self) -> &SessionCapabilities {
+        &self.capabilities
     }
 
     /// The `Authorization` header value every request carries (empty: none).
