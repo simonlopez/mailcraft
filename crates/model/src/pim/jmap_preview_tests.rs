@@ -87,3 +87,41 @@ fn empty_success_removes_stale_preview_and_keeps_writable_defaults() {
     assert_eq!(p.calendars, vec![CalendarInfo::local()]);
     assert_eq!(p.books, vec![BookInfo::local()]);
 }
+
+
+#[test]
+fn raw_preview_persists_state_with_objects_and_rejects_wrong_scope() {
+    let c = "jmap:a/calendar/c";
+    let b = "jmap:a/book/b";
+    let mut p = Pim::default();
+    let preview = JmapPreview {
+        calendars: Some((vec![calendar(c)], vec![event(c, "event")])),
+        contacts: Some((vec![book(b)], vec![card(b, "contact")])),
+    };
+    let endpoint = "https://mail.example.org/jmap";
+    let source = |state: &str| JmapRawService {
+        endpoint: endpoint.into(), login: "me".into(), principal: "me".into(),
+        account: "a".into(), state: state.into(),
+        objects: std::collections::BTreeMap::from([("e".into(), serde_json::json!({"id":"e","extension":{"unknown":true}}))]),
+    };
+    let raw = JmapRawPim { calendars: Some(source("calendar-1")), contacts: Some(source("contact-1")) };
+    p.merge_jmap_raw_preview(&preview, &raw, endpoint, "me");
+    assert_eq!(p.jmap_raw, raw);
+    let restored: Pim = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    assert_eq!(restored, p);
+    let mut p = restored;
+    let before = p.clone();
+    p.merge_jmap_raw_preview(&preview, &raw, "https://other.example.org/jmap", "me");
+    assert_eq!(p, before);
+    p.merge_jmap_raw_preview(&preview, &raw, endpoint, "other");
+    assert_eq!(p, before);
+    // A contacts-only refresh leaves the previous calendar state unchanged.
+    let contact_only = JmapPreview { calendars: None, contacts: Some((vec![book(b)], vec![card(b, "new-contact")])) };
+    p.merge_jmap_raw_preview(&contact_only, &JmapRawPim { calendars: None, contacts: Some(source("contact-2")) }, endpoint, "me");
+    assert_eq!(p.jmap_raw.calendars.as_ref().unwrap().state, "calendar-1");
+    assert_eq!(p.jmap_raw.contacts.as_ref().unwrap().state, "contact-2");
+    assert!(p.cards.iter().any(|c| c.card.uid == "new-contact"));
+    // A server change invalidates both raw snapshots.
+    p.leave_server();
+    assert!(p.jmap_raw.is_empty());
+}
