@@ -297,3 +297,79 @@ fn incomplete_session_does_not_grant_new_services() {
     assert_eq!(client.capabilities().primary("urn:ietf:params:jmap:contacts"), None);
     assert!(matches!(block_on(client.address_books("M")), Err(Error::No(_))));
 }
+
+
+fn collaboration_session(capability: &str, max_get: u32) -> Response {
+    let v = json!({
+        "capabilities": {(CORE): {"maxObjectsInGet": max_get}, (MAIL): {}, (capability): {}},
+        "accounts": {
+            "M": {"accountCapabilities": {(MAIL): {}}, "isReadOnly": false},
+            "P": {"accountCapabilities": {(capability): {}}, "isReadOnly": true}
+        },
+        "primaryAccounts": {(MAIL): "M", (capability): "P"},
+        "apiUrl": "/api/", "downloadUrl": "/d/{accountId}/{blobId}", "uploadUrl": "/u/{accountId}/"
+    });
+    Response { status: 200, body: v.to_string().into_bytes() }
+}
+
+fn collaboration_reply(method: &str, arguments: Value) -> Response {
+    let v = json!({"methodResponses": [[method, arguments, "c0"]]});
+    Response { status: 200, body: v.to_string().into_bytes() }
+}
+
+#[test]
+fn collaboration_snapshot_reads_short_pages_and_keeps_raw_properties() {
+    for (capability, query, get, calendar) in [
+        ("urn:ietf:params:jmap:calendars", "CalendarEvent/query", "CalendarEvent/get", true),
+        ("urn:ietf:params:jmap:contacts", "ContactCard/query", "ContactCard/get", false),
+    ] {
+        let q = |position, ids: Value| collaboration_reply(query, json!({"accountId": "P", "queryState": "q1", "position": position, "ids": ids}));
+        let g = |id: &str| collaboration_reply(get, json!({"accountId": "P", "state": "s1", "notFound": [], "list": [{"id": id, "unknownExtension": {"kept": true}}]}));
+        let http = Canned(vec![collaboration_session(capability, 2), q(0, json!(["one"])), g("one"), q(1, json!(["two"])), g("two"), q(2, json!([]))].into());
+        let client = block_on(Client::connect(http, "mail.example.org", "me", "pw", false)).unwrap();
+        let snapshot = if calendar { block_on(client.calendar_events("P")) } else { block_on(client.contact_cards("P")) }.unwrap();
+        assert_eq!(snapshot.query_state, "q1");
+        assert_eq!(snapshot.state.as_deref(), Some("s1"));
+        assert_eq!(snapshot.objects.len(), 2);
+        assert_eq!(snapshot.objects[0]["id"], "one");
+        assert_eq!(snapshot.objects[1]["unknownExtension"]["kept"], true);
+        assert!(client.http().0.borrow().is_empty());
+    }
+}
+
+#[test]
+fn collaboration_snapshot_rejects_partial_or_changing_results() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let query = |position, state: &str, ids: Value| collaboration_reply("ContactCard/query", json!({
+        "accountId": "P", "queryState": state, "position": position, "ids": ids
+    }));
+    let get = |state: &str, list: Value, missing: Value| collaboration_reply("ContactCard/get", json!({
+        "accountId": "P", "state": state, "list": list, "notFound": missing
+    }));
+    let start = || query(0, "q1", json!(["one"]));
+    let first = || get("s1", json!([{"id": "one"}]), json!([]));
+    let cases = [
+        vec![start(), get("s1", json!([]), json!(["one"]))],
+        vec![start(), get("s1", json!([]), json!([]))],
+        vec![start(), get("s1", json!([{"id": "another"}]), json!([]))],
+        vec![start(), first(), query(1, "q1", json!(["one"]))],
+        vec![start(), first(), query(1, "q2", json!([]))],
+        vec![start(), first(), query(1, "q1", json!(["two"])), get("s2", json!([{"id": "two"}]), json!([]))],
+        vec![query(1, "q1", json!([]))],
+    ];
+    for replies in cases {
+        let mut responses = vec![collaboration_session(CAP, 2)];
+        responses.extend(replies);
+        let client = block_on(Client::connect(Canned(responses.into()), "mail.example.org", "me", "pw", false)).unwrap();
+        assert!(matches!(block_on(client.contact_cards("P")), Err(Error::Protocol(_) | Error::Closed(_))));
+        assert!(client.http().0.borrow().is_empty());
+    }
+    let client = block_on(Client::connect(
+        Canned(vec![collaboration_session(CAP, 2), query(0, "q1", json!([]))].into()),
+        "mail.example.org", "me", "pw", false,
+    )).unwrap();
+    let empty = block_on(client.contact_cards("P")).unwrap();
+    assert!(empty.objects.is_empty());
+    assert_eq!(empty.state, None);
+    assert_eq!(empty.query_state, "q1");
+}
