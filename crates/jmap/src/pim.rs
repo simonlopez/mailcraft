@@ -326,11 +326,21 @@ pub async fn read_calendar_preview<H: crate::Http>(
     account: &str,
     floating_zone: Zone,
 ) -> Result<(Vec<CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)> {
-    use std::collections::HashSet;
     let calendars = client.calendars(account).await?;
+    let snapshot = client.calendar_events(account).await?;
+    project_calendar_preview(account, floating_zone, &calendars, &snapshot.objects)
+}
+
+pub fn project_calendar_preview<'a>(
+    account: &str,
+    floating_zone: Zone,
+    calendars: &[Value],
+    objects: impl IntoIterator<Item = &'a Value>,
+) -> Result<(Vec<CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)> {
+    use std::collections::HashSet;
     let mut ids = HashSet::new();
     let mut infos = Vec::new();
-    for value in &calendars {
+    for value in calendars {
         let id = required(value, "id")?;
         if !ids.insert(id) {
             return Err(invalid("duplicate JMAP calendar id"));
@@ -339,10 +349,9 @@ pub async fn read_calendar_preview<H: crate::Http>(
         info.color = u8::try_from(infos.len() % 8).unwrap_or_default();
         infos.push(info);
     }
-    let snapshot = client.calendar_events(account).await?;
     let mut events = Vec::new();
     let mut uids = HashSet::new();
-    for value in &snapshot.objects {
+    for value in objects {
         let p = calendar_event(value, floating_zone)?;
         if p.collections.iter().any(|id| !ids.contains(id.as_str())) || !uids.insert(p.model.uid.clone()) {
             return Err(invalid("JMAP calendar preview has an unknown collection or duplicate event UID"));
@@ -366,20 +375,28 @@ pub async fn read_contact_preview<H: crate::Http>(
     client: &crate::Client<H>,
     account: &str,
 ) -> Result<(Vec<BookInfo>, Vec<mailcraft_model::pim::StoredCard>)> {
-    use std::collections::HashSet;
     let books = client.address_books(account).await?;
+    let snapshot = client.contact_cards(account).await?;
+    project_contact_preview(account, &books, &snapshot.objects)
+}
+
+pub fn project_contact_preview<'a>(
+    account: &str,
+    books: &[Value],
+    objects: impl IntoIterator<Item = &'a Value>,
+) -> Result<(Vec<BookInfo>, Vec<mailcraft_model::pim::StoredCard>)> {
+    use std::collections::HashSet;
     let mut ids = HashSet::new();
     let mut infos = Vec::new();
-    for value in &books {
+    for value in books {
         if !ids.insert(required(value, "id")?) {
             return Err(invalid("duplicate JMAP address book id"));
         }
         infos.push(book_info(account, value)?);
     }
-    let snapshot = client.contact_cards(account).await?;
     let mut cards = Vec::new();
     let mut uids = HashSet::new();
-    for value in &snapshot.objects {
+    for value in objects {
         let p = contact_card(value)?;
         if p.collections.iter().any(|id| !ids.contains(id.as_str())) || !uids.insert(p.model.uid.clone()) {
             return Err(invalid("JMAP contacts preview has an unknown collection or duplicate contact UID"));
