@@ -705,11 +705,11 @@ impl Session {
             return Ok(serde_json::json!({"queued":false}));
         }
         let Some(store) = &self.store else {
-            p.jmap_edits.pop();
+            let _ = p.jmap_edits.pop();
             return Err(CmdError::Disabled("no account cache".into()));
         };
         if let Err(e) = store.save_account_doc(account, PIM_DOC, p) {
-            p.jmap_edits.pop();
+            let _ = p.jmap_edits.pop();
             return Err(CmdError::Failed(format!("JMAP edit could not be saved: {e}")));
         }
         let job = Job::SyncDav { account: account.into() };
