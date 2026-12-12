@@ -181,6 +181,25 @@ pub struct JmapEditAck {
 }
 
 impl Pim {
+    /// Find a single eligible raw object for the displayed UID and the requested field.
+    /// The caller must additionally identify the actual displayed JMAP collection.
+    pub fn jmap_text_target(&self, uid: &str, field: JmapEditField) -> Option<(&str, String)> {
+        let raw = if field.calendar() && self.jmap_calendar_preview_allowed() {
+            self.jmap_raw.calendars.as_ref()
+        } else if !field.calendar() && self.jmap_contact_preview_allowed() {
+            self.jmap_raw.contacts.as_ref()
+        } else {
+            None
+        }?;
+        let mut matching = raw.objects.iter().filter(|(_, object)| object.get("uid").and_then(Value::as_str) == Some(uid));
+        let (id, object) = matching.next()?;
+        if matching.next().is_some() || !raw.writable_ids.contains(id) {
+            return None;
+        }
+        let original = field.current(object).ok()?.and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        Some((id.as_str(), original))
+    }
+
     pub fn queue_jmap_edit(
         &mut self, endpoint: &str, login: &str, id: &str, field: JmapEditField, desired: String,
     ) -> Result<bool, &'static str> {
@@ -254,6 +273,34 @@ mod tests {
         assert_eq!(edit.plan(&current), JmapEditPlan::AlreadyApplied);
         current["uid"] = json!("different");
         assert_eq!(edit.plan(&current), JmapEditPlan::Conflict);
+    }
+
+    #[test]
+    fn all_memberships_must_grant_explicit_full_write_permission() {
+        let calendar = json!({"calendarIds":{"a":true,"b":true}});
+        let rights = |id: &str, yes: bool| json!({"id":id,"myRights":{"mayWriteAll":yes,"mayWriteOwn":true}});
+        assert!(jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("b",true)]));
+        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("b",false)]));
+        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true)]));
+        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("a",true),rights("b",true)]));
+        let card = json!({"addressBookIds":{"a":true}});
+        assert!(jmap_text_write_allowed(false,&card,&[json!({"id":"a","myRights":{"mayWrite":true}})]));
+        assert!(!jmap_text_write_allowed(false,&card,&[json!({"id":"a","myRights":{}})]));
+        assert!(!jmap_text_write_allowed(false,&json!({"addressBookIds":{}}),&[]));
+    }
+
+    #[test]
+    fn target_is_hidden_without_write_eligibility_and_on_ambiguous_uid() {
+        let mut p = Pim::default();
+        p.jmap_raw.contacts = Some(raw(json!({"id":"e","uid":"u","name":{"full":"Before"}})));
+        assert_eq!(p.jmap_text_target("u",JmapEditField::ContactName),Some(("e","Before".into())));
+        let cache = p.jmap_raw.contacts.as_mut().unwrap();
+        cache.writable_ids.clear();
+        assert!(p.jmap_text_target("u",JmapEditField::ContactName).is_none());
+        let cache = p.jmap_raw.contacts.as_mut().unwrap();
+        cache.writable_ids.insert("e".into());
+        cache.objects.insert("another".into(),json!({"id":"another","uid":"u","name":{"full":"Other"}}));
+        assert!(p.jmap_text_target("u",JmapEditField::ContactName).is_none());
     }
 
     #[test]
