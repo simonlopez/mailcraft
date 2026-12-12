@@ -623,8 +623,15 @@ mod jmap_discovery_tests {
     fn jmap_respects_discovery_rules_and_no_service_record() {
         let off = DiscoverRules { dns: false, domain: false, ..DiscoverRules::default() };
         assert!(
-            discover_jmap_with("alice@example.org", &off, &mut |_, _| panic!("DNS disabled"), &mut |_| panic!("domain disabled"), &mut |_| 0,)
-                .is_none()
+            discover_jmap_with(
+                "alice@example.org",
+                &off,
+                &mut |_, _| panic!("DNS disabled"),
+                &mut |_| panic!("domain disabled"),
+                &mut |_| 0,
+                &mut None,
+            )
+            .is_none()
         );
         assert!(
             discover_jmap_with(
@@ -643,7 +650,8 @@ mod jmap_discovery_tests {
                 &DiscoverRules::default(),
                 &mut |_, _| panic!("invalid domain"),
                 &mut |_| panic!("invalid domain"),
-                &mut |_| 0
+                &mut |_| 0,
+                &mut None,
             )
             .is_none()
         );
