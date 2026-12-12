@@ -143,20 +143,22 @@ fn every_view_says_what_it_did() {
         ("notes", &[("view.notes", json!({}))]),
         ("no accounts", &[("account.remove", json!({"account": "sample"}))]),
     ];
-    for (name, commands) in views {
-        let (mut a, dir) = app("snapshot-view");
+    // Scratch retains each Store until the test ends. Its read-mark writer can still be
+    // saving to disk, so never remove and reuse a previous snapshot's data folder.
+    for (i, (name, commands)) in views.into_iter().enumerate() {
+        let (mut a, dir) = app(&format!("snapshot-view-{i}"));
         for (id, params) in commands {
             a.session.run(id, params).unwrap_or_else(|e| panic!("{name}: {id}: {e}"));
         }
         screen(&mut out, name, &mut a, &dir, &[]);
     }
     for tab in [crate::RibbonTab::SendReceive, crate::RibbonTab::View] {
-        let (mut a, dir) = app("snapshot-tab");
+        let (mut a, dir) = app(&format!("snapshot-tab-{tab:?}"));
         a.ui.tab = tab;
         screen(&mut out, &format!("ribbon, {tab:?}"), &mut a, &dir, &[]);
     }
     for page in [Page::Info, Page::Open, Page::About] {
-        let (mut a, dir) = app("snapshot-file");
+        let (mut a, dir) = app(&format!("snapshot-file-{page:?}"));
         a.ui.backstage = Some(Backstage::new(page));
         let mut said = String::new();
         screen(&mut said, &format!("File, {page:?}"), &mut a, &dir, &[]);
@@ -169,8 +171,8 @@ fn every_view_says_what_it_did() {
         }
         out.push_str(&said);
     }
-    for section in Section::ALL {
-        let (mut a, dir) = app("snapshot-options");
+    for (i, section) in Section::ALL.into_iter().enumerate() {
+        let (mut a, dir) = app(&format!("snapshot-options-{i}"));
         let mut b = Backstage::new(Page::Options);
         b.section = section;
         a.ui.backstage = Some(b);
@@ -185,7 +187,8 @@ fn every_dialog_says_what_it_did() {
     let mut out = String::new();
     let (mut a, _) = app("snapshot-count");
     for i in 0..crate::screens::count(&mut a) {
-        let (mut a, dir) = app("snapshot-dialog");
+        // A prior dialog can still have read marks being saved on the store's thread.
+        let (mut a, dir) = app(&format!("snapshot-dialog-{i}"));
         // What's behind it is the views' snapshot's.
         let ctx = settled(&mut a);
         let behind: Vec<Words> = words(&ctx, &mut a);
@@ -206,11 +209,11 @@ fn typical_messages_are_drawn_as_they_were() {
     let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|f| f.path()).collect();
     files.sort();
     let mut out = String::new();
-    for file in files {
+    for (i, file) in files.into_iter().enumerate() {
         let name = file.file_stem().unwrap().to_string_lossy().into_owned();
         let html = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n").replace('\n', "\r\n");
         for dark in [false, true] {
-            let (mut a, _) = app("snapshot-mail");
+            let (mut a, _) = app(&format!("snapshot-mail-{i}-{dark}"));
             // In the place of one of the sample's.
             let (key, subject) = a.session.list.first().map(|m| (m.key.clone(), m.subject.clone())).unwrap();
             let head = "From: Ana Lima <ana@soundlab.example>\r\nTo: riley@studio.example\r\nDate: Mon, 12 Oct 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit";
