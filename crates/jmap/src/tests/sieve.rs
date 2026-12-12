@@ -288,3 +288,95 @@ fn sieve_creation_refuses_reserved_names_even_when_absent() {
     }
     assert_eq!(c.http().1.borrow().len(), 3);
 }
+
+fn active_personal_listing() -> Response {
+    collaboration_reply(
+        "SieveScript/get",
+        json!({"accountId":"P","state":"s0","notFound":[],"list":[{"id":"S2","name":"Personal","blobId":"B2","isActive":true}]}),
+    )
+}
+
+#[test]
+fn sieve_activation_and_deactivation_are_explicit_and_conditional() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(
+        CAP,
+        Some(true),
+        vec![
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", json!({"accountId":"P","oldState":"s0","newState":"s1","updated":{"S2":{"isActive":true}}})),
+            active_personal_listing(),
+            collaboration_reply("SieveScript/set", json!({"accountId":"P","oldState":"s0","newState":"s1","updated":{"S2":{"isActive":false}}})),
+        ],
+    );
+    let inactive = personal_script();
+    let active = SieveScript { is_active: true, ..personal_script() };
+    let applied = MutationOutcome::Applied { new_state: "s1".into(), id: "S2".into() };
+    assert_eq!(block_on(c.set_sieve_active("P", "s0", &inactive, true)).unwrap(), applied);
+    assert_eq!(block_on(c.set_sieve_active("P", "s0", &active, false)).unwrap(), applied);
+    let requests = c.http().1.borrow();
+    let args = [
+        json!({"accountId":"P","ifInState":"s0","onSuccessActivateScript":"S2"}),
+        json!({"accountId":"P","ifInState":"s0","onSuccessDeactivateScript":true}),
+    ];
+    for (i, expected) in args.into_iter().enumerate() {
+        let body: Value = serde_json::from_slice(&requests[2 + 2 * i].body).unwrap();
+        assert_eq!(body["using"], json!([CORE, CAP]));
+        assert_eq!(body["methodCalls"], json!([["SieveScript/set", expected, "c0"]]));
+    }
+    assert_eq!(requests.len(), 5);
+}
+
+#[test]
+fn sieve_activation_protects_existing_filters_and_reserved_names() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(true), vec![personal_listing(true)]);
+    for name in [Some("MANAGED".into()), Some("vacation".into()), None] {
+        let script = SieveScript { name, ..personal_script() };
+        assert!(matches!(block_on(c.set_sieve_active("P", "s0", &script, true)), Err(Error::No(_))));
+        let script = SieveScript { is_active: true, ..script };
+        assert!(matches!(block_on(c.set_sieve_active("P", "s0", &script, false)), Err(Error::No(_))));
+    }
+    assert!(matches!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)), Err(Error::No(_))));
+    assert_eq!(c.http().1.borrow().len(), 2);
+    for writable in [None, Some(false)] {
+        let c = service_client(CAP, writable, vec![]);
+        assert!(matches!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)), Err(Error::No(_))));
+        assert_eq!(c.http().1.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn sieve_activation_rechecks_state_even_for_no_op_and_refuses_stale_deactivation() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(true), vec![personal_listing(false), personal_listing(false), personal_listing(true)]);
+    let script = personal_script();
+    let unchanged = MutationOutcome::Applied { new_state: "s0".into(), id: "S2".into() };
+    assert_eq!(block_on(c.set_sieve_active("P", "s0", &script, false)).unwrap(), unchanged);
+    assert_eq!(block_on(c.set_sieve_active("P", "old", &script, false)).unwrap(), MutationOutcome::StateMismatch);
+    let active = SieveScript { is_active: true, ..script };
+    assert_eq!(block_on(c.set_sieve_active("P", "s0", &active, false)).unwrap(), MutationOutcome::StateMismatch);
+    assert_eq!(c.http().1.borrow().len(), 4);
+}
+
+#[test]
+fn sieve_activation_rejects_unconfirmed_or_unrelated_changes() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    for updated in [json!({"S2":null}), json!({"S2":{"isActive":false}}), json!({"S2":{"isActive":true},"Managed":{"isActive":false}})] {
+        let reply = json!({"accountId":"P","oldState":"s0","newState":"s1","updated":updated});
+        let c = service_client(CAP, Some(true), vec![personal_listing(false), collaboration_reply("SieveScript/set", reply)]);
+        assert!(matches!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)), Err(Error::Protocol(_))));
+        assert_eq!(c.http().1.borrow().len(), 3);
+    }
+    let c = service_client(CAP, Some(true), vec![personal_listing(false), collaboration_reply("error", json!({"type":"stateMismatch"}))]);
+    assert_eq!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)).unwrap(), MutationOutcome::StateMismatch);
+    assert_eq!(c.http().1.borrow().len(), 3);
+}
+
+#[test]
+fn sieve_activation_does_not_retry_lost_set_response() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(true), vec![personal_listing(false)]);
+    assert!(matches!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)), Err(Error::Io(_))));
+    assert_eq!(c.http().1.borrow().len(), 3);
+}

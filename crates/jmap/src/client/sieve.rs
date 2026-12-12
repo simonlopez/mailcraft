@@ -226,6 +226,64 @@ impl<H: Http> Client<H> {
         Ok(MutationOutcome::Applied { new_state: new_state.into(), id: id.clone() })
     }
 
+    /// Explicitly activate or deactivate a reviewed personal script (RFC 9661 §2.4).
+    /// Activation must not replace another active script. Deactivation must not affect
+    /// any script other than the reviewed one. Never retry an ambiguous write.
+    pub async fn set_sieve_active(&self, account: &str, state: &str, expected: &SieveScript, active: bool) -> Result<MutationOutcome> {
+        self.require_sieve(account, true)?;
+        sieve_id(&expected.id)?;
+        sieve_id(&expected.blob_id)?;
+        if state.is_empty() || state.len() > 4096 {
+            return Err(Error::Bad("a reviewed JMAP Sieve state is required".into()));
+        }
+        if expected.name.as_deref().is_none_or(protected_name) {
+            return Err(Error::No("unnamed or reserved Sieve script cannot change activation".into()));
+        }
+        let listing = self.sieve_listing(account).await?;
+        if listing.state != state || !listing.scripts.contains(expected) {
+            return Ok(MutationOutcome::StateMismatch);
+        }
+        let id = &expected.id;
+        // A no-op is successful only after confirming the reviewed state and metadata.
+        if expected.is_active == active {
+            return Ok(MutationOutcome::Applied { new_state: listing.state, id: id.clone() });
+        }
+        if active && listing.scripts.iter().any(|script| script.is_active) {
+            return Err(Error::No("another Sieve script is active; automatic replacement refused".into()));
+        }
+        let args = if active {
+            json!({"accountId": account, "ifInState": state, "onSuccessActivateScript": id})
+        } else {
+            json!({"accountId": account, "ifInState": state, "onSuccessDeactivateScript": true})
+        };
+        let response = match self.call(&[CORE, SIEVE], vec![("SieveScript/set", args)]).await {
+            Err(Error::No(message)) if message.split_whitespace().next() == Some("stateMismatch") => return Ok(MutationOutcome::StateMismatch),
+            other => other?,
+        };
+        let result = service_result(&response, account)?;
+        if result.get("oldState").and_then(Value::as_str) != Some(state) {
+            return Err(Error::Protocol("JMAP Sieve activation returned the wrong old state".into()));
+        }
+        // No create, update or destroy was requested. Only the target's active flag
+        // may be reported changed. In particular, a null update is not confirmation.
+        for key in ["created", "destroyed", "notCreated", "notUpdated", "notDestroyed"] {
+            if result.get(key).is_some_and(|v| !v.is_null() && !empty_set_result(key, v)) {
+                return Err(Error::Protocol("unexpected changes during JMAP Sieve activation".into()));
+            }
+        }
+        let confirmed = result.get("updated").and_then(Value::as_object).is_some_and(|map| {
+            map.len() == 1
+                && map.get(id).and_then(Value::as_object).is_some_and(|change| {
+                    change.len() == 1 && change.get("isActive").and_then(Value::as_bool) == Some(active)
+                })
+        });
+        let new_state = str_at(result, "newState")?;
+        if !confirmed || new_state.is_empty() || new_state == state {
+            return Err(Error::Protocol("JMAP Sieve activation not confirmed".into()));
+        }
+        Ok(MutationOutcome::Applied { new_state: new_state.into(), id: id.clone() })
+    }
+
     /// Download the raw UTF-8 content of a Sieve script, using its service account, not the
     /// primary mail account. No script is executed or modified.
     pub async fn download_sieve(&self, account: &str, blob: &str) -> Result<String> {
