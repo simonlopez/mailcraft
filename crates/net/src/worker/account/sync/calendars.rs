@@ -223,13 +223,36 @@ impl Worker {
         // service authoritative. Offer JMAP read-only data only where DAV is absent,
         // never as a replacement after a failed DAV read.
         if sync.errors.is_empty() && let Some(Conn::Jmap(client)) = &self.conn && let Some(endpoint) = self.acc.jmap.as_deref() {
+            use mailcraft_model::pim::{JmapEditAck, JmapEditStatus};
             let mut preview = mailcraft_model::pim::JmapPreview::default();
-            if caldav.is_none() && given.username.is_none() && sync.caldav_home.is_none() && pim.jmap_calendar_preview_allowed() {
+            let calendar_allowed = caldav.is_none() && given.username.is_none() && sync.caldav_home.is_none() && pim.jmap_calendar_preview_allowed();
+            let contact_allowed = carddav.is_none() && given.username.is_none() && sync.carddav_home.is_none() && pim.jmap_contact_preview_allowed();
+            // The queue is loaded from the last durable PIM document, not from
+            // an unsaved GUI edit. Process at most one intent per pass.
+            if let Some(edit) = pim.jmap_edits.iter().find(|e| e.status == JmapEditStatus::Pending) {
+                let allowed = if edit.field.calendar() { calendar_allowed } else { contact_allowed };
+                let result = if allowed {
+                    client.deliver_pim_edit(endpoint, &self.acc.username, edit)
+                } else {
+                    Ok(Some(JmapEditAck { edit: edit.clone(), status: Some(JmapEditStatus::ScopeChanged) }))
+                };
+                match result {
+                    Ok(Some(ack)) => {
+                        if ack.status.is_some() {
+                            sync.errors.push("JMAP edit needs attention; the pending intent was retained".into());
+                        }
+                        sync.jmap_edit_acks.push(ack);
+                    }
+                    Ok(None) => {}
+                    Err(_) => sync.errors.push("JMAP edit could not be confirmed; it remains pending for reconciliation".into()),
+                }
+            }
+            if calendar_allowed {
                 if let Err(e) = client.refresh_calendar_preview(endpoint, &self.acc.username, pim.jmap_raw.calendars.as_ref(), system_zone(), &mut preview, &mut sync.jmap_raw) {
                     sync.errors.push(format!("JMAP calendar preview: {e}"));
                 }
             }
-            if carddav.is_none() && given.username.is_none() && sync.carddav_home.is_none() && pim.jmap_contact_preview_allowed() {
+            if contact_allowed {
                 if let Err(e) = client.refresh_contact_preview(endpoint, &self.acc.username, pim.jmap_raw.contacts.as_ref(), &mut preview, &mut sync.jmap_raw) {
                     sync.errors.push(format!("JMAP contacts preview: {e}"));
                 }
@@ -267,7 +290,8 @@ impl Worker {
             && sync.pushed_tasks.is_empty()
             && sync.pushed_cards.is_empty()
             && sync.pushed_notes.is_empty()
-            && sync.deleted.is_empty());
+            && sync.deleted.is_empty()
+            && sync.jmap_edit_acks.is_empty());
         self.dav_sent = (sync.pass, sent.then(Instant::now));
     }
 
