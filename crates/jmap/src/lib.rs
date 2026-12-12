@@ -34,6 +34,7 @@ pub use url::{Url, pct};
 
 mod client;
 mod mailboxes;
+pub mod pim;
 mod replace;
 mod search;
 mod state;
