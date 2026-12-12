@@ -179,6 +179,21 @@ impl Client {
         Ok(block_on(self.0.read_sieve_source(account, id))?)
     }
 
+    /// Read a Stalwart filter collection without editing the generated managed script.
+    pub fn stalwart_filters(&self, account: &str, kind: mailcraft_jmap::stalwart::FilterKind) -> Result<mailcraft_jmap::stalwart::FilterListing> {
+        Ok(block_on(self.0.stalwart_filters(account, kind))?)
+    }
+
+    /// Apply one reviewed change. The caller must acknowledge possible managed-script activation.
+    pub fn change_stalwart_filter(
+        &self,
+        reviewed: &mailcraft_jmap::stalwart::FilterListing,
+        change: mailcraft_jmap::ServiceMutation,
+        allow_managed_activation: bool,
+    ) -> Result<mailcraft_jmap::MutationOutcome> {
+        Ok(block_on(self.0.change_stalwart_filter(reviewed, change, allow_managed_activation))?)
+    }
+
     /// List scripts with their current state, before an explicit write.
     pub fn sieve_listing(&self, account: &str) -> Result<mailcraft_jmap::SieveListing> {
         Ok(block_on(self.0.sieve_listing(account))?)

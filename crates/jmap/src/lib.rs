@@ -38,6 +38,7 @@ pub mod pim;
 mod replace;
 mod search;
 mod service;
+pub mod stalwart;
 mod state;
 mod sync;
 pub use client::{Client, ServiceSnapshot, SessionCapabilities, SieveEdit, SieveListing, SieveScript, SieveSource};

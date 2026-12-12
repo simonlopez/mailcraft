@@ -143,6 +143,13 @@ impl<H: Http> Client<H> {
     /// retry: when a request's outcome is unknown, reconcile it with the server.
     pub async fn mutate_service(&self, kind: ServiceKind, account: &str, state: &str, mutation: ServiceMutation) -> Result<MutationOutcome> {
         let (cap, name) = self.require_service(kind, account, true)?;
+        self.mutate_object(cap, name, account, state, mutation).await
+    }
+
+    /// Internal transport shared by explicitly authorized standard and vendor object types.
+    pub(super) async fn mutate_object(
+        &self, cap: &str, name: &str, account: &str, state: &str, mutation: ServiceMutation,
+    ) -> Result<MutationOutcome> {
         if state.is_empty() {
             return Err(Error::Bad("a known JMAP object state is required for writes".into()));
         }

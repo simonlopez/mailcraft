@@ -298,8 +298,9 @@ impl<H: Http> Client<H> {
             }
             // Collaboration responses must match the requested object type/method,
             // not merely its call ID. Leave established mail batch behavior alone.
+            let strict = ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/", "SieveScript/", "x:"];
             if let Some((method, _)) = calls.get(i)
-                && ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/", "SieveScript/"].iter().any(|prefix| method.starts_with(*prefix))
+                && strict.iter().any(|prefix| method.starts_with(*prefix))
                 && name != *method
             {
                 return Err(Error::Protocol("unexpected JMAP collaboration response method".into()));

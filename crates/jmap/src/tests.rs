@@ -3,6 +3,7 @@ use crate::client::{expand, template_url};
 
 mod junk;
 mod sieve;
+mod stalwart;
 
 #[test]
 fn session_urls_dates_and_keywords() {
