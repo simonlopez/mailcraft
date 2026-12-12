@@ -137,6 +137,11 @@ impl Client {
         Ok(block_on(self.0.sieve_scripts(account))?)
     }
 
+    /// Reconcile one persisted text edit against the current remote object.
+    pub fn deliver_pim_edit(&self, endpoint: &str, login: &str, edit: &mailcraft_model::pim::JmapEdit) -> Result<Option<mailcraft_model::pim::JmapEditAck>> {
+        Ok(block_on(self.0.deliver_pim_edit(endpoint, login, edit))?)
+    }
+
     /// Apply a single explicit state-conditional collaboration mutation.
     /// The caller must handle StateMismatch and ambiguous transport errors.
     pub fn mutate_service(
