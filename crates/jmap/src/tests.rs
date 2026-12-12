@@ -671,3 +671,56 @@ fn raw_pim_delta_does_not_advance_when_server_changes_during_reads() {
     assert!(matches!(block_on(c.refresh_pim_objects(ServiceKind::Contact,&old.endpoint,&old.login,"P",Some(&old))),Err(Error::Closed(_))));
     assert!(old.objects.contains_key("gone"));
 }
+
+
+#[test]
+fn queued_text_edit_reconciles_before_writing_and_never_replaces_the_name_object() {
+    use mailcraft_model::pim::{JmapEdit, JmapEditField, JmapEditStatus};
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let mut raw = raw_contact_cache();
+    raw.objects.insert("a".into(),json!({"id":"a","uid":"person","name":{"full":"Before","components":[{"kind":"given","value":"Ada"}]}}));
+    let edit = JmapEdit::from_raw(&raw,"a",JmapEditField::ContactName,"After".into()).unwrap();
+    let get = |value: &str| contact_get("current",json!([{"id":"a","uid":"person","name":{"full":value,"x:unknown":1}}]),json!([]));
+    let c = service_client(CAP,Some(true),vec![
+        get("Before"),
+        collaboration_reply("ContactCard/set",json!({"accountId":"P","oldState":"current","newState":"next","updated":{"a":null}})),
+    ]);
+    let ack = block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().unwrap();
+    assert_eq!(ack.edit,edit);
+    assert_eq!(ack.status,None);
+    let requests = c.http().1.borrow();
+    let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(body["methodCalls"][0][1],json!({"accountId":"P","ifInState":"current","update":{"a":{"name/full":"After"}}}));
+    for (value,status) in [("After",None),("Other",Some(JmapEditStatus::Conflict))] {
+        let c = service_client(CAP,Some(true),vec![get(value)]);
+        assert_eq!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().unwrap().status,status);
+        assert_eq!(c.http().1.borrow().len(),2);
+    }
+    let c = service_client(CAP,Some(true),vec![
+        get("Before"), collaboration_reply("error",json!({"type":"stateMismatch"})),
+    ]);
+    assert!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().is_none());
+    let c = service_client(CAP,Some(true),vec![]);
+    assert_eq!(block_on(c.deliver_pim_edit("https://other.example.org/jmap",&raw.login,&edit)).unwrap().unwrap().status,
+        Some(JmapEditStatus::ScopeChanged));
+    assert_eq!(c.http().1.borrow().len(),1);
+    let c = service_client(CAP,Some(false),vec![]);
+    assert_eq!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().unwrap().status,Some(JmapEditStatus::Refused));
+    assert_eq!(c.http().1.borrow().len(),1);
+}
+
+#[test]
+fn queued_text_edit_can_reconcile_a_lost_set_response_without_replaying() {
+    use mailcraft_model::pim::{JmapEdit,JmapEditField};
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let mut raw = raw_contact_cache();
+    raw.objects.insert("a".into(),json!({"id":"a","uid":"person","name":{"full":"Before"}}));
+    let edit = JmapEdit::from_raw(&raw,"a",JmapEditField::ContactName,"After".into()).unwrap();
+    // The test transport runs out of replies at /set, simulating a lost response.
+    let c = service_client(CAP,Some(true),vec![contact_get("s0",json!([{"id":"a","uid":"person","name":{"full":"Before"}}]),json!([]))]);
+    assert!(matches!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)),Err(Error::Io(_))));
+    assert_eq!(c.http().1.borrow().len(),3);
+    let c = service_client(CAP,Some(true),vec![contact_get("s1",json!([{"id":"a","uid":"person","name":{"full":"After"}}]),json!([]))]);
+    assert_eq!(block_on(c.deliver_pim_edit(&raw.endpoint,&raw.login,&edit)).unwrap().unwrap().status,None);
+    assert_eq!(c.http().1.borrow().len(),2,"only Session and /get, no repeated /set");
+}
