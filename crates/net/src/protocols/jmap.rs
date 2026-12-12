@@ -71,6 +71,21 @@ impl Client {
         self.0.capabilities()
     }
 
+    /// Read calendar collections without assuming the mail account owns them.
+    pub fn calendars(&self, account: &str) -> Result<Vec<serde_json::Value>> {
+        Ok(block_on(self.0.calendars(account))?)
+    }
+
+    /// Read address books on a contacts account.
+    pub fn address_books(&self, account: &str) -> Result<Vec<serde_json::Value>> {
+        Ok(block_on(self.0.address_books(account))?)
+    }
+
+    /// Read Sieve script metadata on a filtering account.
+    pub fn sieve_scripts(&self, account: &str) -> Result<Vec<serde_json::Value>> {
+        Ok(block_on(self.0.sieve_scripts(account))?)
+    }
+
     /// Carry a new OAuth access token from now on.
     pub fn set_bearer(&mut self, token: &str) {
         self.0.set_bearer(token);
