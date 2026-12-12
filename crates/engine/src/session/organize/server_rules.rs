@@ -30,12 +30,12 @@ pub const OUTLOOK_LIST: &str =
     "Outlook keeps its own copy of these rules: changing them here removes it, with Outlook's rules that are turned off or run only on its computer";
 
 impl Session {
-    /// Exchange and Sieve accounts, excluding those without the service and browser JMAP.
+    /// Exchange and Sieve accounts, excluding those whose server does not offer Sieve.
     pub fn server_rule_accounts(&self) -> Vec<String> {
         self.accounts
             .iter()
             .filter(|a| {
-                let sieve = a.config.is_imap() || (!self.jmap_only && a.config.jmap.is_some());
+                let sieve = a.config.is_imap() || a.config.jmap.is_some();
                 a.config.ews.is_some() || (sieve && a.server_rules != ServerRulesState::NotOffered)
             })
             .map(|a| a.config.id.clone())
@@ -50,9 +50,8 @@ impl Session {
 
     /// Ask the server for its rules or JMAP script metadata.
     pub fn load_server_rules(&mut self, account: &str) -> CmdResult {
-        let native = !self.jmap_only;
         let a = self.account_mut(account).ok_or_else(|| CmdError::Params(format!("no account `{account}`")))?;
-        let offered = a.config.ews.is_some() || a.config.is_imap() || (native && a.config.jmap.is_some());
+        let offered = a.config.ews.is_some() || a.config.is_imap() || a.config.jmap.is_some();
         if !offered {
             return Err(CmdError::Params("this account's server rules are not supported here".into()));
         }

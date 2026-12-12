@@ -226,7 +226,7 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             let account = p::req_str(v, "account")?;
             if p::bool(v, "refresh").unwrap_or(true) { s.load_server_rules(account) } else { Ok(s.server_rules_json(account)) }
         })
-        .params(r#"{"account": string (Exchange, IMAP or desktop JMAP with Sieve), "refresh"?: bool} (refresh=false returns the last answer)"#),
+        .params(r#"{"account": string (Exchange, IMAP or JMAP with Sieve), "refresh"?: bool} (refresh=false returns the last answer)"#),
         CommandSpec::new("rules.serverResume", "Run my rules on the server again", "Home › Rules", |s, v| {
             s.resume_server_rules(p::req_str(v, "account")?)
         })

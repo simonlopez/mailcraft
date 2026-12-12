@@ -164,6 +164,16 @@ impl Client {
         Ok(block_on(self.0.sieve_scripts(account))?)
     }
 
+    /// Project the primary Sieve account into the rules UI, without downloading scripts.
+    pub fn primary_sieve_rules(&self) -> Result<Option<mailcraft_model::organize::ServerRules>> {
+        Ok(block_on(self.0.primary_sieve_rules())?)
+    }
+
+    /// Read a selected script and verify its metadata did not change during the download.
+    pub fn read_sieve_source(&self, account: &str, id: &str) -> Result<mailcraft_jmap::SieveSource> {
+        Ok(block_on(self.0.read_sieve_source(account, id))?)
+    }
+
     /// List scripts with their current state, before an explicit write.
     pub fn sieve_listing(&self, account: &str) -> Result<mailcraft_jmap::SieveListing> {
         Ok(block_on(self.0.sieve_listing(account))?)

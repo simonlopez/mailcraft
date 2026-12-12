@@ -2,7 +2,7 @@
 //! rules (issue #139), and on an IMAP server MailCraft's rules written as Sieve through
 //! ManageSieve (issue #243); their folders told by their paths here.
 
-use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, NO_SERVER_RULES, ServerRuleOp, ServerRules, SieveScriptSummary};
+use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, NO_SERVER_RULES, ServerRuleOp, ServerRules};
 
 use super::*;
 
@@ -50,10 +50,7 @@ impl Worker {
             if set.is_some() {
                 return Err(NetError::No("JMAP Sieve scripts are read-only here".into()));
             }
-            let account = c.capabilities().primary("urn:ietf:params:jmap:sieve").ok_or_else(|| NetError::No(NO_JMAP_SERVER_RULES.into()))?;
-            let listing = c.sieve_listing(account)?;
-            let scripts = listing.scripts.into_iter().map(|s| SieveScriptSummary { id: s.id, name: s.name, is_active: s.is_active }).collect();
-            return Ok(ServerRules { sieve_scripts: Some(scripts), ..Default::default() });
+            return c.primary_sieve_rules()?.ok_or_else(|| NetError::No(NO_JMAP_SERVER_RULES.into()));
         }
         let (rules, missed) = self.exchange_rules(set)?;
         // A folder a rule names that the last listing didn't have: the account's folders not

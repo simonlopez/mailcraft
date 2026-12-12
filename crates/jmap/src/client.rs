@@ -5,6 +5,7 @@
 use super::*;
 
 mod sieve;
+pub use sieve::SieveSource;
 
 /// Capability and account information from the authenticated Session (RFC 8620 §2).
 /// Retain extension values verbatim so standard and vendor-specific services can read their

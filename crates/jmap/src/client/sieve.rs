@@ -1,5 +1,7 @@
 //! JMAP Sieve script listing, blob transfer, validation and inactive creation (RFC 9661).
 
+use mailcraft_model::organize::{ServerRules, SieveScriptSummary};
+
 use super::*;
 
 const SIEVE: &str = "urn:ietf:params:jmap:sieve";
@@ -30,7 +32,39 @@ fn valid_name(name: &str, limits: &Map<String, Value>) -> bool {
     !name.is_empty() && name.len() as u64 <= max && !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// The contents and metadata of a script at a reviewed collection state. Keep in memory only.
+/// Do not derive Debug: script text can contain private addresses and filter criteria.
+pub struct SieveSource {
+    pub state: String,
+    pub script: SieveScript,
+    pub source: String,
+}
+
 impl<H: Http> Client<H> {
+    /// Read the primary Sieve account for the shared native/browser rules UI.
+    /// No service is distinct from an empty listing, and mail is never a fallback.
+    pub async fn primary_sieve_rules(&self) -> Result<Option<ServerRules>> {
+        let Some(account) = self.capabilities.primary(SIEVE) else { return Ok(None) };
+        let listing = self.sieve_listing(account).await?;
+        let scripts = listing.scripts.into_iter().map(|s| SieveScriptSummary { id: s.id, name: s.name, is_active: s.is_active }).collect();
+        Ok(Some(ServerRules { sieve_scripts: Some(scripts), ..Default::default() }))
+    }
+
+    /// Read a selected script by object ID, not an arbitrary blob ID. Refuse to present
+    /// the result as current if the collection state or the selected metadata changed
+    /// during the download. This is a checked read, not a transactional server snapshot.
+    pub async fn read_sieve_source(&self, account: &str, id: &str) -> Result<SieveSource> {
+        sieve_id(id)?;
+        let listing = self.sieve_listing(account).await?;
+        let script = listing.scripts.into_iter().find(|s| s.id == id).ok_or_else(|| Error::No("JMAP Sieve script not found".into()))?;
+        let source = self.download_sieve(account, &script.blob_id).await?;
+        let after = self.sieve_listing(account).await?;
+        if after.state != listing.state || !after.scripts.contains(&script) {
+            return Err(Error::No("JMAP Sieve scripts changed during reading; read again".into()));
+        }
+        Ok(SieveSource { state: listing.state, script, source })
+    }
+
     /// List server-side Sieve scripts for an advertised Sieve account (RFC 9661).
     pub async fn sieve_scripts(&self, account: &str) -> Result<Vec<Value>> {
         self.service_collections(SIEVE, account, "SieveScript/get").await
