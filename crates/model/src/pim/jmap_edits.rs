@@ -7,6 +7,23 @@ use serde_json::{Map, Value};
 
 use super::{JmapRawService, Pim};
 
+/// Conservative write permission: all actual collection memberships must have
+/// explicit full-object write rights. Missing/duplicate metadata is not permission.
+/// Calendar mayWriteOwn is deliberately not enough until owner mapping is supported.
+pub fn jmap_text_write_allowed(calendar: bool, object: &Value, collections: &[Value]) -> bool {
+    let membership = if calendar { "calendarIds" } else { "addressBookIds" };
+    let permission = if calendar { "mayWriteAll" } else { "mayWrite" };
+    let Some(ids) = object.get(membership).and_then(Value::as_object) else { return false };
+    if ids.is_empty() || ids.values().any(|v| v.as_bool() != Some(true)) {
+        return false;
+    }
+    ids.keys().all(|id| {
+        let mut found = collections.iter().filter(|c| c.get("id").and_then(Value::as_str) == Some(id.as_str()));
+        let allowed = found.next().and_then(|c| c.get("myRights")).and_then(|r| r.get(permission)).and_then(Value::as_bool) == Some(true);
+        allowed && found.next().is_none()
+    })
+}
+
 pub const MAX_JMAP_EDITS: usize = 100;
 const MAX_TEXT: usize = 64 * 1024;
 
@@ -180,6 +197,9 @@ impl Pim {
         if raw.endpoint != endpoint || raw.login != login {
             return Err("JMAP cache belongs to another connection");
         }
+        if !raw.writable_ids.contains(id) {
+            return Err("JMAP collection write permission has not been established");
+        }
         let edit = JmapEdit::from_raw(raw, id, field, desired)?;
         // One unresolved edit per object. A caller must explicitly discard or
         // resolve a conflict before queuing another intent for it.
@@ -216,6 +236,7 @@ mod tests {
             endpoint: "https://mail.example.org/jmap".into(), login: "me".into(), principal: "me".into(),
             account: "P".into(), state: "s0".into(),
             objects: std::collections::BTreeMap::from([("e".into(), object)]),
+            writable_ids: std::collections::BTreeSet::from(["e".into()]),
         }
     }
 
