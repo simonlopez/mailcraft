@@ -183,3 +183,34 @@ fn jmap_preview_is_read_only_and_dav_takes_precedence() {
     assert!(!s.pim[&id].events.iter().any(|e| e.calendar == cal));
     assert!(s.pim[&id].cards.iter().any(|c| c.book == book));
 }
+
+
+/// The explicit edit command must persist the intent before the worker gets a
+/// job, and a blocked intent survives until the user deliberately discards it.
+#[test]
+fn jmap_edit_commands_persist_and_resolve_blocked_intents() {
+    use mailcraft_model::pim::{JmapEditAck, JmapEditStatus, JmapRawService, Pim, PIM_DOC};
+    let mut s = Session::open(Some(temp("jmap-edit-queue")), mailcraft_model::dates::Clock::new(NOW,0));
+    let endpoint = "https://mail.example.org/.well-known/jmap";
+    let id = s.run("account.add", &json!({"email":"ana@example.org","password":"pw","jmap":endpoint})).unwrap()["account"].as_str().unwrap().to_owned();
+    let login = s.account(&id).unwrap().config.username.clone();
+    s.pim_mut(&id).jmap_raw.contacts = Some(JmapRawService {
+        endpoint:endpoint.into(), login, principal:"ana@example.org".into(), account:"P".into(), state:"s0".into(),
+        objects:std::collections::BTreeMap::from([("person".into(),json!({"id":"person","uid":"person-uid","name":{"full":"Before"}}))]),
+    });
+    let args = json!({"account":id,"objectId":"person","field":"contactName","value":"After"});
+    assert_eq!(s.run("pim.jmapEdit",&args).unwrap()["queued"],true);
+    let persisted: Pim = s.store.as_ref().unwrap().load_account_doc(&id,PIM_DOC).unwrap();
+    assert_eq!(persisted.jmap_edits,s.pim[&id].jmap_edits);
+    assert_eq!(s.run("pim.jmapEdits",&json!({"account":id})).unwrap()["edits"][0]["status"],"pending");
+    assert!(s.run("pim.jmapDiscardEdit",&args).is_err(),"an in-flight edit cannot be cancelled");
+    assert!(s.run("pim.jmapEdit",&args).is_err(),"one unresolved edit per object");
+    let edit = persisted.jmap_edits[0].clone();
+    s.apply(Event::DavSynced {account:id.clone(),sync:Box::new(DavSync {
+        checked:NOW,pass:1,jmap_edit_acks:vec![JmapEditAck {edit,status:Some(JmapEditStatus::Conflict)}],..Default::default()
+    })});
+    assert_eq!(s.run("pim.jmapEdits",&json!({"account":id})).unwrap()["edits"][0]["status"],"conflict");
+    assert_eq!(s.run("pim.jmapDiscardEdit",&args).unwrap()["discarded"],true);
+    let persisted: Pim = s.store.as_ref().unwrap().load_account_doc(&id,PIM_DOC).unwrap();
+    assert!(persisted.jmap_edits.is_empty());
+}
