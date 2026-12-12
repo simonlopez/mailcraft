@@ -191,9 +191,10 @@ impl<H: Http> Client<H> {
         let base = Url::parse(&session)?;
         let resolve = |key: &str| -> Result<String> {
             let u = base.join(str_at(&v, key)?)?;
-            // Never from HTTPS down to plain HTTP (the password goes with every request).
-            if base.https && !u.https {
-                return Err(Error::Tls(format!("the JMAP {key} isn't https")));
+            // The Session URL is the approved credential destination, not arbitrary
+            // origins supplied by its JSON response.
+            if base.origin() != u.origin() {
+                return Err(Error::Tls(format!("the JMAP {key} names an unapproved origin")));
             }
             Ok(u.full())
         };
@@ -723,13 +724,13 @@ impl<H: Http> Client<H> {
 
 /// A download or upload template resolved against the session URL, braces intact.
 pub(super) fn template_url(base: &Url, t: &str) -> Result<String> {
-    let cut = t.find('{').unwrap_or(t.len());
-    let (head, rest) = t.split_at(cut);
-    let u = base.join(head)?;
-    if base.https && !u.https {
-        return Err(Error::Tls("a JMAP address isn't https".into()));
+    // Resolve the complete template before expanding variables. Url retains braces
+    // in the path; a variable in the authority cannot match the approved origin.
+    let u = base.join(t)?;
+    if base.origin() != u.origin() {
+        return Err(Error::Tls("a JMAP address names an unapproved origin".into()));
     }
-    Ok(format!("{}{rest}", u.full()))
+    Ok(u.full())
 }
 
 impl<H: Http> Client<H> {
