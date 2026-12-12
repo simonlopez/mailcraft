@@ -16,7 +16,7 @@ pub mod work_hours;
 mod colors;
 mod groups;
 mod jmap_edits;
-pub use jmap_edits::{JmapEdit, JmapEditAck, JmapEditField, JmapEditPlan, JmapEditStatus, MAX_JMAP_EDITS};
+pub use jmap_edits::{JmapEdit, JmapEditAck, JmapEditField, JmapEditPlan, JmapEditStatus, MAX_JMAP_EDITS, jmap_text_write_allowed};
 mod kept_file;
 mod task;
 pub use colors::server_color;
@@ -447,6 +447,10 @@ pub struct JmapRawService {
     pub account: String,
     pub state: String,
     pub objects: std::collections::BTreeMap<String, serde_json::Value>,
+    /// IDs whose account and every collection explicitly allowed full-object writes.
+    /// Old caches deserialize with no write rights until the next successful refresh.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub writable_ids: std::collections::BTreeSet<String>,
 }
 
 impl JmapRawService {
