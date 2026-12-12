@@ -2498,3 +2498,7 @@ count	occurrences	回
 	{n} items	{n} 件のアイテム
 	{n} unread	未読 {n} 件
 	{n} selected	{n} 件を選択
+	JMAP edit pending	JMAP の変更は保留中です
+	JMAP edit conflicts with the server	JMAP の変更がサーバーと競合しています
+	JMAP edit refused by the server	JMAP の変更はサーバーに拒否されました
+	JMAP edit belongs to a previous connection	JMAP の変更は以前の接続に属しています

@@ -2510,3 +2510,7 @@ count	occurrences	次
 	{n} items	{n} 個項目
 	{n} unread	{n} 封未讀
 	{n} selected	已選取 {n} 項
+	JMAP edit pending	JMAP 修改待同步
+	JMAP edit conflicts with the server	JMAP 修改與伺服器衝突
+	JMAP edit refused by the server	伺服器拒絕了 JMAP 修改
+	JMAP edit belongs to a previous connection	JMAP 修改屬於先前的連線

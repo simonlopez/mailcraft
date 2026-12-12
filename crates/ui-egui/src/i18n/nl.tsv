@@ -2497,3 +2497,7 @@ count	occurrences	keer
 	{n} items	{n} items
 	{n} unread	{n} ongelezen
 	{n} selected	{n} geselecteerd
+	JMAP edit pending	JMAP-wijziging in behandeling
+	JMAP edit conflicts with the server	JMAP-wijziging conflicteert met de server
+	JMAP edit refused by the server	JMAP-wijziging geweigerd door de server
+	JMAP edit belongs to a previous connection	JMAP-wijziging hoort bij een eerdere verbinding

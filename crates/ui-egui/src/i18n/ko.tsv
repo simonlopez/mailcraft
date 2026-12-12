@@ -2501,3 +2501,7 @@ count	occurrences	회
 	{n} items	항목 {n}개
 	{n} unread	읽지 않음 {n}개
 	{n} selected	{n}개 선택됨
+	JMAP edit pending	JMAP 변경 대기 중
+	JMAP edit conflicts with the server	JMAP 변경이 서버와 충돌함
+	JMAP edit refused by the server	서버가 JMAP 변경을 거부함
+	JMAP edit belongs to a previous connection	JMAP 변경이 이전 연결에 속함

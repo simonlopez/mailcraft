@@ -2501,3 +2501,7 @@ count	occurrences	apariții
 	{n} items	Elemente: {n}
 	{n} unread	Necitite: {n}
 	{n} selected	Selectate: {n}
+	JMAP edit pending	Modificare JMAP în așteptare
+	JMAP edit conflicts with the server	Modificarea JMAP este în conflict cu serverul
+	JMAP edit refused by the server	Modificare JMAP refuzată de server
+	JMAP edit belongs to a previous connection	Modificarea JMAP aparține unei conexiuni anterioare

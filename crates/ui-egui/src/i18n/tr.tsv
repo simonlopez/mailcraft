@@ -2502,3 +2502,7 @@ count	occurrences	kez
 	{n} items	{n} öğe
 	{n} unread	{n} okunmamış
 	{n} selected	{n} seçili
+	JMAP edit pending	JMAP değişikliği bekliyor
+	JMAP edit conflicts with the server	JMAP değişikliği sunucuyla çakışıyor
+	JMAP edit refused by the server	JMAP değişikliği sunucu tarafından reddedildi
+	JMAP edit belongs to a previous connection	JMAP değişikliği önceki bir bağlantıya ait

@@ -2502,3 +2502,7 @@ count	occurrences	előfordulás
 	{n} items	{n} elem
 	{n} unread	{n} olvasatlan
 	{n} selected	{n} kijelölve
+	JMAP edit pending	JMAP-módosítás függőben
+	JMAP edit conflicts with the server	A JMAP-módosítás ütközik a kiszolgálóval
+	JMAP edit refused by the server	A kiszolgáló elutasította a JMAP-módosítást
+	JMAP edit belongs to a previous connection	A JMAP-módosítás egy korábbi kapcsolathoz tartozik

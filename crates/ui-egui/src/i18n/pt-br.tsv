@@ -2502,3 +2502,7 @@ count	occurrences	ocorrências
 	{n} items	{n} itens
 	{n} unread	{n} não lidos
 	{n} selected	{n} selecionados
+	JMAP edit pending	Alteração JMAP pendente
+	JMAP edit conflicts with the server	A alteração JMAP está em conflito com o servidor
+	JMAP edit refused by the server	Alteração JMAP recusada pelo servidor
+	JMAP edit belongs to a previous connection	A alteração JMAP pertence a uma conexão anterior

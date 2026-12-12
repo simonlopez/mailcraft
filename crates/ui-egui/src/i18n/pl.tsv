@@ -2515,3 +2515,7 @@ count	occurrences	wystąpieniach
 	{n} items	Elementy: {n}
 	{n} unread	Nieprzeczytane: {n}
 	{n} selected	Zaznaczone: {n}
+	JMAP edit pending	Zmiana JMAP oczekuje
+	JMAP edit conflicts with the server	Zmiana JMAP jest w konflikcie z serwerem
+	JMAP edit refused by the server	Zmiana JMAP odrzucona przez serwer
+	JMAP edit belongs to a previous connection	Zmiana JMAP dotyczy poprzedniego połączenia

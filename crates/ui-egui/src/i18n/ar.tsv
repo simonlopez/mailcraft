@@ -2506,3 +2506,7 @@ count	occurrences	مرات
 	{n} items	العناصر: {n}
 	{n} unread	غير المقروءة: {n}
 	{n} selected	المحدد: {n}
+	JMAP edit pending	تعديل JMAP قيد الانتظار
+	JMAP edit conflicts with the server	تعديل JMAP يتعارض مع الخادم
+	JMAP edit refused by the server	رفض الخادم تعديل JMAP
+	JMAP edit belongs to a previous connection	تعديل JMAP يخص اتصالًا سابقًا

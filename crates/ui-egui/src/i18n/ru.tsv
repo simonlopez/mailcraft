@@ -2515,3 +2515,7 @@ count	occurrences	повторений
 	{n} items	Элементов: {n}
 	{n} unread	Непрочитанных: {n}
 	{n} selected	Выбрано: {n}
+	JMAP edit pending	Изменение JMAP ожидает отправки
+	JMAP edit conflicts with the server	Изменение JMAP конфликтует с данными сервера
+	JMAP edit refused by the server	Сервер отклонил изменение JMAP
+	JMAP edit belongs to a previous connection	Изменение JMAP относится к предыдущему подключению
