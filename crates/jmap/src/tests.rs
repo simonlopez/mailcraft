@@ -582,3 +582,92 @@ fn targeted_collaboration_get_validates_ids_and_can_read_empty_state() {
     assert!(matches!(block_on(c.service_get(ServiceKind::Contact, "P", &["a".into(),"a".into()])), Err(Error::Bad(_))));
     assert_eq!(c.http().1.borrow().len(), 4);
 }
+
+
+fn raw_contact_cache() -> mailcraft_model::pim::JmapRawService {
+    mailcraft_model::pim::JmapRawService {
+        endpoint:"https://mail.example.org/.well-known/jmap".into(), login:"me".into(), principal:String::new(),
+        account:"P".into(), state:"s0".into(),
+        objects:BTreeMap::from([
+            ("a".into(), json!({"id":"a","extension":{"preserve":true}})),
+            ("gone".into(), json!({"id":"gone"})),
+        ]),
+    }
+}
+
+fn contact_get(state: &str, list: Value, missing: Value) -> Response {
+    collaboration_reply("ContactCard/get", json!({"accountId":"P","state":state,"list":list,"notFound":missing}))
+}
+
+fn contact_changes(old: &str, new: &str, more: bool, created: Value, updated: Value, destroyed: Value) -> Response {
+    collaboration_reply("ContactCard/changes", json!({"accountId":"P","oldState":old,"newState":new,
+        "hasMoreChanges":more,"created":created,"updated":updated,"destroyed":destroyed}))
+}
+
+#[test]
+fn raw_pim_delta_fetches_only_changed_objects_and_preserves_extensions() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let old = raw_contact_cache();
+    let c = service_client(CAP, Some(false), vec![
+        contact_changes("s0","mid",true,json!(["b"]),json!([]),json!(["gone"])),
+        contact_changes("mid","s1",false,json!(["c"]),json!(["b"]),json!([])),
+        contact_get("s1",json!([{"id":"b","name":{"full":"B"}},{"id":"c"}]),json!([])),
+        contact_get("s1",json!([]),json!([])),
+    ]);
+    let next = block_on(c.refresh_pim_objects(ServiceKind::Contact,&old.endpoint,&old.login,"P",Some(&old))).unwrap();
+    assert_eq!(next.state,"s1");
+    assert_eq!(next.objects.keys().map(String::as_str).collect::<Vec<_>>(),["a","b","c"]);
+    assert_eq!(next.objects["a"],old.objects["a"]);
+    assert_eq!(old.state,"s0");
+    assert!(old.objects.contains_key("gone"));
+    let requests = c.http().1.borrow();
+    let body: Value = serde_json::from_slice(&requests[3].body).unwrap();
+    assert_eq!(body["methodCalls"][0][1]["ids"],json!(["b","c"]));
+    assert_eq!(requests.len(),5);
+}
+
+#[test]
+fn raw_pim_rebootstraps_after_expiry_or_scope_change_even_when_empty() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let old = raw_contact_cache();
+    for expired in [true,false] {
+        let endpoint = if expired { old.endpoint.as_str() } else { "https://new.example.org/jmap" };
+        let mut replies = Vec::new();
+        if expired { replies.push(collaboration_reply("error",json!({"type":"cannotCalculateChanges"}))); }
+        replies.extend([
+            contact_get("new",json!([]),json!([])),
+            collaboration_reply("ContactCard/query",json!({"accountId":"P","position":0,"queryState":"q","ids":[]})),
+            contact_get("new",json!([]),json!([])),
+        ]);
+        let c = service_client(CAP,Some(false),replies);
+        let next = block_on(c.refresh_pim_objects(ServiceKind::Contact,endpoint,&old.login,"P",Some(&old))).unwrap();
+        assert_eq!(next.state,"new");
+        assert_eq!(next.endpoint,endpoint);
+        assert!(next.objects.is_empty());
+        assert!(c.http().0.borrow().is_empty());
+    }
+}
+
+#[test]
+fn raw_pim_delta_does_not_advance_when_server_changes_during_reads() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let old = raw_contact_cache();
+    for (state,list,missing) in [
+        ("other",json!([{"id":"b"}]),json!([])),
+        ("s1",json!([]),json!(["b"])),
+    ] {
+        let c = service_client(CAP,Some(false),vec![
+            contact_changes("s0","s1",false,json!(["b"]),json!([]),json!([])),
+            contact_get(state,list,missing),
+        ]);
+        assert!(matches!(block_on(c.refresh_pim_objects(ServiceKind::Contact,&old.endpoint,&old.login,"P",Some(&old))),Err(Error::Closed(_))));
+        assert_eq!(old.state,"s0");
+        assert!(!old.objects.contains_key("b"));
+    }
+    let c = service_client(CAP,Some(false),vec![
+        contact_changes("s0","s1",false,json!([]),json!([]),json!(["gone"])),
+        contact_get("s2",json!([]),json!([])),
+    ]);
+    assert!(matches!(block_on(c.refresh_pim_objects(ServiceKind::Contact,&old.endpoint,&old.login,"P",Some(&old))),Err(Error::Closed(_))));
+    assert!(old.objects.contains_key("gone"));
+}
