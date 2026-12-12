@@ -87,7 +87,7 @@ fn local_datetime(s: &str) -> Option<i64> {
     if !tail.is_empty() && !tail.strip_prefix('.').is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
-    let number = |a, b| s.get(a..b).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse::<u32>().ok();
+    let number = |a: usize, b: usize| s.get(a..b).filter(|t| t.bytes().all(|c| c.is_ascii_digit()))?.parse::<u32>().ok();
     let (year, month, day, hour, minute, second) = (number(0, 4)?, number(5, 7)?, number(8, 10)?, number(11, 13)?, number(14, 16)?, number(17, 19)?);
     if year == 0 || day == 0 || i64::from(day) > dates::month_len(i64::from(year), month) || hour > 23 || minute > 59 || second > 59 {
         return None;
@@ -103,7 +103,7 @@ fn duration(s: &str) -> Option<(i64, i64)> {
         return None;
     }
     let (mut days, mut seconds, mut number) = (0i64, 0i64, 0i64);
-    let (mut time, mut digits, mut any, mut after_t, mut week) = (false, false, false, false, false);
+    let (mut time, mut digits, mut any, mut after_t) = (false, false, false, false);
     let mut order = 0u8;
     for b in s.bytes() {
         if b.is_ascii_digit() {
@@ -111,7 +111,7 @@ fn duration(s: &str) -> Option<(i64, i64)> {
             digits = true;
             continue;
         }
-        if b == b'T' && !time && !digits && !week {
+        if b == b'T' && !time && !digits {
             time = true;
             continue;
         }
@@ -120,13 +120,13 @@ fn duration(s: &str) -> Option<(i64, i64)> {
         }
         let (rank, scale) = match (time, b) {
             (false, b'W') if !any => (1, 7),
-            (false, b'D') if !week => (2, 1),
+            (false, b'D') => (2, 1),
             (true, b'H') => (3, 3600),
             (true, b'M') => (4, 60),
             (true, b'S') => (5, 1),
             _ => return None,
         };
-        if rank <= order || week {
+        if rank <= order {
             return None;
         }
         order = rank;
@@ -136,7 +136,6 @@ fn duration(s: &str) -> Option<(i64, i64)> {
         } else {
             days = days.checked_add(number.checked_mul(scale)?)?;
         }
-        week = b == b'W';
         any = true;
         number = 0;
         digits = false;
@@ -202,7 +201,11 @@ pub fn calendar_event(value: &Value, floating_zone: Zone) -> Result<Projection<C
     let uid = required(value, "uid")?.to_owned();
     let collections = memberships(value, "calendarIds")?;
     let local = local_datetime(required(value, "start")?).ok_or_else(|| invalid("invalid JSCalendar start"))?;
-    let (days, seconds) = duration(text(value, "duration")).ok_or_else(|| invalid("unsupported JSCalendar duration"))?;
+    let duration_text = match value.get("duration") {
+        None => "PT0S",
+        Some(v) => v.as_str().ok_or_else(|| invalid("invalid JSCalendar duration"))?,
+    };
+    let (days, seconds) = duration(duration_text).ok_or_else(|| invalid("unsupported JSCalendar duration"))?;
     let all_day = enabled(value, "showWithoutTime") && local.rem_euclid(86_400) == 0 && seconds == 0 && days > 0;
     let tzid = text(value, "timeZone");
     let zone = if all_day {
@@ -376,9 +379,10 @@ mod tests {
         event["recurrenceOverrides"] = json!({"2026-03-01T09:00:00":{"excluded":true}});
         assert!(calendar_event(&event, Zone::default()).is_err());
         assert!(contact_card(&json!({"id":"g","uid":"group","kind":"group","addressBookIds":{"a":true}})).is_err());
-        for bad in ["P", "PT", "P1DT", "PT1H2H", "P1W2D", "-PT1H", "P999999999999999999999999999D", "PT1.5S"] {
+        for bad in ["P", "PT", "P1DT", "PT1H2H", "-PT1H", "P999999999999999999999999999D", "PT1.5S"] {
             assert!(duration(bad).is_none(), "{bad}");
         }
         assert_eq!(duration("P1DT2H30M"), Some((1, 9000)));
+        assert_eq!(duration("P1W2DT1H"), Some((9, 3600)));
     }
 }
