@@ -108,6 +108,24 @@ impl Client {
         Ok(block_on(self.0.sieve_scripts(account))?)
     }
 
+    /// Apply a single explicit state-conditional collaboration mutation.
+    /// The caller must handle StateMismatch and ambiguous transport errors.
+    pub fn mutate_service(
+        &self, kind: mailcraft_jmap::ServiceKind, account: &str, state: &str, mutation: mailcraft_jmap::ServiceMutation,
+    ) -> Result<mailcraft_jmap::MutationOutcome> {
+        Ok(block_on(self.0.mutate_service(kind, account, state, mutation))?)
+    }
+
+    /// Read one incremental collaboration change page.
+    pub fn service_changes(&self, kind: mailcraft_jmap::ServiceKind, account: &str, since: &str, limit: usize) -> Result<mailcraft_jmap::ChangeOutcome> {
+        Ok(block_on(self.0.service_changes(kind, account, since, limit))?)
+    }
+
+    /// Fetch changed objects (or their state only, with an empty list).
+    pub fn service_get(&self, kind: mailcraft_jmap::ServiceKind, account: &str, ids: &[String]) -> Result<mailcraft_jmap::ServiceRead> {
+        Ok(block_on(self.0.service_get(kind, account, ids))?)
+    }
+
     /// Carry a new OAuth access token from now on.
     pub fn set_bearer(&mut self, token: &str) {
         self.0.set_bearer(token);
