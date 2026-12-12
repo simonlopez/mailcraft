@@ -415,3 +415,50 @@ fn validate_raw_objects(objects: &BTreeMap<String, Value>) -> Result<()> {
     }
     Ok(())
 }
+
+
+impl<H: Http> Client<H> {
+    /// Deliver an explicitly queued text edit. The latest object is checked before
+    /// writing, so even after losing a response the same intent is safe to reconcile.
+    /// A concurrent state change leaves the intent pending for the next sync.
+    pub async fn deliver_pim_edit(
+        &self, endpoint: &str, login: &str, edit: &mailcraft_model::pim::JmapEdit,
+    ) -> Result<Option<mailcraft_model::pim::JmapEditAck>> {
+        use mailcraft_model::pim::{JmapEditAck, JmapEditPlan, JmapEditStatus};
+        if edit.status != JmapEditStatus::Pending {
+            return Ok(None);
+        }
+        let ack = |status| Some(JmapEditAck { edit: edit.clone(), status });
+        let kind = if edit.field.calendar() { ServiceKind::Event } else { ServiceKind::Contact };
+        let (capability, _) = kind.names();
+        if edit.endpoint != endpoint || edit.login != login || edit.principal != self.username()
+            || self.capabilities().primary(capability) != Some(edit.account.as_str())
+        {
+            return Ok(ack(Some(JmapEditStatus::ScopeChanged)));
+        }
+        if self.require_service(kind, &edit.account, true).is_err() {
+            return Ok(ack(Some(JmapEditStatus::Refused)));
+        }
+        let read = self.service_get(kind, &edit.account, std::slice::from_ref(&edit.id)).await?;
+        if !read.not_found.is_empty() {
+            return Ok(ack(Some(JmapEditStatus::Conflict)));
+        }
+        let Some(current) = read.objects.first() else {
+            return Err(protocol("missing JMAP object before write"));
+        };
+        match edit.plan(current) {
+            JmapEditPlan::AlreadyApplied => Ok(ack(None)),
+            JmapEditPlan::Conflict => Ok(ack(Some(JmapEditStatus::Conflict))),
+            JmapEditPlan::Patch(patch) => {
+                match self.mutate_service(kind, &edit.account, &read.state, ServiceMutation::Patch { id:edit.id.clone(), patch }).await {
+                    Ok(MutationOutcome::Applied { .. }) => Ok(ack(None)),
+                    Ok(MutationOutcome::StateMismatch) => Ok(None),
+                    Err(Error::No(_) | Error::Bad(_)) => Ok(ack(Some(JmapEditStatus::Refused))),
+                    // No acknowledgement on an ambiguous/network failure: the next read
+                    // reconciles the desired value before any retry.
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+}
