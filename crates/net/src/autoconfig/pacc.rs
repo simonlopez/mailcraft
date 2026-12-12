@@ -1,0 +1,259 @@
+//! Domain-wide PACC configuration (draft-ietf-mailmaint-pacc-05).
+//! A matching DNS digest is required; the result remains a set of untrusted candidates.
+//! Only the existing password-compatible setup paths are wired here. OAuth public-client
+//! authorization, WebDAV file storage and ManageSieve are not configured by this module.
+
+use super::{AccountConfig, DavSettings, DiscoverRules, Found, MAX_XML, Security, ServerConfig, jmap_host};
+use crate::{dns, http};
+
+#[derive(Debug, Default)]
+pub(super) struct Settings {
+    pub(super) jmap: Option<String>,
+    imap: Option<ServerConfig>,
+    pop: Option<ServerConfig>,
+    submit: Option<ServerConfig>,
+    caldav: Option<String>,
+    carddav: Option<String>,
+    webdav: Option<String>,
+    managesieve: Option<String>,
+}
+
+/// Read the mandatory PACC TXT tags (draft-ietf-mailmaint-pacc). Unknown tags are
+/// ignored; duplicate or missing mandatory tags invalidate the record.
+fn digest_tag(record: &str) -> Option<&str> {
+    let (mut version, mut algorithm, mut digest) = (None, None, None);
+    for tag in record.split(';').map(str::trim).filter(|tag| !tag.is_empty()) {
+        let (key, value) = tag.split_once('=')?;
+        let slot = match key.trim() {
+            "v" => &mut version,
+            "a" => &mut algorithm,
+            "d" => &mut digest,
+            _ => continue,
+        };
+        if slot.replace(value.trim()).is_some() {
+            return None;
+        }
+    }
+    (version == Some("UAAC1") && algorithm == Some("sha256")).then_some(digest?)
+}
+
+/// A PACC HTTP service must use HTTPS on the default port.
+fn https_url(address: &str) -> Option<String> {
+    if address.len() > 2048 || address.contains(['#', '\\']) || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let url = http::Url::parse(address).ok()?;
+    if !url.https || url.port != 443 || jmap_host(&url.host).is_none() {
+        return None;
+    }
+    Some(format!("{}{}", url.origin(), url.path))
+}
+
+fn expected_digest(records: Vec<dns::Record>) -> Option<String> {
+    let mut digests = records.into_iter().filter_map(|record| match record {
+        dns::Record::Txt(parts) => digest_tag(&parts.concat()).map(str::to_owned),
+        _ => None,
+    });
+    let expected = digests.next()?;
+    digests.next().is_none().then_some(expected)
+}
+
+fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
+    if body.len() > MAX_XML || expected != mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
+        return None;
+    }
+    let document: serde_json::Value = serde_json::from_slice(body).ok()?;
+    // The existing wizard does not implement the OAuth public-client profile.
+    // Do not propose password setup using a document that explicitly disallows it.
+    if let Some(auth) = document.get("authentication")
+        && auth.get("password").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    let protocols = document.get("protocols")?.as_object()?;
+    let url = |kind: &str| https_url(protocols.get(kind)?.get("url")?.as_str()?);
+    let host = |kind: &str| jmap_host(protocols.get(kind)?.get("host")?.as_str()?);
+    let server = |kind: &str, port| Some(ServerConfig { host: host(kind)?, port, security: Security::Tls });
+    Some(Settings {
+        jmap: url("jmap"),
+        imap: server("imap", 993),
+        pop: server("pop3", 995),
+        submit: server("submit", 465),
+        caldav: url("caldav"),
+        carddav: url("carddav"),
+        webdav: url("webdav"),
+        managesieve: host("managesieve"),
+    })
+}
+
+pub(super) fn discover(
+    email: &str,
+    rules: &DiscoverRules,
+    lookup: &mut impl FnMut(&str, u16) -> Vec<dns::Record>,
+    fetch: &mut impl FnMut(&str) -> Option<http::Response>,
+) -> Option<Settings> {
+    if !rules.dns || !rules.domain {
+        return None;
+    }
+    let (local, domain) = email.trim().rsplit_once('@')?;
+    if local.is_empty() || local.contains('@') {
+        return None;
+    }
+    let domain = jmap_host(domain)?;
+    let expected = expected_digest(lookup(&format!("_ua-auto-config.{domain}"), dns::TXT))?;
+    let mut address = format!("https://ua-auto-config.{domain}/.well-known/user-agent-configuration.json");
+    for _ in 0..=http::MAX_REDIRECTS {
+        let response = fetch(&address)?;
+        if let Some(next) = http::next_hop(&http::Url::parse(&address).ok()?, &response).ok()? {
+            address = https_url(&format!("{}{}", next.origin(), next.path))?;
+            continue;
+        }
+        if response.ok() {
+            return parse(&expected, &response.body);
+        }
+        return None;
+    }
+    None
+}
+
+/// Retain organisation-specific settings and non-email login names. Prefer complete
+/// PACC mail pairs over guesses. A PACC URL is never itself a verified JMAP session.
+pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings) -> Option<Found> {
+    let complete = settings.imap.is_some() && settings.submit.is_some();
+    let mut found = match found {
+        Some(found) => found,
+        None if complete => Found { config: AccountConfig::guess(email), source: "PACC".into() },
+        None => return None,
+    };
+    if found.source.starts_with("your organisation") || !found.config.username.eq_ignore_ascii_case(email.trim()) {
+        return Some(found);
+    }
+    let c = &mut found.config;
+    if let (Some(imap), Some(submit)) = (&settings.imap, &settings.submit) {
+        c.imap = imap.clone();
+        c.smtp = submit.clone();
+    }
+    if let Some(pop) = &settings.pop
+        && (complete || settings.submit.as_ref() == Some(&c.smtp))
+    {
+        c.pop = Some(pop.clone());
+    }
+    // Discovered DAV addresses aren't shown in the traditional mail wizard. Limit
+    // them to the incoming mail host rather than forwarding credentials to a new host.
+    let own_url = |address: &Option<String>| {
+        address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == c.imap.host)).cloned().unwrap_or_default()
+    };
+    let (caldav, carddav) = (own_url(&settings.caldav), own_url(&settings.carddav));
+    if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
+        c.dav = Some(DavSettings { caldav, carddav, username: None });
+    }
+    if found.source != "PACC" && !found.source.ends_with("JMAP PACC") && complete {
+        found.source.push_str("; PACC");
+    }
+    if settings.webdav.is_some() {
+        found.source.push_str("; WebDAV advertised");
+    }
+    if settings.managesieve.is_some() {
+        found.source.push_str("; ManageSieve advertised");
+    }
+    Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(body: &[u8]) -> String {
+        mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref())
+    }
+
+    const FULL: &[u8] = br#"{
+        "protocols":{
+            "jmap":{"url":"https://mail.example.org/jmap/session"},
+            "imap":{"host":"mail.example.org"},
+            "pop3":{"host":"mail.example.org"},
+            "submit":{"host":"mail.example.org"},
+            "caldav":{"url":"https://mail.example.org/dav/cal/"},
+            "carddav":{"url":"https://mail.example.org/dav/card/"},
+            "webdav":{"url":"https://mail.example.org/dav/file/"},
+            "managesieve":{"host":"mail.example.org"}
+        },
+        "authentication":{"password":true}
+    }"#;
+
+    #[test]
+    fn all_advertised_services_and_implicit_tls() {
+        let settings = parse(&digest(FULL), FULL).unwrap();
+        assert_eq!(settings.jmap.as_deref(), Some("https://mail.example.org/jmap/session"));
+        assert_eq!(settings.webdav.as_deref(), Some("https://mail.example.org/dav/file/"));
+        assert_eq!(settings.managesieve.as_deref(), Some("mail.example.org"));
+        let found = merge("alice@example.org", None, &settings).unwrap();
+        assert_eq!(found.config.imap, ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls });
+        assert_eq!(found.config.smtp, ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls });
+        assert_eq!(found.config.pop, Some(ServerConfig { host: "mail.example.org".into(), port: 995, security: Security::Tls }));
+        let dav = found.config.dav.unwrap();
+        assert_eq!(dav.caldav, "https://mail.example.org/dav/cal/");
+        assert_eq!(dav.carddav, "https://mail.example.org/dav/card/");
+        assert!(found.config.jmap.is_none(), "JMAP still needs a probe");
+    }
+
+    #[test]
+    fn rejects_bad_digest_and_password_incompatible_documents() {
+        assert!(parse("wrong", FULL).is_none());
+        for body in [
+            br#"{"protocols":{},"authentication":{"password":false}}"#.as_slice(),
+            br#"{"protocols":{},"authentication":{}}"#.as_slice(),
+            br#"{"authentication":{"password":true}}"#.as_slice(),
+        ] {
+            assert!(parse(&digest(body), body).is_none());
+        }
+        let body = br#"{"protocols":{"imap":{"host":"mail.example.org"}}}"#;
+        assert!(parse(&digest(body), body).unwrap().imap.is_some());
+        for record in ["v=UAAC1; a=sha256", "v=UAAC1; a=SHA256; d=x", "v=UAAC1; v=UAAC1; a=sha256; d=x"] {
+            assert!(digest_tag(record).is_none());
+        }
+        assert_eq!(digest_tag("d=x; extra=y; a = sha256; v=UAAC1"), Some("x"));
+        let record = dns::Record::Txt(vec!["v=UAAC1; a=sha256; ".into(), "d=x".into()]);
+        assert_eq!(expected_digest(vec![record.clone()]).as_deref(), Some("x"));
+        assert!(expected_digest(vec![record.clone(), record]).is_none());
+        assert!(expected_digest(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn rejects_unsafe_endpoints_and_preserves_existing_choices() {
+        for url in ["http://mail.example.org/session", "https://user@mail.example.org/session", "https://mail.example.org:8443/session"] {
+            assert!(https_url(url).is_none());
+        }
+        let settings = parse(&digest(FULL), FULL).unwrap();
+        let original = Found { config: AccountConfig::guess("alice@example.org"), source: "your organisation".into() };
+        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings), Some(original));
+        let body = br#"{"protocols":{"caldav":{"url":"https://other.example.net/dav"},"pop3":{"host":"bad.example/path"}}}"#;
+        let settings = parse(&digest(body), body).unwrap();
+        assert!(settings.pop.is_none());
+        assert!(merge("alice@example.org", None, &settings).is_none());
+        let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
+        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings), Some(original));
+    }
+
+    #[test]
+    fn verifies_original_domain_digest_across_bounded_https_redirects() {
+        let record = dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={}", digest(FULL))]);
+        let mut lookup = |name: &str, kind| {
+            assert_eq!((name, kind), ("_ua-auto-config.example.org", dns::TXT));
+            vec![record.clone()]
+        };
+        let redirect = |target: &str| http::Response { status: 302, headers: vec![("Location".into(), target.into())], ..http::Response::default() };
+        let mut fetch = |url: &str| match url {
+            "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => Some(redirect("https://provider.example/config")),
+            "https://provider.example/config" => Some(http::Response { status: 200, body: FULL.to_vec(), ..http::Response::default() }),
+            _ => panic!("unexpected fetch"),
+        };
+        let rules = DiscoverRules::default();
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut fetch).is_some());
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut |_| Some(redirect("http://provider.example/config"))).is_none());
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut |_| Some(redirect("/loop"))).is_none());
+        assert!(discover("alice@example.org", &rules, &mut |_, _| Vec::new(), &mut |_| panic!("no digest")).is_none());
+        let off = DiscoverRules { dns: false, ..rules };
+        assert!(discover("alice@example.org", &off, &mut |_, _| panic!("DNS disabled"), &mut |_| panic!("DNS disabled")).is_none());
+    }
+}

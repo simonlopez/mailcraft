@@ -23,6 +23,8 @@ use mailcraft_model::{AccountConfig, DavSettings, DiscoverRules, Security, Serve
 
 use crate::xml::{self, El};
 
+mod pacc;
+
 /// Largest configuration file read.
 const MAX_XML: usize = 256 << 10;
 
@@ -265,8 +267,13 @@ pub fn discover_by(email: &str, rules: &DiscoverRules) -> Option<Found> {
 /// JMAP result is never itself an instruction to connect or persist an account.
 pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
     let traditional = discover_by(email, rules);
-    let jmap = discover_jmap(email, rules);
-    with_jmap_candidate(email, traditional, jmap)
+    let mut document = None;
+    let jmap = discover_jmap_cached(email, rules, &mut document);
+    let found = with_jmap_candidate(email, traditional, jmap);
+    match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut fetch_json)) {
+        Some(settings) => pacc::merge(email, found, &settings),
+        None => found,
+    }
 }
 
 fn with_jmap_candidate(email: &str, traditional: Option<Found>, jmap: Option<JmapCandidate>) -> Option<Found> {
@@ -402,65 +409,20 @@ fn probe_jmap(start: &str, source: &'static str, fetch: &mut impl FnMut(&str) ->
     None
 }
 
-/// Read the mandatory PACC TXT tags (draft-ietf-mailmaint-pacc). Unknown tags are
-/// ignored; duplicate or missing mandatory tags invalidate the record.
-fn pacc_digest(record: &str) -> Option<&str> {
-    let (mut version, mut algorithm, mut digest) = (None, None, None);
-    for tag in record.split(';').map(str::trim).filter(|tag| !tag.is_empty()) {
-        let (key, value) = tag.split_once('=')?;
-        let slot = match key.trim() {
-            "v" => &mut version,
-            "a" => &mut algorithm,
-            "d" => &mut digest,
-            _ => continue,
-        };
-        if slot.replace(value.trim()).is_some() {
-            return None;
-        }
-    }
-    (version == Some("UAAC1") && algorithm == Some("sha256")).then_some(digest?)
-}
-
-/// The PACC document is domain-wide and must match its DNS SHA-256 digest byte for
-/// byte. It supplies a candidate only, never permission to send account credentials.
-fn pacc_jmap_url(records: Vec<crate::dns::Record>, body: &[u8]) -> Option<String> {
-    if body.len() > MAX_XML {
-        return None;
-    }
-    let mut digests = records.into_iter().filter_map(|record| match record {
-        crate::dns::Record::Txt(parts) => pacc_digest(&parts.concat()).map(str::to_owned),
-        _ => None,
-    });
-    let expected = digests.next()?;
-    if digests.next().is_some() || expected != mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
-        return None;
-    }
-    let document: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let address = document.get("protocols")?.get("jmap")?.get("url")?.as_str()?;
-    if address.len() > 2048 || address.contains('#') || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let url = crate::http::Url::parse(address).ok()?;
-    if !url.https || url.port != 443 || jmap_host(&url.host).is_none() {
-        return None;
-    }
-    Some(format!("{}{}", url.origin(), url.path))
-}
-
 /// Discover a JMAP candidate separately from traditional autoconfiguration. The organisation's
 /// DNS and domain switches apply. No username, password, cookie or bearer token is sent, and
 /// a failure leaves the existing IMAP/POP/Exchange discovery paths untouched.
 pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate> {
-    discover_jmap_with(
-        email,
-        rules,
-        &mut crate::dns::lookup,
-        &mut |url| {
-            let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json");
-            crate::http::Conn::open(url).ok()?.send(&request).ok()
-        },
-        &mut jmap_draw,
-    )
+    discover_jmap_cached(email, rules, &mut None)
+}
+
+fn fetch_json(url: &str) -> Option<crate::http::Response> {
+    let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json");
+    crate::http::Conn::open(url).ok()?.send(&request).ok()
+}
+
+fn discover_jmap_cached(email: &str, rules: &DiscoverRules, document: &mut Option<Option<pacc::Settings>>) -> Option<JmapCandidate> {
+    discover_jmap_with(email, rules, &mut crate::dns::lookup, &mut fetch_json, &mut jmap_draw, document)
 }
 
 fn discover_jmap_with(
@@ -469,6 +431,7 @@ fn discover_jmap_with(
     lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
     fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
     draw: &mut impl FnMut(u32) -> u32,
+    document: &mut Option<Option<pacc::Settings>>,
 ) -> Option<JmapCandidate> {
     let (local, domain) = email.trim().rsplit_once('@')?;
     if local.is_empty() || local.contains('@') {
@@ -492,20 +455,9 @@ fn discover_jmap_with(
         if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", fetch) {
             return Some(candidate);
         }
-        // PACC is an additional discovery path, not a reason to bypass either policy
-        // switch or an explicit SRV service-unavailable record.
-        if rules.dns {
-            let records = lookup(&format!("_ua-auto-config.{domain}"), crate::dns::TXT);
-            if records.iter().any(|record| matches!(record, crate::dns::Record::Txt(parts) if pacc_digest(&parts.concat()).is_some())) {
-                let address = format!("https://ua-auto-config.{domain}/.well-known/user-agent-configuration.json");
-                // Do not follow configuration document redirects. Session probing below
-                // retains its existing bounded HTTPS redirect and approval rules.
-                let response = fetch(&address)?;
-                if response.ok() {
-                    let url = pacc_jmap_url(records, &response.body)?;
-                    return probe_jmap(&url, "JMAP PACC", fetch);
-                }
-            }
+        let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, fetch));
+        if let Some(url) = settings.as_ref().and_then(|settings| settings.jmap.as_deref()) {
+            return probe_jmap(url, "JMAP PACC", fetch);
         }
     }
     None
@@ -571,6 +523,7 @@ mod jmap_discovery_tests {
                 }
             },
             &mut |max| max,
+            &mut None,
         )
         .unwrap();
         assert_eq!(candidate.session_url, "https://mail.example.org:8443/jmap/session");
@@ -602,6 +555,7 @@ mod jmap_discovery_tests {
                 Some(Response { status: 200, body, ..Response::default() })
             },
             &mut |_| 0,
+            &mut None,
         )
         .unwrap();
         assert_eq!(asked, ["https://bad.example.org/.well-known/jmap", "https://example.org/.well-known/jmap"]);
@@ -656,29 +610,13 @@ mod jmap_discovery_tests {
                 }
             },
             &mut |_| 0,
+            &mut None,
         )
         .unwrap();
         assert_eq!(found.session_url, "https://mail.example.org/jmap/session");
         assert_eq!(found.source, "JMAP PACC");
         assert!(found.requires_authentication);
         assert_eq!(asked.len(), 3);
-    }
-
-    #[test]
-    fn pacc_rejects_modified_documents_ambiguous_digests_and_unsafe_urls() {
-        let body = br#"{"protocols":{"jmap":{"url":"https://mail.example.org/jmap/session"}}}"#;
-        assert!(pacc_jmap_url(vec![pacc_record(body)], body).is_some());
-        assert!(pacc_jmap_url(vec![pacc_record(b"other document")], body).is_none());
-        assert!(pacc_jmap_url(vec![pacc_record(body), pacc_record(body)], body).is_none());
-        assert!(pacc_jmap_url(Vec::new(), body).is_none());
-        for record in ["v=UAAC1; a=sha256", "v=UAAC1; a=SHA256; d=x", "v=UAAC1; v=UAAC1; a=sha256; d=x"] {
-            assert!(pacc_digest(record).is_none());
-        }
-        assert_eq!(pacc_digest("d=x; extra=y; a = sha256; v=UAAC1"), Some("x"));
-        for url in ["http://mail.example.org/session", "https://user@mail.example.org/session", "https://mail.example.org:8443/session"] {
-            let body = serde_json::json!({"protocols": {"jmap": {"url": url}}}).to_string();
-            assert!(pacc_jmap_url(vec![pacc_record(body.as_bytes())], body.as_bytes()).is_none());
-        }
     }
 
     #[test]
@@ -695,6 +633,7 @@ mod jmap_discovery_tests {
                 &mut |_, _| vec![srv(0, 0, 0, "")],
                 &mut |_| panic!("service explicitly unavailable"),
                 &mut |_| 0,
+                &mut None,
             )
             .is_none()
         );
