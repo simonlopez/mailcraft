@@ -273,9 +273,10 @@ impl<H: Http> Client<H> {
         }
         let confirmed = result.get("updated").and_then(Value::as_object).is_some_and(|map| {
             map.len() == 1
-                && map.get(id).and_then(Value::as_object).is_some_and(|change| {
-                    change.len() == 1 && change.get("isActive").and_then(Value::as_bool) == Some(active)
-                })
+                && map
+                    .get(id)
+                    .and_then(Value::as_object)
+                    .is_some_and(|change| change.len() == 1 && change.get("isActive").and_then(Value::as_bool) == Some(active))
         });
         let new_state = str_at(result, "newState")?;
         if !confirmed || new_state.is_empty() || new_state == state {
