@@ -2712,3 +2712,7 @@ count	occurrences	مرات
 	Work time	وقت العمل
 	Write to a mailto: link	الكتابة إلى ارتباط mailto:
 	Your details for your organisation's signature	بياناتك لتوقيع مؤسستك
+	JMAP edit pending	تعديل JMAP قيد الانتظار
+	JMAP edit conflicts with the server	تعديل JMAP يتعارض مع الخادم
+	JMAP edit refused by the server	رفض الخادم تعديل JMAP
+	JMAP edit belongs to a previous connection	تعديل JMAP يخص اتصالًا سابقًا

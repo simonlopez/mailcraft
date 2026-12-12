@@ -2721,3 +2721,7 @@ count	occurrences	повторений
 	Work time	Рабочее время
 	Write to a mailto: link	Написать по ссылке mailto:
 	Your details for your organisation's signature	Ваши данные для подписи организации
+	JMAP edit pending	Изменение JMAP ожидает отправки
+	JMAP edit conflicts with the server	Изменение JMAP конфликтует с данными сервера
+	JMAP edit refused by the server	Сервер отклонил изменение JMAP
+	JMAP edit belongs to a previous connection	Изменение JMAP относится к предыдущему подключению

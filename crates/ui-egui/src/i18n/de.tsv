@@ -2708,3 +2708,7 @@ count	occurrences	Terminen
 	Work time	Arbeitszeit
 	Write to a mailto: link	An einen mailto:-Link schreiben
 	Your details for your organisation's signature	Ihre Angaben für die Signatur Ihrer Organisation
+	JMAP edit pending	JMAP-Änderung ausstehend
+	JMAP edit conflicts with the server	JMAP-Änderung steht im Konflikt mit dem Server
+	JMAP edit refused by the server	JMAP-Änderung vom Server abgelehnt
+	JMAP edit belongs to a previous connection	JMAP-Änderung gehört zu einer früheren Verbindung

@@ -2707,3 +2707,7 @@ count	occurrences	회
 	Work time	근무 시간
 	Write to a mailto: link	mailto: 링크로 메일 쓰기
 	Your details for your organisation's signature	조직 서명에 들어갈 내 정보
+	JMAP edit pending	JMAP 변경 대기 중
+	JMAP edit conflicts with the server	JMAP 변경이 서버와 충돌함
+	JMAP edit refused by the server	서버가 JMAP 변경을 거부함
+	JMAP edit belongs to a previous connection	JMAP 변경이 이전 연결에 속함

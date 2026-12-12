@@ -2707,3 +2707,7 @@ count	occurrences	apariții
 	Work time	Program de lucru
 	Write to a mailto: link	Scrie la un link mailto:
 	Your details for your organisation's signature	Datele tale pentru semnătura organizației tale
+	JMAP edit pending	Modificare JMAP în așteptare
+	JMAP edit conflicts with the server	Modificarea JMAP este în conflict cu serverul
+	JMAP edit refused by the server	Modificare JMAP refuzată de server
+	JMAP edit belongs to a previous connection	Modificarea JMAP aparține unei conexiuni anterioare

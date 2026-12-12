@@ -2722,3 +2722,7 @@ count	occurrences	opakovaní
 	Work time	Pracovný čas
 	Write to a mailto: link	Napísať na adresu z odkazu mailto:
 	Your details for your organisation's signature	Vaše údaje pre podpis organizácie
+	JMAP edit pending	Zmena JMAP čaká na odoslanie
+	JMAP edit conflicts with the server	Zmena JMAP je v konflikte so serverom
+	JMAP edit refused by the server	Server odmietol zmenu JMAP
+	JMAP edit belongs to a previous connection	Zmena JMAP patrí k predchádzajúcemu pripojeniu

@@ -2703,3 +2703,7 @@ count	occurrences	פעמים
 	Work time	שעות העבודה
 	Write to a mailto: link	כתיבה לקישור mailto:
 	Your details for your organisation's signature	הפרטים שלך עבור החתימה של הארגון שלך
+	JMAP edit pending	שינוי JMAP ממתין
+	JMAP edit conflicts with the server	שינוי JMAP מתנגש עם השרת
+	JMAP edit refused by the server	שינוי JMAP נדחה על ידי השרת
+	JMAP edit belongs to a previous connection	שינוי JMAP שייך לחיבור קודם

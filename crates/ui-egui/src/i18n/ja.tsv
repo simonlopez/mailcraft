@@ -2704,3 +2704,7 @@ count	occurrences	回
 	Work time	勤務時間
 	Write to a mailto: link	mailto: リンクからメールを作成
 	Your details for your organisation's signature	組織の署名に使うあなたの情報
+	JMAP edit pending	JMAP の変更は保留中です
+	JMAP edit conflicts with the server	JMAP の変更がサーバーと競合しています
+	JMAP edit refused by the server	JMAP の変更はサーバーに拒否されました
+	JMAP edit belongs to a previous connection	JMAP の変更は以前の接続に属しています

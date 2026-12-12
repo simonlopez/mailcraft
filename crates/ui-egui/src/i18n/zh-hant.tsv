@@ -2716,3 +2716,7 @@ count	occurrences	次
 	Work time	工作時間
 	Write to a mailto: link	寫信給 mailto: 連結
 	Your details for your organisation's signature	用於組織簽名的你的資料
+	JMAP edit pending	JMAP 修改待同步
+	JMAP edit conflicts with the server	JMAP 修改與伺服器衝突
+	JMAP edit refused by the server	伺服器拒絕了 JMAP 修改
+	JMAP edit belongs to a previous connection	JMAP 修改屬於先前的連線

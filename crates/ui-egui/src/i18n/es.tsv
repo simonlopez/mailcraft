@@ -2708,3 +2708,7 @@ count	occurrences	repeticiones
 	Work time	Horario laboral
 	Write to a mailto: link	Escribir a un vínculo mailto:
 	Your details for your organisation's signature	Tus datos para la firma de tu organización
+	JMAP edit pending	Cambio JMAP pendiente
+	JMAP edit conflicts with the server	El cambio JMAP entra en conflicto con el servidor
+	JMAP edit refused by the server	El servidor rechazó el cambio JMAP
+	JMAP edit belongs to a previous connection	El cambio JMAP pertenece a una conexión anterior
