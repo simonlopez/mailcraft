@@ -175,9 +175,7 @@ fn jmap_sieve_scripts_are_read_without_enabling_legacy_rule_mutations() {
     use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, SieveScriptSummary};
 
     let mut s = Session::open(Some(temp("jmap-server-rules")), mailcraft_model::dates::Clock::new(NOW, 0));
-    let id = s
-        .run("account.add", &json!({"email": "me@studio.example", "password": "pw", "jmap": "https://mail.example/jmap"}))
-        .unwrap()["account"]
+    let id = s.run("account.add", &json!({"email": "me@studio.example", "password": "pw", "jmap": "https://mail.example/jmap"})).unwrap()["account"]
         .as_str()
         .unwrap()
         .to_string();
