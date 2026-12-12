@@ -37,7 +37,7 @@ pub(crate) fn text_edit(
             JmapEditStatus::ScopeChanged => tl!("JMAP edit belongs to a previous connection"),
         };
         ui.label(RichText::new(status).color(t.dim).small());
-        ui.label(RichText::new(label).strong());
+        ui.label(RichText::new(label).color(t.text));
         ui.label(&edit.desired);
         if edit.status != JmapEditStatus::Pending && widgets::secondary(ui, "Discard").clicked() {
             acts.push(Action::Run("pim.jmapDiscardEdit", json!({
@@ -49,14 +49,15 @@ pub(crate) fn text_edit(
     let Some((id, original)) = pim.jmap_text_target(uid, field) else { return };
     // Draft state is local to this object/field and original server value. A
     // remote update resets an unsaved draft instead of silently rebasing it.
-    ui.push_id((account, id, code), |ui| {
-        ui.collapsing(label, |ui| {
-            let key = ui.id().with(("jmap-text-draft", original.as_str()));
+    let key = ui.scope_id().with((account, id, code, original.as_str()));
+    egui::CollapsingHeader::new(format!("{} · {label}", tl!("Edit")))
+        .id_salt((account, id, code))
+        .show(ui, |ui| {
             let mut draft: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| original.clone());
             if field == JmapEditField::EventDescription {
-                ui.add(egui::TextEdit::multiline(&mut draft).desired_rows(3).desired_width(f32::INFINITY).char_limit(16_384));
+                ui.add(widgets::text_area(&mut draft).desired_rows(3).desired_width(f32::INFINITY).char_limit(16_384));
             } else {
-                ui.add(egui::TextEdit::singleline(&mut draft).desired_width(f32::INFINITY).char_limit(16_384));
+                ui.add_sized([ui.available_width(), crate::sizes::CONTROL_H], widgets::line_edit(&mut draft).char_limit(16_384));
             }
             ui.data_mut(|d| d.insert_temp(key, draft.clone()));
             let ready = draft != original && draft.len() <= 64 * 1024 && !draft.contains('\0')
@@ -67,5 +68,4 @@ pub(crate) fn text_edit(
                 })));
             }
         });
-    });
 }
