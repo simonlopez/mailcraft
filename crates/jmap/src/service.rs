@@ -328,7 +328,7 @@ impl<H: Http> Client<H> {
         validate_raw_objects(&objects)?;
         Ok(JmapRawService {
             endpoint: endpoint.to_owned(), login: login.to_owned(), principal: self.username().to_owned(),
-            account: account.to_owned(), state: after, objects,
+            account: account.to_owned(), state: after, objects, writable_ids: Default::default(),
         })
     }
 
@@ -450,6 +450,14 @@ impl<H: Http> Client<H> {
             JmapEditPlan::AlreadyApplied => Ok(ack(None)),
             JmapEditPlan::Conflict => Ok(ack(Some(JmapEditStatus::Conflict))),
             JmapEditPlan::Patch(patch) => {
+                let collections = if edit.field.calendar() {
+                    self.calendars(&edit.account).await?
+                } else {
+                    self.address_books(&edit.account).await?
+                };
+                if !mailcraft_model::pim::jmap_text_write_allowed(edit.field.calendar(), current, &collections) {
+                    return Ok(ack(Some(JmapEditStatus::Refused)));
+                }
                 match self.mutate_service(kind, &edit.account, &read.state, ServiceMutation::Patch { id:edit.id.clone(), patch }).await {
                     Ok(MutationOutcome::Applied { .. }) => Ok(ack(None)),
                     Ok(MutationOutcome::StateMismatch) => Ok(None),
