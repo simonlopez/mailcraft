@@ -81,6 +81,18 @@ impl Client {
         Ok(block_on(self.0.address_books(account))?)
     }
 
+    /// Project the primary calendar account for a read-only PIM preview.
+    pub fn calendar_preview(&self, zone: mailcraft_model::zone::Zone) -> Result<Option<(Vec<mailcraft_model::pim::CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)>> {
+        let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:calendars") else { return Ok(None) };
+        Ok(Some(block_on(mailcraft_jmap::pim::read_calendar_preview(&self.0, account, zone))?))
+    }
+
+    /// Project the primary contact account for a read-only PIM preview.
+    pub fn contact_preview(&self) -> Result<Option<(Vec<mailcraft_model::pim::BookInfo>, Vec<mailcraft_model::pim::StoredCard>)>> {
+        let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:contacts") else { return Ok(None) };
+        Ok(Some(block_on(mailcraft_jmap::pim::read_contact_preview(&self.0, account))?))
+    }
+
     /// Read all calendar events in a bounded snapshot.
     pub fn calendar_events(&self, account: &str) -> Result<mailcraft_jmap::ServiceSnapshot> {
         Ok(block_on(self.0.calendar_events(account))?)
