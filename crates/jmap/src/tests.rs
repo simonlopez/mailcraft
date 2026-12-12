@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::{expand, template_url};
 
+mod junk;
 mod sieve;
 
 #[test]
