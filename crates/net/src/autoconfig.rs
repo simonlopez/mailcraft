@@ -402,6 +402,51 @@ fn probe_jmap(start: &str, source: &'static str, fetch: &mut impl FnMut(&str) ->
     None
 }
 
+/// Read the mandatory PACC TXT tags (draft-ietf-mailmaint-pacc). Unknown tags are
+/// ignored; duplicate or missing mandatory tags invalidate the record.
+fn pacc_digest(record: &str) -> Option<&str> {
+    let (mut version, mut algorithm, mut digest) = (None, None, None);
+    for tag in record.split(';').map(str::trim).filter(|tag| !tag.is_empty()) {
+        let (key, value) = tag.split_once('=')?;
+        let slot = match key.trim() {
+            "v" => &mut version,
+            "a" => &mut algorithm,
+            "d" => &mut digest,
+            _ => continue,
+        };
+        if slot.replace(value.trim()).is_some() {
+            return None;
+        }
+    }
+    (version == Some("UAAC1") && algorithm == Some("sha256")).then_some(digest?)
+}
+
+/// The PACC document is domain-wide and must match its DNS SHA-256 digest byte for
+/// byte. It supplies a candidate only, never permission to send account credentials.
+fn pacc_jmap_url(records: Vec<crate::dns::Record>, body: &[u8]) -> Option<String> {
+    if body.len() > MAX_XML {
+        return None;
+    }
+    let mut digests = records.into_iter().filter_map(|record| match record {
+        crate::dns::Record::Txt(parts) => pacc_digest(&parts.concat()).map(str::to_owned),
+        _ => None,
+    });
+    let expected = digests.next()?;
+    if digests.next().is_some() || expected != mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
+        return None;
+    }
+    let document: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let address = document.get("protocols")?.get("jmap")?.get("url")?.as_str()?;
+    if address.len() > 2048 || address.contains('#') || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let url = crate::http::Url::parse(address).ok()?;
+    if !url.https || url.port != 443 || jmap_host(&url.host).is_none() {
+        return None;
+    }
+    Some(format!("{}{}", url.origin(), url.path))
+}
+
 /// Discover a JMAP candidate separately from traditional autoconfiguration. The organisation's
 /// DNS and domain switches apply. No username, password, cookie or bearer token is sent, and
 /// a failure leaves the existing IMAP/POP/Exchange discovery paths untouched.
@@ -409,7 +454,7 @@ pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate
     discover_jmap_with(
         email,
         rules,
-        &mut |name| crate::dns::lookup(name, crate::dns::SRV),
+        &mut crate::dns::lookup,
         &mut |url| {
             let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json");
             crate::http::Conn::open(url).ok()?.send(&request).ok()
@@ -421,7 +466,7 @@ pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate
 fn discover_jmap_with(
     email: &str,
     rules: &DiscoverRules,
-    srv: &mut impl FnMut(&str) -> Vec<crate::dns::Record>,
+    lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
     fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
     draw: &mut impl FnMut(u32) -> u32,
 ) -> Option<JmapCandidate> {
@@ -431,7 +476,7 @@ fn discover_jmap_with(
     }
     let domain = jmap_host(domain)?;
     if rules.dns {
-        let records = srv(&format!("_jmap._tcp.{domain}"));
+        let records = lookup(&format!("_jmap._tcp.{domain}"), crate::dns::SRV);
         // DNS represents the root target as an empty string. An explicit no-service
         // answer must not be interpreted as a server on the email domain.
         if records.iter().any(|r| matches!(r, crate::dns::Record::Srv { target, .. } if target.is_empty() || target == ".")) {
@@ -444,7 +489,24 @@ fn discover_jmap_with(
         }
     }
     if rules.domain {
-        return probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", fetch);
+        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", fetch) {
+            return Some(candidate);
+        }
+        // PACC is an additional discovery path, not a reason to bypass either policy
+        // switch or an explicit SRV service-unavailable record.
+        if rules.dns {
+            let records = lookup(&format!("_ua-auto-config.{domain}"), crate::dns::TXT);
+            if records.iter().any(|record| matches!(record, crate::dns::Record::Txt(parts) if pacc_digest(&parts.concat()).is_some())) {
+                let address = format!("https://ua-auto-config.{domain}/.well-known/user-agent-configuration.json");
+                // Do not follow configuration document redirects. Session probing below
+                // retains its existing bounded HTTPS redirect and approval rules.
+                let response = fetch(&address)?;
+                if response.ok() {
+                    let url = pacc_jmap_url(records, &response.body)?;
+                    return probe_jmap(&url, "JMAP PACC", fetch);
+                }
+            }
+        }
     }
     None
 }
@@ -495,7 +557,8 @@ mod jmap_discovery_tests {
         let candidate = discover_jmap_with(
             "alice@example.org",
             &DiscoverRules::default(),
-            &mut |name| {
+            &mut |name, kind| {
+                assert_eq!(kind, crate::dns::SRV);
                 assert_eq!(name, "_jmap._tcp.example.org");
                 vec![srv(10, 100, 443, "backup.example.org"), srv(0, 0, 443, "low.example.org"), srv(0, 5, 8443, "mail.example.org.")]
             },
@@ -522,7 +585,7 @@ mod jmap_discovery_tests {
         let candidate = discover_jmap_with(
             "alice@Example.ORG",
             &DiscoverRules::default(),
-            &mut |_| vec![srv(0, 1, 443, "bad.example.org")],
+            &mut |_, _| vec![srv(0, 1, 443, "bad.example.org")],
             &mut |url| {
                 asked.push(url.to_string());
                 let body = if url.contains("bad.example.org") {
@@ -565,17 +628,77 @@ mod jmap_discovery_tests {
         assert!(found.requires_authentication);
     }
 
+    fn pacc_record(body: &[u8]) -> Record {
+        let digest = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref());
+        Record::Txt(vec!["v=UAAC1; a=sha256; ".into(), format!("d={digest}")])
+    }
+
+    #[test]
+    fn pacc_fallback_probes_the_advertised_session() {
+        let body = br#"{"protocols":{"jmap":{"url":"https://mail.example.org/jmap/session"}}}"#;
+        let mut asked = Vec::new();
+        let found = discover_jmap_with(
+            "alice@example.org",
+            &DiscoverRules::default(),
+            &mut |name, kind| match (name, kind) {
+                ("_jmap._tcp.example.org", crate::dns::SRV) => Vec::new(),
+                ("_ua-auto-config.example.org", crate::dns::TXT) => vec![pacc_record(body)],
+                _ => panic!("unexpected DNS query"),
+            },
+            &mut |url| {
+                asked.push(url.to_string());
+                match url {
+                    "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => {
+                        Some(Response { status: 200, body: body.to_vec(), ..Response::default() })
+                    }
+                    "https://mail.example.org/jmap/session" => Some(challenge()),
+                    _ => None,
+                }
+            },
+            &mut |_| 0,
+        )
+        .unwrap();
+        assert_eq!(found.session_url, "https://mail.example.org/jmap/session");
+        assert_eq!(found.source, "JMAP PACC");
+        assert!(found.requires_authentication);
+        assert_eq!(asked.len(), 3);
+    }
+
+    #[test]
+    fn pacc_rejects_modified_documents_ambiguous_digests_and_unsafe_urls() {
+        let body = br#"{"protocols":{"jmap":{"url":"https://mail.example.org/jmap/session"}}}"#;
+        assert!(pacc_jmap_url(vec![pacc_record(body)], body).is_some());
+        assert!(pacc_jmap_url(vec![pacc_record(b"other document")], body).is_none());
+        assert!(pacc_jmap_url(vec![pacc_record(body), pacc_record(body)], body).is_none());
+        assert!(pacc_jmap_url(Vec::new(), body).is_none());
+        for record in ["v=UAAC1; a=sha256", "v=UAAC1; a=SHA256; d=x", "v=UAAC1; v=UAAC1; a=sha256; d=x"] {
+            assert!(pacc_digest(record).is_none());
+        }
+        assert_eq!(pacc_digest("d=x; extra=y; a = sha256; v=UAAC1"), Some("x"));
+        for url in ["http://mail.example.org/session", "https://user@mail.example.org/session", "https://mail.example.org:8443/session"] {
+            let body = serde_json::json!({"protocols": {"jmap": {"url": url}}}).to_string();
+            assert!(pacc_jmap_url(vec![pacc_record(body.as_bytes())], body.as_bytes()).is_none());
+        }
+    }
+
     #[test]
     fn jmap_respects_discovery_rules_and_no_service_record() {
         let off = DiscoverRules { dns: false, domain: false, ..DiscoverRules::default() };
         assert!(
-            discover_jmap_with("alice@example.org", &off, &mut |_| panic!("DNS disabled"), &mut |_| panic!("domain disabled"), &mut |_| 0).is_none()
+            discover_jmap_with(
+                "alice@example.org",
+                &off,
+                &mut |_, _| panic!("DNS disabled"),
+                &mut |_| panic!("domain disabled"),
+                &mut |_| 0,
+            )
+            .is_none()
         );
         assert!(
             discover_jmap_with(
                 "alice@example.org",
                 &DiscoverRules::default(),
-                &mut |_| vec![srv(0, 0, 0, "")],
+                &mut |_, _| vec![srv(0, 0, 0, "")],
                 &mut |_| panic!("service explicitly unavailable"),
                 &mut |_| 0,
             )
@@ -585,7 +708,7 @@ mod jmap_discovery_tests {
             discover_jmap_with(
                 "alice@bad.example/path",
                 &DiscoverRules::default(),
-                &mut |_| panic!("invalid domain"),
+                &mut |_, _| panic!("invalid domain"),
                 &mut |_| panic!("invalid domain"),
                 &mut |_| 0
             )
