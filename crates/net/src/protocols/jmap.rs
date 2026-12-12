@@ -66,6 +66,11 @@ impl Client {
         Ok(Client(block_on(mailcraft_jmap::Client::connect(Blocking, url, user, secret, bearer))?))
     }
 
+    /// Capabilities and account permissions advertised by the authenticated JMAP server.
+    pub fn capabilities(&self) -> &mailcraft_jmap::SessionCapabilities {
+        self.0.capabilities()
+    }
+
     /// Carry a new OAuth access token from now on.
     pub fn set_bearer(&mut self, token: &str) {
         self.0.set_bearer(token);
