@@ -144,7 +144,8 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         && !consumer
         && !f.email.trim().is_empty()
         && !f.password.is_empty()
-        && (f.kind != AccountKind::Jmap || !f.jmap_url.trim().is_empty());
+        && (f.kind != AccountKind::Jmap || (!f.jmap_url.trim().is_empty() && jmap_approved(f)))
+        && (s.jmap_only || f.kind_chosen || !s.discovered.get(&f.email.trim().to_ascii_lowercase()).is_some_and(Option::is_none));
     let anyway = (said.anyway && !running).then_some("Add anyway");
     let (ok, add_anyway, cancel) = buttons_also(ui, t, "Connect", ready, anyway, running.then_some(checking::RUNNING));
     if ok {
@@ -180,17 +181,6 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
     {
         field_label(ui, "Email address");
         let r = ui.add_sized([w, h], crate::widgets::line_edit(&mut f.email).hint_text(tl!("you@example.com")));
-        if r.changed() {
-            // A previously accepted discovery result belongs to the old address, not the new
-            // one. Keep manually entered endpoints, but require a new choice for a new address.
-            if let Some(old) = f.found_for.as_deref()
-                && !old.eq_ignore_ascii_case(f.email.trim())
-                && let Some(Some((Some(c), _))) = s.discovered.get(old)
-                && c.jmap.as_deref() == Some(f.jmap_url.as_str())
-            {
-                f.jmap_url.clear();
-            }
-        }
         if r.changed() && !f.servers_edited {
             f.guess();
             f.found_for = None;
@@ -224,11 +214,19 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
                 }
                 None => f.guess_pop(),
             }
-            f.username = if c.username.eq_ignore_ascii_case(&email) { String::new() } else { c.username.clone() };
+            let username = if c.username.eq_ignore_ascii_case(&email) { String::new() } else { c.username.clone() };
+            if f.kind == AccountKind::Jmap {
+                f.other_username = username;
+            } else {
+                f.username = username;
+            }
             let dav = c.dav.clone().unwrap_or_default();
             (f.found_caldav, f.found_carddav) = (dav.caldav, dav.carddav);
             f.found_for = Some(email.clone());
             f.found_source = Some(source.clone());
+        }
+        if !s.jmap_only && !f.check.running(s) {
+            prefer_jmap(f, s, &email);
         }
         ui.add_space(6.0);
         field_label(ui, "Your name");
@@ -246,26 +244,64 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
     }
 }
 
-/// A DNS or well-known result is only a candidate, not an authenticated server. Show the
-/// final destination before the user chooses it, including a different host or HTTPS port.
-/// Never switch the protocol or send credentials just because discovery found a candidate.
+/// Update the independent JMAP candidate once per address, even when traditional server
+/// fields were edited. An explicit protocol choice or manual endpoint is never overwritten.
+fn prefer_jmap(f: &mut AccountForm, s: &Session, email: &str) {
+    if let Some((old_email, old_url)) = &f.jmap_candidate
+        && old_email != email
+    {
+        if f.jmap_url.trim() == old_url {
+            f.jmap_url.clear();
+        }
+        f.jmap_candidate = None;
+        f.jmap_approved = false;
+        if !f.kind_chosen && f.kind == AccountKind::Jmap {
+            f.select_kind(AccountKind::Imap);
+        }
+    }
+    let Some(Some((Some(c), _))) = s.discovered.get(email) else { return };
+    let Some(url) = c.jmap.as_deref().filter(|url| !url.is_empty()) else { return };
+    if f.jmap_candidate.as_ref().is_some_and(|(address, found)| address == email && found == url) {
+        return;
+    }
+    // A changed discovery result invalidates its old approval and replaces only the old
+    // automatic value. A manually typed URL stays as it is.
+    let automatic = f.jmap_url.is_empty() || f.jmap_candidate.as_ref().is_some_and(|(_, old)| f.jmap_url.trim() == old);
+    f.jmap_candidate = Some((email.to_owned(), url.to_owned()));
+    f.jmap_approved = false;
+    if automatic {
+        f.jmap_url = url.to_owned();
+    }
+    if !f.kind_chosen && !f.servers_edited && f.kind == AccountKind::Imap {
+        f.select_kind(AccountKind::Jmap);
+    }
+    if f.kind == AccountKind::Jmap {
+        f.advanced = true;
+    }
+}
+
+/// A discovered endpoint is only a candidate, not an authenticated server. Manual endpoints
+/// remain usable; a discovered endpoint needs explicit approval for this address and URL.
+fn jmap_approved(f: &AccountForm) -> bool {
+    f.jmap_candidate.as_ref().is_none_or(|(email, url)| {
+        url != f.jmap_url.trim() || (f.jmap_approved && email.eq_ignore_ascii_case(f.email.trim()))
+    })
+}
+
+/// Show the final destination and ask for approval before the first authenticated check.
 fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
-    let email = f.email.trim().to_ascii_lowercase();
-    let Some(Some((Some(c), _))) = s.discovered.get(&email) else { return };
-    let Some(url) = c.jmap.as_deref() else { return };
-    if f.kind == AccountKind::Jmap && !f.jmap_url.is_empty() {
+    let Some((email, url)) = &f.jmap_candidate else { return };
+    if !email.eq_ignore_ascii_case(f.email.trim()) || (f.kind == AccountKind::Jmap && jmap_approved(f)) {
         return;
     }
     ui.add_space(4.0);
     about(ui, t, &tf!("Possible JMAP server: {url}", url = url));
     about(ui, t, tl!("Only use this server if you trust it with your password."));
     if ui.add_enabled(!f.check.running(s), egui::Button::new(tl!("Use this JMAP server"))).clicked() {
-        f.kind = AccountKind::Jmap;
-        f.jmap_url = url.to_owned();
-        if !f.servers_edited {
-            f.username.clear();
-        }
-        f.found_for = Some(email);
+        f.jmap_url = url.clone();
+        f.jmap_approved = true;
+        f.kind_chosen = true;
+        f.select_kind(AccountKind::Jmap);
         f.advanced = true;
     }
 }
@@ -274,13 +310,16 @@ fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
 fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, said: &Said, acts: &mut Vec<Action>) {
     let w = ui.available_width();
     if !s.jmap_only {
-        let was = f.kind;
-        // Five kinds: a list to pick from rather than a block of choices.
+        let mut chosen = f.kind;
+        // Five kinds remain available, including the automatically configured alternatives.
         let kinds = [AccountKind::Imap, AccountKind::Pop, AccountKind::Jmap, AccountKind::Graph, AccountKind::Ews];
-        kind_choice(ui, "account-kind", &mut f.kind, &kinds);
-        // POP just chosen: its server named after the IMAP one, unless one is in.
-        if f.kind == AccountKind::Pop && was != AccountKind::Pop && f.pop_host.is_empty() {
-            f.guess_pop();
+        ui.add_enabled_ui(!f.check.running(s), |ui| kind_choice(ui, "account-kind", &mut chosen, &kinds));
+        if chosen != f.kind {
+            f.kind_chosen = true;
+            f.select_kind(chosen);
+            if chosen == AccountKind::Pop && f.pop_host.is_empty() {
+                f.guess_pop();
+            }
         }
         ui.add_space(2.0);
         about(ui, t, kind_about(f.kind));
@@ -308,9 +347,13 @@ fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, sa
         }
         AccountKind::Jmap => {
             field_label(ui, "JMAP session address");
-            f.servers_edited |= ui
+            if ui
                 .add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.jmap_url).hint_text("https://api.example.com/jmap/session"))
-                .changed();
+                .changed()
+            {
+                f.kind_chosen = true;
+                f.jmap_approved = false;
+            }
             ui.add_space(6.0);
             field_label(ui, "User name");
             ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.username).hint_text(tl!("Usually the email address")));

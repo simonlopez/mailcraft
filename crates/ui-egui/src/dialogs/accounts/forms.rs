@@ -24,8 +24,15 @@ pub struct AccountForm {
     pub sign_in: SignInMethods,
     /// The kind of mail server: each kind uses its own fields below.
     pub kind: AccountKind,
-    /// JMAP: its session address.
+    /// Discovery may prefer JMAP only until the user chooses a protocol.
+    pub kind_chosen: bool,
+    /// JMAP: its session address, filled independently of IMAP/POP settings.
     pub jmap_url: String,
+    /// The email and endpoint last discovered; approval belongs to this exact pair.
+    pub jmap_candidate: Option<(String, String)>,
+    pub jmap_approved: bool,
+    /// Keep the other protocol's user name when switching to or from JMAP.
+    pub other_username: String,
     /// EWS: the Exchange server's address or name (empty: Autodiscover finds it).
     pub ews_url: String,
     /// The User-Agent EWS requests name (issue #9); empty for MailCraft's.
@@ -278,6 +285,18 @@ impl PopKeep {
 }
 
 impl AccountForm {
+    /// Switch protocols without borrowing a traditional mail login for JMAP or losing it.
+    pub(super) fn select_kind(&mut self, kind: AccountKind) {
+        if self.kind != kind {
+            if (self.kind == AccountKind::Jmap) != (kind == AccountKind::Jmap) {
+                std::mem::swap(&mut self.username, &mut self.other_username);
+            }
+            self.kind = kind;
+            self.check = Check::default();
+            self.error = None;
+        }
+    }
+
     pub(crate) fn guess(&mut self) {
         let g = AccountConfig::guess(&self.email);
         self.imap_host = g.imap.host;

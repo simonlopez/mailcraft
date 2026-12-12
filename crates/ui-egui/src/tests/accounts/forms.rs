@@ -9,6 +9,8 @@ use super::*;
 use crate::Action;
 use crate::dialogs::{AccountForm, AccountKind};
 
+mod discovery;
+
 /// What a dialog drew (each text and where), what it asked for, and the params it gives then.
 struct Look {
     texts: Vec<(String, egui::Rect)>,
