@@ -103,6 +103,7 @@ fn raw_preview_persists_state_with_objects_and_rejects_wrong_scope() {
         endpoint: endpoint.into(), login: "me".into(), principal: "me".into(),
         account: "a".into(), state: state.into(),
         objects: std::collections::BTreeMap::from([("e".into(), serde_json::json!({"id":"e","extension":{"unknown":true}}))]),
+        writable_ids: Default::default(),
     };
     let raw = JmapRawPim { calendars: Some(source("calendar-1")), contacts: Some(source("contact-1")) };
     p.merge_jmap_raw_preview(&preview, &raw, endpoint, "me");
