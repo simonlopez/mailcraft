@@ -174,6 +174,17 @@ impl Client {
         Ok(block_on(self.0.create_sieve(account, state, name, blob))?)
     }
 
+    /// Edit or destroy one reviewed inactive personal script, without changing activation.
+    pub fn edit_sieve(
+        &self,
+        account: &str,
+        state: &str,
+        expected: &mailcraft_jmap::SieveScript,
+        edit: mailcraft_jmap::SieveEdit,
+    ) -> Result<mailcraft_jmap::MutationOutcome> {
+        Ok(block_on(self.0.edit_sieve(account, state, expected, edit))?)
+    }
+
     /// Download script content without modifying the server's stored scripts.
     pub fn download_sieve(&self, account: &str, blob: &str) -> Result<String> {
         Ok(block_on(self.0.download_sieve(account, blob))?)

@@ -189,3 +189,105 @@ fn sieve_creation_respects_negotiated_name_and_count_limits() {
     assert!(matches!(block_on(c.create_sieve("P", "s0", "Personal", "B2")), Err(Error::No(message)) if message.contains("overQuota")));
     assert_eq!(c.http().1.borrow().len(), 2);
 }
+
+fn personal_script() -> SieveScript {
+    SieveScript { id: "S2".into(), name: Some("Personal".into()), blob_id: "B2".into(), is_active: false }
+}
+
+fn personal_listing(active: bool) -> Response {
+    let mut list = vec![json!({"id":"S2","name":"Personal","blobId":"B2","isActive":false})];
+    if active {
+        list.push(json!({"id":"Managed","name":"managed","blobId":"B1","isActive":true}));
+    }
+    collaboration_reply("SieveScript/get", json!({"accountId":"P","state":"s0","notFound":[],"list":list}))
+}
+
+#[test]
+fn sieve_edits_only_the_reviewed_inactive_script() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let updated = json!({"accountId":"P","oldState":"s0","newState":"s1","updated":{"S2":null}});
+    let destroyed = json!({"accountId":"P","oldState":"s0","newState":"s1","destroyed":["S2"]});
+    let c = service_client(
+        CAP,
+        Some(true),
+        vec![
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", updated.clone()),
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", updated),
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", destroyed),
+        ],
+    );
+    let script = personal_script();
+    for edit in [SieveEdit::Rename("Renamed".into()), SieveEdit::ReplaceBlob("B3".into()), SieveEdit::Destroy] {
+        assert_eq!(
+            block_on(c.edit_sieve("P", "s0", &script, edit)).unwrap(),
+            MutationOutcome::Applied { new_state: "s1".into(), id: "S2".into() }
+        );
+    }
+    let requests = c.http().1.borrow();
+    let args = [
+        json!({"accountId":"P","ifInState":"s0","update":{"S2":{"name":"Renamed"}}}),
+        json!({"accountId":"P","ifInState":"s0","update":{"S2":{"blobId":"B3"}}}),
+        json!({"accountId":"P","ifInState":"s0","destroy":["S2"]}),
+    ];
+    for (i, expected) in args.into_iter().enumerate() {
+        let body: Value = serde_json::from_slice(&requests[2 + 2 * i].body).unwrap();
+        assert_eq!(body["using"], json!([CORE, CAP]));
+        assert_eq!(body["methodCalls"], json!([["SieveScript/set", expected, "c0"]]));
+    }
+}
+
+#[test]
+fn sieve_edits_refuse_reserved_active_unnamed_and_potentially_included_scripts() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(true), vec![personal_listing(true)]);
+    for name in [Some("MANAGED".into()), Some("vacation".into()), None] {
+        let script = SieveScript { name, ..personal_script() };
+        assert!(matches!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::Destroy)), Err(Error::No(_))));
+    }
+    let active = SieveScript { is_active: true, ..personal_script() };
+    assert!(matches!(block_on(c.edit_sieve("P", "s0", &active, SieveEdit::Destroy)), Err(Error::No(_))));
+    let script = personal_script();
+    assert!(matches!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::Rename("managed".into()))), Err(Error::Bad(_))));
+    assert!(matches!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::Destroy)), Err(Error::No(_))));
+    assert_eq!(c.http().1.borrow().len(), 2);
+}
+
+#[test]
+fn sieve_edits_require_unchanged_metadata_and_check_mutation_results() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let unexpected = json!({"accountId":"P","oldState":"s0","newState":"s1","updated":{"S2":null,"Managed":{"isActive":false}}});
+    let refused = json!({"accountId":"P","oldState":"s0","newState":"s0","notDestroyed":{"S2":{"type":"sieveIsActive"}}});
+    let c = service_client(
+        CAP,
+        Some(true),
+        vec![
+            personal_listing(false),
+            personal_listing(false),
+            collaboration_reply("error", json!({"type":"stateMismatch"})),
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", unexpected),
+            personal_listing(false),
+            collaboration_reply("SieveScript/set", refused),
+        ],
+    );
+    let stale = SieveScript { blob_id: "Old".into(), ..personal_script() };
+    assert_eq!(block_on(c.edit_sieve("P", "s0", &stale, SieveEdit::Destroy)).unwrap(), MutationOutcome::StateMismatch);
+    let script = personal_script();
+    assert_eq!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::Destroy)).unwrap(), MutationOutcome::StateMismatch);
+    assert!(matches!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::ReplaceBlob("B3".into()))), Err(Error::Protocol(_))));
+    assert!(matches!(block_on(c.edit_sieve("P", "s0", &script, SieveEdit::Destroy)), Err(Error::No(_))));
+    assert_eq!(c.http().1.borrow().len(), 8);
+}
+
+#[test]
+fn sieve_creation_refuses_reserved_names_even_when_absent() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(true), vec![personal_listing(false), personal_listing(false)]);
+    for name in ["Managed", "VACATION"] {
+        assert!(matches!(block_on(c.create_sieve("P", "s0", name, "B3")), Err(Error::Bad(_))));
+    }
+    assert_eq!(c.http().1.borrow().len(), 3);
+}

@@ -15,6 +15,21 @@ fn sieve_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+// Current Stalwart reserves managed; earlier versions reserve vacation. Protect both
+// regardless of server branding, and do not infer ownership of unnamed scripts.
+fn protected_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("managed") || name.eq_ignore_ascii_case("vacation")
+}
+
+fn empty_set_result(key: &str, value: &Value) -> bool {
+    if key == "destroyed" { value.as_array().is_some_and(Vec::is_empty) } else { value.as_object().is_some_and(Map::is_empty) }
+}
+
+fn valid_name(name: &str, limits: &Map<String, Value>) -> bool {
+    let max = limits.get("maxSizeScriptName").and_then(Value::as_u64).unwrap_or(512).min(4096);
+    !name.is_empty() && name.len() as u64 <= max && !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 impl<H: Http> Client<H> {
     /// List server-side Sieve scripts for an advertised Sieve account (RFC 9661).
     pub async fn sieve_scripts(&self, account: &str) -> Result<Vec<Value>> {
@@ -63,13 +78,7 @@ impl<H: Http> Client<H> {
     pub async fn create_sieve(&self, account: &str, state: &str, name: &str, blob: &str) -> Result<MutationOutcome> {
         let limits = self.require_sieve(account, true)?;
         sieve_id(blob)?;
-        let max_name = limits.get("maxSizeScriptName").and_then(Value::as_u64).unwrap_or(512).min(4096);
-        if state.is_empty()
-            || state.len() > 4096
-            || name.is_empty()
-            || name.len() as u64 > max_name
-            || name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        if state.is_empty() || state.len() > 4096 || !valid_name(name, limits) {
             return Err(Error::Bad("invalid JMAP Sieve name or state".into()));
         }
         if self.capabilities.server(CORE).and_then(|c| c.get("maxObjectsInSet")).and_then(Value::as_u64) == Some(0) {
@@ -81,6 +90,9 @@ impl<H: Http> Client<H> {
         }
         if listing.scripts.iter().any(|script| script.name.as_deref() == Some(name)) {
             return Err(Error::No("alreadyExists: a script with this name exists".into()));
+        }
+        if protected_name(name) {
+            return Err(Error::Bad("reserved JMAP Sieve script name".into()));
         }
         if limits.get("maxNumberScripts").and_then(Value::as_u64).is_some_and(|max| listing.scripts.len() as u64 >= max) {
             return Err(Error::No("overQuota: script count limit reached".into()));
@@ -126,6 +138,92 @@ impl<H: Http> Client<H> {
             return Err(Error::Protocol("invalid JMAP Sieve creation acknowledgement".into()));
         }
         Ok(MutationOutcome::Applied { new_state: new_state.into(), id: id.into() })
+    }
+
+    /// Change one explicitly reviewed inactive script, without activation or retries.
+    /// The caller must select a personal script; names are not a general ownership proof.
+    /// If another script is active, only permit edits when the server explicitly does not
+    /// offer include: otherwise the inactive script might be used by the active one.
+    pub async fn edit_sieve(&self, account: &str, state: &str, expected: &SieveScript, edit: SieveEdit) -> Result<MutationOutcome> {
+        let limits = self.require_sieve(account, true)?;
+        sieve_id(&expected.id)?;
+        sieve_id(&expected.blob_id)?;
+        if state.is_empty() || state.len() > 4096 {
+            return Err(Error::Bad("a reviewed JMAP Sieve state is required".into()));
+        }
+        if expected.is_active || expected.name.as_deref().is_none_or(protected_name) {
+            return Err(Error::No("active, unnamed or reserved Sieve script cannot be edited".into()));
+        }
+        if self.capabilities.server(CORE).and_then(|c| c.get("maxObjectsInSet")).and_then(Value::as_u64) == Some(0) {
+            return Err(Error::No("server does not permit JMAP set objects".into()));
+        }
+        match &edit {
+            SieveEdit::Rename(name) if !valid_name(name, limits) || protected_name(name) => {
+                return Err(Error::Bad("invalid or reserved JMAP Sieve script name".into()));
+            }
+            SieveEdit::ReplaceBlob(blob) => sieve_id(blob)?,
+            _ => {}
+        }
+        let listing = self.sieve_listing(account).await?;
+        if listing.state != state || !listing.scripts.contains(expected) {
+            return Ok(MutationOutcome::StateMismatch);
+        }
+        let no_include = limits
+            .get("sieveExtensions")
+            .and_then(Value::as_array)
+            .is_some_and(|ext| ext.iter().all(|v| v.as_str().is_some_and(|s| !s.eq_ignore_ascii_case("include"))));
+        if !no_include && listing.scripts.iter().any(|script| script.is_active) {
+            return Err(Error::No("an active Sieve script may include this script; edit refused".into()));
+        }
+        let id = &expected.id;
+        let (change, success, failure) = match edit {
+            SieveEdit::Rename(name) => {
+                if listing.scripts.iter().any(|script| script.id != *id && script.name.as_deref() == Some(name.as_str())) {
+                    return Err(Error::No("alreadyExists: a script with this name exists".into()));
+                }
+                (json!({"update": {(id): {"name": name}}}), "updated", "notUpdated")
+            }
+            SieveEdit::ReplaceBlob(blob) => (json!({"update": {(id): {"blobId": blob}}}), "updated", "notUpdated"),
+            SieveEdit::Destroy => (json!({"destroy": [id]}), "destroyed", "notDestroyed"),
+        };
+        let mut args = change;
+        args["accountId"] = json!(account);
+        args["ifInState"] = json!(state);
+        let response = match self.call(&[CORE, SIEVE], vec![("SieveScript/set", args)]).await {
+            Err(Error::No(message)) if message.split_whitespace().next() == Some("stateMismatch") => return Ok(MutationOutcome::StateMismatch),
+            other => other?,
+        };
+        let result = service_result(&response, account)?;
+        if result.get("oldState").and_then(Value::as_str) != Some(state) {
+            return Err(Error::Protocol("JMAP Sieve edit returned the wrong old state".into()));
+        }
+        if let Some(rejected) = result.get(failure).filter(|v| !v.is_null()) {
+            let map = rejected.as_object().ok_or_else(|| Error::Protocol("invalid JMAP Sieve failure map".into()))?;
+            if !map.is_empty() {
+                if map.len() != 1 || !map.contains_key(id) {
+                    return Err(Error::Protocol("unexpected JMAP Sieve failure ID".into()));
+                }
+                set_error(Some(result), failure)?;
+            }
+        }
+        for key in ["created", "updated", "destroyed", "notCreated", "notUpdated", "notDestroyed"] {
+            if key != success && key != failure && result.get(key).is_some_and(|v| !v.is_null() && !empty_set_result(key, v)) {
+                return Err(Error::Protocol("unexpected changes during JMAP Sieve edit".into()));
+            }
+        }
+        let confirmed = if success == "destroyed" {
+            result.get(success).and_then(Value::as_array).is_some_and(|ids| ids.len() == 1 && ids[0].as_str() == Some(id.as_str()))
+        } else {
+            result.get(success).and_then(Value::as_object).is_some_and(|map| {
+                map.len() == 1
+                    && map.get(id).is_some_and(|v| v.is_null() || (v.is_object() && v.get("isActive").is_none_or(|a| a.as_bool() == Some(false))))
+            })
+        };
+        let new_state = str_at(result, "newState")?;
+        if !confirmed || new_state.is_empty() || (success == "destroyed" && new_state == state) {
+            return Err(Error::Protocol("JMAP Sieve edit not confirmed".into()));
+        }
+        Ok(MutationOutcome::Applied { new_state: new_state.into(), id: id.clone() })
     }
 
     /// Download the raw UTF-8 content of a Sieve script, using its service account, not the
