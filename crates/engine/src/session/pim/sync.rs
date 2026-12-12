@@ -306,6 +306,11 @@ impl Session {
                 p.merge_jmap_raw_preview(preview, &sync.jmap_raw, endpoint, login);
             }
         }
+        if fresh_preview {
+            for ack in &sync.jmap_edit_acks {
+                p.acknowledge_jmap_edit(ack);
+            }
+        }
         p.ensure_defaults();
         for e in sync.errors.iter().take(3) {
             self.notice(format!("calendars and contacts: {e}"), true);
