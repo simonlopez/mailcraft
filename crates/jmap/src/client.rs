@@ -94,7 +94,7 @@ fn remember_service_state(kept: &mut Option<String>, response: &Value, key: &str
     let value = response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
         .ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))?;
     if let Some(old) = kept {
-        if old != value {
+        if old.as_str() != value {
             return Err(Error::Closed("JMAP collection changed during reading; retry the snapshot".into()));
         }
     } else {
