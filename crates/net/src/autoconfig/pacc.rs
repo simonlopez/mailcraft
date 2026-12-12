@@ -118,8 +118,8 @@ pub(super) fn discover(
 
 /// Retain organisation-specific settings and non-email login names. Prefer complete
 /// PACC mail pairs over guesses. A PACC URL is never itself a verified JMAP session.
-pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings) -> Option<Found> {
-    let complete = settings.imap.is_some() && settings.submit.is_some();
+pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, legacy: bool) -> Option<Found> {
+    let complete = settings.submit.is_some() && (settings.imap.is_some() || settings.pop.is_some());
     let mut found = match found {
         Some(found) => found,
         None if complete => Found { config: AccountConfig::guess(email), source: "PACC".into() },
@@ -129,19 +129,29 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings) -> O
         return Some(found);
     }
     let c = &mut found.config;
-    if let (Some(imap), Some(submit)) = (&settings.imap, &settings.submit) {
-        c.imap = imap.clone();
-        c.smtp = submit.clone();
-    }
-    if let Some(pop) = &settings.pop
-        && (complete || settings.submit.as_ref() == Some(&c.smtp))
-    {
-        c.pop = Some(pop.clone());
+    if let Some(submit) = &settings.submit {
+        if let Some(imap) = &settings.imap {
+            if &c.smtp != submit {
+                c.pop = None;
+            }
+            c.imap = imap.clone();
+            c.smtp = submit.clone();
+        } else if settings.pop.is_some() && !legacy {
+            // A POP-only provider must not be presented as having discovered IMAP.
+            c.imap = ServerConfig::default();
+            c.smtp = submit.clone();
+        }
+        if let Some(pop) = &settings.pop
+            && submit == &c.smtp
+        {
+            c.pop = Some(pop.clone());
+        }
     }
     // Discovered DAV addresses aren't shown in the traditional mail wizard. Limit
     // them to the incoming mail host rather than forwarding credentials to a new host.
+    let mail_host = if c.imap.host.is_empty() { c.pop.as_ref().map_or("", |pop| pop.host.as_str()) } else { c.imap.host.as_str() };
     let own_url = |address: &Option<String>| {
-        address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == c.imap.host)).cloned().unwrap_or_default()
+        address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == mail_host)).cloned().unwrap_or_default()
     };
     let (caldav, carddav) = (own_url(&settings.caldav), own_url(&settings.carddav));
     if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
@@ -198,7 +208,7 @@ mod tests {
         assert_eq!(settings.jmap.as_deref(), Some("https://mail.example.org/jmap/session"));
         assert_eq!(settings.webdav.as_deref(), Some("https://mail.example.org/dav/file/"));
         assert_eq!(settings.managesieve.as_deref(), Some("mail.example.org"));
-        let found = merge("alice@example.org", None, &settings).unwrap();
+        let found = merge("alice@example.org", None, &settings, false).unwrap();
         assert_eq!(found.config.imap, ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls });
         assert_eq!(found.config.smtp, ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls });
         assert_eq!(found.config.pop, Some(ServerConfig { host: "mail.example.org".into(), port: 995, security: Security::Tls }));
@@ -209,16 +219,29 @@ mod tests {
     }
 
     #[test]
+    fn pop_only_provider_does_not_invent_imap_or_combine_different_submission_servers() {
+        let body = br#"{"protocols":{"pop3":{"host":"pop.example.org"},"submit":{"host":"smtp.example.org"}}}"#;
+        let settings = parse(&digest(body), body).unwrap();
+        let found = merge("alice@example.org", None, &settings, false).unwrap();
+        assert!(found.config.imap.host.is_empty());
+        assert_eq!(found.config.smtp.host, "smtp.example.org");
+        assert_eq!(found.config.pop.unwrap().host, "pop.example.org");
+        let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
+        let merged = merge("alice@example.org", Some(original.clone()), &settings, true).unwrap();
+        assert_eq!(merged.config, original.config, "do not combine POP with a different provider's submission server");
+    }
+
+    #[test]
     fn jmap_dav_candidates_are_separate_and_bound_to_the_session_origin() {
         let settings = parse(&digest(FULL), FULL).unwrap();
         let mut found = Found { config: AccountConfig::guess("alice@example.org"), source: "JMAP DNS".into() };
         found.config.jmap = Some("https://mail.example.org/jmap/session".into());
-        let merged = merge("alice@example.org", Some(found.clone()), &settings).unwrap();
+        let merged = merge("alice@example.org", Some(found.clone()), &settings, false).unwrap();
         let fallback = merged.config.jmap_dav_fallback.unwrap();
         assert_eq!(fallback.caldav, "https://mail.example.org/dav/cal/");
         assert_eq!(fallback.carddav, "https://mail.example.org/dav/card/");
         found.config.jmap = Some("https://mail.example.org:8443/session".into());
-        assert!(merge("alice@example.org", Some(found), &settings).unwrap().config.jmap_dav_fallback.is_none());
+        assert!(merge("alice@example.org", Some(found), &settings, false).unwrap().config.jmap_dav_fallback.is_none());
     }
 
     #[test]
@@ -250,13 +273,13 @@ mod tests {
         }
         let settings = parse(&digest(FULL), FULL).unwrap();
         let original = Found { config: AccountConfig::guess("alice@example.org"), source: "your organisation".into() };
-        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings), Some(original));
+        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings, true), Some(original));
         let body = br#"{"protocols":{"caldav":{"url":"https://other.example.net/dav"},"pop3":{"host":"bad.example/path"}}}"#;
         let settings = parse(&digest(body), body).unwrap();
         assert!(settings.pop.is_none());
-        assert!(merge("alice@example.org", None, &settings).is_none());
+        assert!(merge("alice@example.org", None, &settings, false).is_none());
         let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
-        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings), Some(original));
+        assert_eq!(merge("alice@example.org", Some(original.clone()), &settings, true), Some(original));
     }
 
     #[test]

@@ -267,11 +267,12 @@ pub fn discover_by(email: &str, rules: &DiscoverRules) -> Option<Found> {
 /// JMAP result is never itself an instruction to connect or persist an account.
 pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
     let traditional = discover_by(email, rules);
+    let legacy = traditional.is_some();
     let mut document = None;
     let jmap = discover_jmap_cached(email, rules, &mut document);
     let found = with_jmap_candidate(email, traditional, jmap);
     match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut fetch_json)) {
-        Some(settings) => pacc::merge(email, found, &settings),
+        Some(settings) => pacc::merge(email, found, &settings, legacy),
         None => found,
     }
 }

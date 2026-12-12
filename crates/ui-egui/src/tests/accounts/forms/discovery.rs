@@ -87,3 +87,44 @@ fn changing_email_invalidates_the_discovered_endpoint_and_approval() {
     assert_eq!(l.params["jmap"], URL);
     assert!(l.has("Use this JMAP server"), "{}", l.dump());
 }
+
+#[test]
+fn pop_only_discovery_selects_pop_without_overriding_explicit_imap() {
+    let mut s = session();
+    let mut config = AccountConfig::guess("zoe@example.org");
+    config.imap = ServerConfig::default();
+    config.pop = Some(ServerConfig { host: "pop.provider.example".into(), port: 995, security: Security::Tls });
+    config.smtp = ServerConfig { host: "smtp.provider.example".into(), port: 465, security: Security::Tls };
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config), "PACC".into())));
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, None);
+    assert_eq!(l.params["pop"], true);
+    assert_eq!(l.params["popHost"], "pop.provider.example");
+    let mut d = add("zoe@example.org", true, |f| f.kind_chosen = true);
+    let l = look(&s, &mut d, None);
+    assert!(l.params.get("pop").is_none());
+}
+
+#[test]
+fn discovered_dav_is_not_forwarded_after_manual_server_or_address_changes() {
+    let mut s = session();
+    let mut config = AccountConfig::guess("zoe@example.org");
+    config.dav = Some(mailcraft_engine::model::DavSettings {
+        caldav: "https://mail.example.org/dav/cal/".into(),
+        carddav: "https://mail.example.org/dav/card/".into(),
+        username: None,
+    });
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config), "PACC".into())));
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, None);
+    assert_eq!(l.params["caldav"], "https://mail.example.org/dav/cal/");
+    if let Dialog::AddAccount(f) = &mut d {
+        f.servers_edited = true;
+    }
+    assert!(look(&s, &mut d, None).params.get("caldav").is_none());
+    if let Dialog::AddAccount(f) = &mut d {
+        f.servers_edited = false;
+        f.email = "kim@example.net".into();
+    }
+    assert!(look(&s, &mut d, None).params.get("caldav").is_none());
+}

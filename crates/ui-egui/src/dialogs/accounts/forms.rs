@@ -364,7 +364,10 @@ impl AccountForm {
             p["smtpSecurity"] = json!(self.smtp_security.code());
             self.smtp_sign_in.params(&mut p);
             self.sign_in.params(&mut p);
-            if !self.found_caldav.is_empty() || !self.found_carddav.is_empty() {
+            if !self.servers_edited
+                && self.found_for.as_deref().is_some_and(|email| email.eq_ignore_ascii_case(self.email.trim()))
+                && (!self.found_caldav.is_empty() || !self.found_carddav.is_empty())
+            {
                 p["caldav"] = json!(self.found_caldav);
                 p["carddav"] = json!(self.found_carddav);
             }

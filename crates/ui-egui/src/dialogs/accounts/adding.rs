@@ -149,7 +149,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     let anyway = (said.anyway && !running).then_some("Add anyway");
     let (ok, add_anyway, cancel) = buttons_also(ui, t, "Connect", ready, anyway, running.then_some(checking::RUNNING));
     if ok {
-        if !matches!(f.kind, AccountKind::Jmap | AccountKind::Ews) && f.imap_host.is_empty() {
+        if f.kind == AccountKind::Imap && f.imap_host.is_empty() && f.found_for.is_none() {
             f.guess();
         }
         if f.kind == AccountKind::Pop && f.pop_host.trim().is_empty() {
@@ -185,6 +185,11 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
             f.guess();
             f.found_for = None;
             f.found_source = None;
+            f.found_caldav.clear();
+            f.found_carddav.clear();
+            if !f.kind_chosen && f.kind == AccountKind::Pop {
+                f.select_kind(AccountKind::Imap);
+            }
         }
         // Look the settings up once the address is typed (when the box is left).
         let email = f.email.trim().to_ascii_lowercase();
@@ -224,6 +229,9 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
             (f.found_caldav, f.found_carddav) = (dav.caldav, dav.carddav);
             f.found_for = Some(email.clone());
             f.found_source = Some(source.clone());
+            if !f.kind_chosen && f.kind == AccountKind::Imap && c.jmap.is_none() && c.imap.host.is_empty() && c.pop.is_some() {
+                f.select_kind(AccountKind::Pop);
+            }
         }
         if !s.jmap_only && !f.check.running(s) {
             prefer_jmap(f, s, &email);
@@ -272,7 +280,7 @@ fn prefer_jmap(f: &mut AccountForm, s: &Session, email: &str) {
     if automatic {
         f.jmap_url = url.to_owned();
     }
-    if !f.kind_chosen && !f.servers_edited && f.kind == AccountKind::Imap {
+    if !f.kind_chosen && !f.servers_edited && f.kind.imap_or_pop() {
         f.select_kind(AccountKind::Jmap);
     }
     if f.kind == AccountKind::Jmap {
