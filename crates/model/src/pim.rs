@@ -498,6 +498,30 @@ impl Pim {
             && !self.cards.iter().any(|c| c.dirty && c.book != LOCAL)
     }
 
+    /// Apply a preview and its raw state together, only for services that can be
+    /// accepted by the current local model. Failed/omitted services stay unchanged.
+    pub fn merge_jmap_raw_preview(&mut self, preview: &JmapPreview, raw: &JmapRawPim, endpoint: &str, login: &str) {
+        let scoped = |cache: &JmapRawService| cache.endpoint == endpoint && cache.login == login && !cache.state.is_empty();
+        let calendars = preview.calendars.is_some() && self.jmap_calendar_preview_allowed()
+            && raw.calendars.as_ref().is_some_and(scoped);
+        let contacts = preview.contacts.is_some() && self.jmap_contact_preview_allowed()
+            && raw.contacts.as_ref().is_some_and(scoped);
+        if !calendars && !contacts {
+            return;
+        }
+        let accepted = JmapPreview {
+            calendars: if calendars { preview.calendars.clone() } else { None },
+            contacts: if contacts { preview.contacts.clone() } else { None },
+        };
+        self.merge_jmap_preview(&accepted);
+        if calendars {
+            self.jmap_raw.calendars = raw.calendars.clone();
+        }
+        if contacts {
+            self.jmap_raw.contacts = raw.contacts.clone();
+        }
+    }
+
     /// Merge independently complete service previews. Preserve local edits and DAV
     /// collections, and keep a writable local default. Preview IDs are never DAV URLs.
     pub fn merge_jmap_preview(&mut self, preview: &JmapPreview) {
