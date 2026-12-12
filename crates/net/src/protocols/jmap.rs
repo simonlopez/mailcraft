@@ -81,6 +81,16 @@ impl Client {
         Ok(block_on(self.0.address_books(account))?)
     }
 
+    /// Read all calendar events in a bounded snapshot.
+    pub fn calendar_events(&self, account: &str) -> Result<mailcraft_jmap::ServiceSnapshot> {
+        Ok(block_on(self.0.calendar_events(account))?)
+    }
+
+    /// Read all contacts in a bounded snapshot.
+    pub fn contact_cards(&self, account: &str) -> Result<mailcraft_jmap::ServiceSnapshot> {
+        Ok(block_on(self.0.contact_cards(account))?)
+    }
+
     /// Read Sieve script metadata on a filtering account.
     pub fn sieve_scripts(&self, account: &str) -> Result<Vec<serde_json::Value>> {
         Ok(block_on(self.0.sieve_scripts(account))?)
