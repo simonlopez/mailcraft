@@ -147,6 +147,17 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings) -> O
     if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
         c.dav = Some(DavSettings { caldav, carddav, username: None });
     }
+    // Keep the DAV alternatives for JMAP separate from traditional mail setup.
+    // The JMAP wizard approves the final Session origin, not arbitrary DAV hosts.
+    if let Some(origin) = c.jmap.as_deref().and_then(|url| http::Url::parse(url).ok()).filter(|u| u.https).map(|u| u.origin()) {
+        let same_origin = |address: &Option<String>| {
+            address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.https && u.origin() == origin)).cloned().unwrap_or_default()
+        };
+        let (caldav, carddav) = (same_origin(&settings.caldav), same_origin(&settings.carddav));
+        if !caldav.is_empty() || !carddav.is_empty() {
+            c.jmap_dav_fallback = Some(DavSettings { caldav, carddav, username: None });
+        }
+    }
     if found.source != "PACC" && !found.source.ends_with("JMAP PACC") && complete {
         found.source.push_str("; PACC");
     }
@@ -195,6 +206,19 @@ mod tests {
         assert_eq!(dav.caldav, "https://mail.example.org/dav/cal/");
         assert_eq!(dav.carddav, "https://mail.example.org/dav/card/");
         assert!(found.config.jmap.is_none(), "JMAP still needs a probe");
+    }
+
+    #[test]
+    fn jmap_dav_candidates_are_separate_and_bound_to_the_session_origin() {
+        let settings = parse(&digest(FULL), FULL).unwrap();
+        let mut found = Found { config: AccountConfig::guess("alice@example.org"), source: "JMAP DNS".into() };
+        found.config.jmap = Some("https://mail.example.org/jmap/session".into());
+        let merged = merge("alice@example.org", Some(found.clone()), &settings).unwrap();
+        let fallback = merged.config.jmap_dav_fallback.unwrap();
+        assert_eq!(fallback.caldav, "https://mail.example.org/dav/cal/");
+        assert_eq!(fallback.carddav, "https://mail.example.org/dav/card/");
+        found.config.jmap = Some("https://mail.example.org:8443/session".into());
+        assert!(merge("alice@example.org", Some(found), &settings).unwrap().config.jmap_dav_fallback.is_none());
     }
 
     #[test]

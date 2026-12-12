@@ -323,6 +323,15 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     let oauth = p::str(v, "oauth")
         .map(str::to_string)
         .or_else(|| (graph.is_some() && password.as_deref().is_none_or(str::is_empty)).then(|| "microsoft".to_string()));
+    // Only the discovery result for this address and the selected Session URL can
+    // supply automatic DAV alternatives. Manual URLs and the browser remain separate.
+    let jmap_dav_fallback = jmap.as_ref().and_then(|endpoint| {
+        if s.jmap_only {
+            return None;
+        }
+        let Some(Some((Some(discovered), _))) = s.discovered.get(&email.trim().to_ascii_lowercase()) else { return None };
+        if discovered.jmap.as_ref() == Some(endpoint) { discovered.jmap_dav_fallback.clone() } else { None }
+    });
     let config = AccountConfig {
         id: String::new(),
         name: p::str(v, "name").map(str::to_string).unwrap_or(guess.name.clone()),
@@ -367,6 +376,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
             let carddav = crate::session::dav_address(p::str(v, "carddav").unwrap_or_default())?;
             (!caldav.is_empty() || !carddav.is_empty()).then_some(mailcraft_model::DavSettings { caldav, carddav, username: None })
         },
+        jmap_dav_fallback,
         user_agent,
         root_folder,
         trusted_certificates: Vec::new(),
@@ -554,10 +564,14 @@ pub(super) fn updated_account(s: &Session, v: &Value) -> Result<(AccountConfig, 
         }
         c.email = e.to_string();
     }
+    let previous_jmap = c.jmap.clone();
     match v.get("jmap") {
         Some(Value::String(u)) if !u.trim().is_empty() => c.jmap = Some(u.trim().to_string()),
         Some(Value::String(_) | Value::Null) => c.jmap = None,
         _ => {}
+    }
+    if c.jmap != previous_jmap {
+        c.jmap_dav_fallback = None;
     }
     if let Some(u) = p::str(v, "ews").map(str::trim).filter(|u| !u.is_empty())
         && c.ews.is_some()

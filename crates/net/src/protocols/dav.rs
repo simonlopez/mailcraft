@@ -119,6 +119,8 @@ pub struct Dav {
     /// Set while the account's server is being looked for: who may have the password then.
     /// Only for Password auth.
     guard: std::sync::Mutex<Option<guard::Guard>>,
+    /// For an automatic JMAP DAV alternative: the already approved HTTPS origin.
+    origin: Option<String>,
 }
 
 impl Dav {
@@ -128,13 +130,30 @@ impl Dav {
             auth: Auth::Password { user: user.into(), password: password.into(), basic },
             digest: std::sync::Mutex::default(),
             guard: std::sync::Mutex::default(),
+            origin: None,
         }
     }
 
     /// A session that signs in with an OAuth access token (Google's CalDAV and CardDAV), sent
     /// over https to `hosts` alone.
     pub fn bearer(token: &str, hosts: &[&str]) -> Dav {
-        Dav { auth: Auth::Bearer(bearer::Bearer::new(token, hosts)), digest: std::sync::Mutex::default(), guard: std::sync::Mutex::default() }
+        Dav {
+            auth: Auth::Bearer(bearer::Bearer::new(token, hosts)),
+            digest: std::sync::Mutex::default(),
+            guard: std::sync::Mutex::default(),
+            origin: None,
+        }
+    }
+
+    /// Scope a DAV session to the authenticated JMAP origin. All DAV methods,
+    /// returned hrefs and authenticated redirects must stay within that origin.
+    pub(crate) fn with_origin(mut self, origin: String) -> Dav {
+        self.origin = Some(origin);
+        self
+    }
+
+    fn send_signed(&self, req: &Request) -> Result<Response> {
+        if self.origin.is_some() { http::send_jmap(req) } else { http::send(req) }
     }
 
     /// Why Google refused this session's access token (a 403 for a permission it lacks, or the
@@ -211,9 +230,14 @@ impl Dav {
     /// answering it (twice at most: once more for a nonce gone stale, or another realm a redirect
     /// led to); refused again, it's the password.
     fn send(&self, req: &Request) -> Result<Response> {
+        if let Some(origin) = &self.origin
+            && !Url::parse(&req.url).is_ok_and(|u| u.https && &u.origin() == origin)
+        {
+            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved JMAP origin".into()));
+        }
         match &self.auth {
             Auth::Bearer(b) => match b.for_url(&req.url) {
-                Some(token) => http::send(&req.clone().header("Authorization", token)),
+                Some(token) => self.send_signed(&req.clone().header("Authorization", token)),
                 None => http::send(req),
             },
             Auth::Password { user, password, basic } => self.send_with_password(req, user, password, basic),
@@ -235,7 +259,7 @@ impl Dav {
                     None => (basic.to_string(), None),
                 }
             };
-            let resp = http::send(&req.clone().header("Authorization", &auth))?;
+            let resp = self.send_signed(&req.clone().header("Authorization", &auth))?;
             if resp.status != 401 || tries >= 2 {
                 return Ok(resp);
             }

@@ -40,6 +40,38 @@ fn jmap_accounts_need_no_imap_servers() {
 }
 
 #[test]
+fn discovered_jmap_dav_fallback_is_saved_separately_and_not_used_for_manual_sessions() {
+    let store = temp("jmap-dav-fallback");
+    let mut s = Session::open(Some(store), mailcraft_model::dates::Clock::new(NOW, 0));
+    let email = "alice@example.org";
+    let endpoint = "https://mail.example.org/jmap/session";
+    let fallback = mailcraft_model::DavSettings {
+        caldav: "https://mail.example.org/dav/cal/".into(),
+        carddav: "https://mail.example.org/dav/card/".into(),
+        username: None,
+    };
+    let mut found = mailcraft_model::AccountConfig::guess(email);
+    found.jmap = Some(endpoint.into());
+    found.jmap_dav_fallback = Some(fallback.clone());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
+    let id = s.run("account.add", &json!({"email": email, "password": "pw", "jmap": endpoint})).unwrap()["account"].as_str().unwrap().to_string();
+    let config = &s.account(&id).unwrap().config;
+    assert_eq!(config.jmap_dav_fallback.as_ref(), Some(&fallback));
+    assert!(config.dav.is_none());
+    let root = s.store.as_ref().unwrap().root().to_path_buf();
+    let again = Session::open(Some(Store::open(&root).unwrap()), mailcraft_model::dates::Clock::new(NOW, 0));
+    assert_eq!(again.account(&id).unwrap().config.jmap_dav_fallback.as_ref(), Some(&fallback));
+
+    let mut manual = Session::blank();
+    manual.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found)), source: "PACC".into() });
+    let id = manual.run("account.add", &json!({"email": email, "password": "pw", "jmap": "https://manual.example.org/session"})).unwrap()["account"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(manual.account(&id).unwrap().config.jmap_dav_fallback.is_none());
+}
+
+#[test]
 fn oauth_accounts_sign_in_through_the_browser() {
     let store = temp("oauth");
     let mut s = Session::open(Some(store.clone()), mailcraft_model::dates::Clock::new(NOW, 0));

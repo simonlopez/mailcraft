@@ -191,17 +191,17 @@ impl Worker {
     fn dav_pass(&mut self) -> Result<()> {
         let given = self.acc.dav.clone().unwrap_or_default();
         let pim = self.pim_taken_in();
-        let dav = self.dav_client()?;
+        let mut dav = self.dav_client()?;
         let host = self.acc.pop.as_ref().map_or(self.acc.imap.host.as_str(), |p| p.host.as_str());
         // Google OAuth: use its CalDAV and CardDAV endpoints when no address is given.
         let google = self.acc.oauth.as_deref() == Some("google") && given.username.is_none();
-        let caldav = if google && given.caldav.trim().is_empty() {
+        let mut caldav = if google && given.caldav.trim().is_empty() {
             let email_enc = crate::http::pct(&self.acc.email);
             Some(format!("https://apidata.googleusercontent.com/caldav/v2/{email_enc}/events"))
         } else {
             Some(given.caldav.clone()).filter(|c| !c.trim().is_empty())
         };
-        let carddav = if google && given.carddav.trim().is_empty() {
+        let mut carddav = if google && given.carddav.trim().is_empty() {
             let email_enc = crate::http::pct(&self.acc.email);
             Some(format!("https://www.googleapis.com/carddav/v1/principals/{email_enc}/lists/default/"))
         } else {
@@ -218,6 +218,16 @@ impl Worker {
             _ => (false, false),
         };
         let prefer = jmap_first(capabilities, &given, &pim);
+        if matches!(self.conn, Some(Conn::Jmap(_)))
+            && self.acc.oauth.is_none()
+            && let Some(endpoint) = self.acc.jmap.as_deref()
+            && let Some(fallback) = self.acc.jmap_dav_fallback.as_ref()
+            && let Some((origin, automatic)) = scoped_dav_fallback(endpoint, fallback, &given, &pim, prefer)
+        {
+            caldav = (!automatic.caldav.is_empty()).then_some(automatic.caldav);
+            carddav = (!automatic.carddav.is_empty()).then_some(automatic.carddav);
+            dav = dav.with_origin(origin);
+        }
         let at = crate::dav::Where {
             email: &self.acc.email,
             username: &self.acc.username,
@@ -391,6 +401,36 @@ fn jmap_first(capable: (bool, bool), given: &mailcraft_model::DavSettings, pim: 
     )
 }
 
+/// An automatic DAV alternative may only use the authenticated Session's HTTPS origin.
+/// Do not change the trust policy for an explicit DAV configuration or an existing DAV
+/// home on another server. The remaining service can still use ordinary DAV discovery.
+fn scoped_dav_fallback(
+    endpoint: &str,
+    fallback: &mailcraft_model::DavSettings,
+    given: &mailcraft_model::DavSettings,
+    pim: &mailcraft_model::pim::Pim,
+    prefer: (bool, bool),
+) -> Option<(String, mailcraft_model::DavSettings)> {
+    if given.username.is_some() || !given.caldav.trim().is_empty() || !given.carddav.trim().is_empty() || fallback.username.is_some() {
+        return None;
+    }
+    let url = crate::http::Url::parse(endpoint).ok()?;
+    if !url.https {
+        return None;
+    }
+    let origin = url.origin();
+    let same = |address: &str| crate::http::Url::parse(address).is_ok_and(|u| u.https && u.origin() == origin);
+    if [&pim.caldav_home, &pim.carddav_home].into_iter().flatten().any(|home| !home.is_empty() && !same(home)) {
+        return None;
+    }
+    let caldav = if !prefer.0 && same(&fallback.caldav) { fallback.caldav.clone() } else { String::new() };
+    let carddav = if !prefer.1 && same(&fallback.carddav) { fallback.carddav.clone() } else { String::new() };
+    if caldav.is_empty() && carddav.is_empty() {
+        return None;
+    }
+    Some((origin, mailcraft_model::DavSettings { caldav, carddav, username: None }))
+}
+
 /// The system's time zone, for calendar times written without one (`UTC` when it can't say).
 fn system_zone() -> mailcraft_model::zone::Zone {
     iana_time_zone::get_timezone().ok().and_then(|z| mailcraft_model::zone::Zone::named(&z)).unwrap_or_default()
@@ -430,6 +470,31 @@ mod tests {
         assert_eq!(jmap_first((true, true), &given, &pim), (true, false));
         pim.caldav_home = Some("https://calendar.example.org/home/".into());
         assert_eq!(jmap_first((true, true), &given, &pim), (false, false));
+    }
+
+    #[test]
+    fn automatic_dav_fallback_is_scoped_and_only_for_missing_services() {
+        use mailcraft_model::{DavSettings, pim::Pim};
+
+        let mut pim = Pim::default();
+        let fallback = DavSettings {
+            caldav: "https://mail.example.org/dav/cal/".into(),
+            carddav: "https://mail.example.org/dav/card/".into(),
+            username: None,
+        };
+        let mut given = DavSettings::default();
+        let endpoint = "https://mail.example.org/jmap/session";
+        assert!(scoped_dav_fallback(endpoint, &fallback, &given, &pim, (true, true)).is_none());
+        let (origin, chosen) = scoped_dav_fallback(endpoint, &fallback, &given, &pim, (true, false)).unwrap();
+        assert_eq!(origin, "https://mail.example.org");
+        assert!(chosen.caldav.is_empty());
+        assert_eq!(chosen.carddav, fallback.carddav);
+        assert!(scoped_dav_fallback("https://mail.example.org:8443/session", &fallback, &given, &pim, (false, false)).is_none());
+        given.caldav = "https://other.example.org/cal/".into();
+        assert!(scoped_dav_fallback(endpoint, &fallback, &given, &pim, (false, false)).is_none());
+        given.caldav.clear();
+        pim.caldav_home = Some("https://other.example.org/cal/".into());
+        assert!(scoped_dav_fallback(endpoint, &fallback, &given, &pim, (false, false)).is_none());
     }
 
     /// A sync waits for the engine to take in the one sent before, for a while at most; the first
