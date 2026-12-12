@@ -35,7 +35,7 @@ impl JmapEditField {
     /// Scheduling changes and complex recurrence are not safe in this initial
     /// write path, even if the user's edit only changes a title.
     pub fn current(self, object: &Value) -> Result<Option<Value>, &'static str> {
-        let nonempty = |key| object.get(key).is_some_and(|v| match v {
+        let nonempty = |key: &str| object.get(key).is_some_and(|v| match v {
             Value::Null => false,
             Value::Object(o) => !o.is_empty(),
             Value::Array(a) => !a.is_empty(),
@@ -44,7 +44,7 @@ impl JmapEditField {
         if self.calendar() {
             if object.get("@type").is_some_and(|v| v.as_str() != Some("Event"))
                 || ["participants", "replyTo", "organizer", "recurrenceRules", "recurrenceOverrides",
-                    "excludedRecurrenceRules", "recurrenceId"].iter().any(|key| nonempty(key))
+                    "excludedRecurrenceRules", "recurrenceId"].iter().any(|&key| nonempty(key))
             {
                 return Err("meeting or recurring event editing is not yet supported by JMAP");
             }
