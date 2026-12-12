@@ -76,7 +76,17 @@ impl Data {
         if path == "/.well-known/jmap" {
             let session = json!({
                 "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": MAX_GET}, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}, "urn:ietf:params:jmap:quota": {}, "urn:ietf:params:jmap:vacationresponse": {}},
-                "accounts": {ACCOUNT: {"name": USER}},
+                "accounts": {ACCOUNT: {
+                    "name": USER,
+                    "isPersonal": true,
+                    "isReadOnly": false,
+                    "accountCapabilities": {
+                        "urn:ietf:params:jmap:mail": {},
+                        "urn:ietf:params:jmap:submission": {},
+                        "urn:ietf:params:jmap:quota": {},
+                        "urn:ietf:params:jmap:vacationresponse": {}
+                    }
+                }},
                 "primaryAccounts": {"urn:ietf:params:jmap:mail": ACCOUNT, "urn:ietf:params:jmap:submission": ACCOUNT},
                 "username": USER,
                 "apiUrl": "/api/",
