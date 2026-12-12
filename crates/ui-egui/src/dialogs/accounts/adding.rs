@@ -42,8 +42,16 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
             checking::scroll_to_said(ui);
         }
     }
-    let said = f.check.said(s, f.smtp_sign_in.own);
+    let mut said = f.check.said(s, f.smtp_sign_in.own);
+    // Never save a JMAP account whose authenticated Session check failed, even when the
+    // failure would normally permit adding an unavailable traditional mail server anyway.
+    if f.check.checked_params().is_some_and(|p| p.get("jmap").is_some()) {
+        said.anyway = false;
+    }
     basics(ui, f, s, &said, acts);
+    if !s.jmap_only {
+        offer_jmap(ui, f, s, t);
+    }
     // What looking the servers up found: only IMAP and POP have servers to look up.
     if f.kind.imap_or_pop() {
         found_note(ui, f, s, t);
@@ -172,6 +180,17 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
     {
         field_label(ui, "Email address");
         let r = ui.add_sized([w, h], crate::widgets::line_edit(&mut f.email).hint_text(tl!("you@example.com")));
+        if r.changed() {
+            // A previously accepted discovery result belongs to the old address, not the new
+            // one. Keep manually entered endpoints, but require a new choice for a new address.
+            if let Some(old) = f.found_for.as_deref()
+                && !old.eq_ignore_ascii_case(f.email.trim())
+                && let Some(Some((Some(c), _))) = s.discovered.get(old)
+                && c.jmap.as_deref() == Some(f.jmap_url.as_str())
+            {
+                f.jmap_url.clear();
+            }
+        }
         if r.changed() && !f.servers_edited {
             f.guess();
             f.found_for = None;
@@ -227,6 +246,30 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
     }
 }
 
+/// A DNS or well-known result is only a candidate, not an authenticated server. Show the
+/// final destination before the user chooses it, including a different host or HTTPS port.
+/// Never switch the protocol or send credentials just because discovery found a candidate.
+fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
+    let email = f.email.trim().to_ascii_lowercase();
+    let Some(Some((Some(c), _))) = s.discovered.get(&email) else { return };
+    let Some(url) = c.jmap.as_deref() else { return };
+    if f.kind == AccountKind::Jmap && !f.jmap_url.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    about(ui, t, &tf!("Possible JMAP server: {url}", url = url));
+    about(ui, t, tl!("Only use this server if you trust it with your password."));
+    if ui.add_enabled(!f.check.running(s), egui::Button::new(tl!("Use this JMAP server"))).clicked() {
+        f.kind = AccountKind::Jmap;
+        f.jmap_url = url.to_owned();
+        if !f.servers_edited {
+            f.username.clear();
+        }
+        f.found_for = Some(email);
+        f.advanced = true;
+    }
+}
+
 /// The server settings, opened: the kind of server, what it is, then that kind's own rows.
 fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, said: &Said, acts: &mut Vec<Action>) {
     let w = ui.available_width();
@@ -265,7 +308,7 @@ fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, sa
         }
         AccountKind::Jmap => {
             field_label(ui, "JMAP session address");
-            ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.jmap_url).hint_text("https://api.example.com/jmap/session"));
+            f.servers_edited |= ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.jmap_url).hint_text("https://api.example.com/jmap/session")).changed();
             ui.add_space(6.0);
             field_label(ui, "User name");
             ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.username).hint_text(tl!("Usually the email address")));
@@ -390,6 +433,10 @@ fn found_note(ui: &mut Ui, f: &AccountForm, s: &Session, t: &Tokens) {
     match (&f.found_source, s.discovered.get(&email)) {
         // Said plainly (it named where they came from: "the ISP database", in English), in grey:
         // nothing to act on.
+        (Some(source), _) if source.starts_with("guessed IMAP/SMTP settings") && f.found_for.as_deref() == Some(email.as_str()) => {
+            ui.add_space(4.0);
+            about(ui, t, tl!("No published IMAP/SMTP settings: check the server names under Server settings."));
+        }
         (Some(_), _) if f.found_for.as_deref() == Some(email.as_str()) => {
             ui.add_space(4.0);
             let domain = email.rsplit_once('@').map_or(email.as_str(), |(_, d)| d);
@@ -413,7 +460,13 @@ fn found_note(ui: &mut Ui, f: &AccountForm, s: &Session, t: &Tokens) {
 /// The provider to sign in with through the browser (OAuth), when this copy can: Microsoft for
 /// Exchange (Microsoft 365), else the one the incoming server belongs to.
 fn browser_sign_in(f: &AccountForm, s: &Session) -> Option<&'static str> {
-    let p = if f.kind == AccountKind::Graph { Some("microsoft") } else { mailcraft_engine::model::oauth_provider_for(&f.imap_host) };
+    let p = if f.kind == AccountKind::Graph {
+        Some("microsoft")
+    } else if f.kind.imap_or_pop() {
+        mailcraft_engine::model::oauth_provider_for(&f.imap_host)
+    } else {
+        None
+    };
     p.filter(|p| s.oauth_available.iter().any(|a| a == p))
 }
 
