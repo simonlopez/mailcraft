@@ -197,6 +197,7 @@ fn jmap_edit_commands_persist_and_resolve_blocked_intents() {
     s.pim_mut(&id).jmap_raw.contacts = Some(JmapRawService {
         endpoint:endpoint.into(), login, principal:"ana@example.org".into(), account:"P".into(), state:"s0".into(),
         objects:std::collections::BTreeMap::from([("person".into(),json!({"id":"person","uid":"person-uid","name":{"full":"Before"}}))]),
+        writable_ids: std::collections::BTreeSet::from(["person".into()]),
     });
     let args = json!({"account":id,"objectId":"person","field":"contactName","value":"After"});
     assert_eq!(s.run("pim.jmapEdit",&args).unwrap()["queued"],true);
