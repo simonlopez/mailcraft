@@ -82,7 +82,7 @@ pub struct ServiceSnapshot {
     pub objects: Vec<Value>,
 }
 
-fn service_result<'a>(response: &'a [Value], account: &str) -> Result<&'a Value> {
+pub(super) fn service_result<'a>(response: &'a [Value], account: &str) -> Result<&'a Value> {
     let result = response.first().ok_or_else(|| Error::Protocol("missing JMAP service response".into()))?;
     if result.get("accountId").and_then(Value::as_str) != Some(account) {
         return Err(Error::Protocol("JMAP service response names another account".into()));
@@ -247,7 +247,7 @@ impl<H: Http> Client<H> {
     }
 
     /// Run a batch of method calls; the results in order. A method error fails the batch.
-    async fn call(&self, using: &[&str], calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+    pub(super) async fn call(&self, using: &[&str], calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
         let method_calls: Vec<Value> = calls.iter().enumerate().map(|(i, (name, args))| json!([name, args, format!("c{i}")])).collect();
         let body = json!({ "using": using, "methodCalls": method_calls });
         let bytes = serde_json::to_vec(&body).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -272,6 +272,14 @@ impl<H: Http> Client<H> {
                 let kind = args.get("type").and_then(Value::as_str).unwrap_or("error");
                 let desc = args.get("description").and_then(Value::as_str).unwrap_or_default();
                 return Err(Error::No(format!("{kind} {desc}").trim().to_string()));
+            }
+            // Collaboration responses must match the requested object type/method,
+            // not merely its call ID. Leave established mail batch behavior alone.
+            if let Some((method, _)) = calls.get(i)
+                && ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/"].iter().any(|prefix| method.starts_with(prefix))
+                && name != *method
+            {
+                return Err(Error::Protocol("unexpected JMAP collaboration response method".into()));
             }
             out.push(args);
         }
