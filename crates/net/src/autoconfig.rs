@@ -260,6 +260,26 @@ pub fn discover_by(email: &str, rules: &DiscoverRules) -> Option<Found> {
     live(|l| discover_ruled(email, l, rules))
 }
 
+/// Discover both traditional settings and a JMAP candidate for the account wizard.
+/// Preserve the traditional servers when both protocols are available. An unauthenticated
+/// JMAP result is never itself an instruction to connect or persist an account.
+pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
+    let traditional = discover_by(email, rules);
+    let jmap = discover_jmap(email, rules);
+    with_jmap_candidate(email, traditional, jmap)
+}
+
+fn with_jmap_candidate(email: &str, traditional: Option<Found>, jmap: Option<JmapCandidate>) -> Option<Found> {
+    let Some(candidate) = jmap else { return traditional };
+    let mut found = traditional.unwrap_or_else(|| Found {
+        config: AccountConfig::guess(email),
+        source: "guessed IMAP/SMTP settings".into(),
+    });
+    found.config.jmap = Some(candidate.session_url);
+    found.source = format!("{}; {}", found.source, candidate.source);
+    Some(found)
+}
+
 /// An unauthenticated JMAP discovery result (RFC 8620 §2.2). This is only a candidate:
 /// the account must still be checked with the JMAP client, and the user must approve the
 /// destination before any password or token is sent. A 401 is not proof of JMAP support.
@@ -455,6 +475,29 @@ mod jmap_discovery_tests {
 
     fn redirect(location: &str) -> Response {
         Response { status: 302, headers: vec![("Location".into(), location.into())], ..Response::default() }
+    }
+
+    #[test]
+    fn jmap_candidate_preserves_traditional_settings() {
+        let email = "alice@example.org";
+        let mut traditional = AccountConfig::guess(email);
+        traditional.imap.host = "imap.provider.example".into();
+        traditional.smtp.host = "smtp.provider.example".into();
+        let found = Found { config: traditional.clone(), source: "ISP".into() };
+        assert_eq!(with_jmap_candidate(email, Some(found.clone()), None), Some(found.clone()));
+        let candidate = JmapCandidate {
+            session_url: "https://jmap.provider.example/.well-known/jmap".into(),
+            source: "JMAP DNS (SRV records)",
+            requires_authentication: true,
+        };
+        let merged = with_jmap_candidate(email, Some(found), Some(candidate.clone())).unwrap();
+        assert_eq!(merged.config.imap, traditional.imap);
+        assert_eq!(merged.config.smtp, traditional.smtp);
+        assert_eq!(merged.config.jmap.as_deref(), Some(candidate.session_url.as_str()));
+        let only = with_jmap_candidate(email, None, Some(candidate)).unwrap();
+        assert_eq!(only.config.imap, AccountConfig::guess(email).imap);
+        assert!(only.source.contains("guessed IMAP/SMTP"));
+        assert!(with_jmap_candidate(email, None, None).is_none());
     }
 
     #[test]
