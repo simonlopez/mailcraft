@@ -2514,3 +2514,7 @@ count	occurrences	次
 	JMAP edit conflicts with the server	JMAP 修改與伺服器衝突
 	JMAP edit refused by the server	伺服器拒絕了 JMAP 修改
 	JMAP edit belongs to a previous connection	JMAP 修改屬於先前的連線
+	No published IMAP/SMTP settings: check the server names under Server settings.	沒有公開的 IMAP/SMTP 設定：請在伺服器設定中檢查伺服器名稱。
+	Only use this server if you trust it with your password.	只有在信任此伺服器並願意向它傳送密碼時才使用它。
+	Possible JMAP server: {url}	可能的 JMAP 伺服器：{url}
+	Use this JMAP server	使用此 JMAP 伺服器

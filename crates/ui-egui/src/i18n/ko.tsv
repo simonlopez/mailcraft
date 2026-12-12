@@ -2505,3 +2505,7 @@ count	occurrences	회
 	JMAP edit conflicts with the server	JMAP 변경이 서버와 충돌함
 	JMAP edit refused by the server	서버가 JMAP 변경을 거부함
 	JMAP edit belongs to a previous connection	JMAP 변경이 이전 연결에 속함
+	No published IMAP/SMTP settings: check the server names under Server settings.	공개된 IMAP/SMTP 설정이 없습니다. 서버 설정에서 서버 이름을 확인하세요.
+	Only use this server if you trust it with your password.	비밀번호를 보내도 된다고 신뢰하는 서버인 경우에만 사용하세요.
+	Possible JMAP server: {url}	JMAP 서버 후보: {url}
+	Use this JMAP server	이 JMAP 서버 사용

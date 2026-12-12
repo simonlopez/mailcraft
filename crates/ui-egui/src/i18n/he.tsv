@@ -2501,3 +2501,7 @@ count	occurrences	פעמים
 	JMAP edit conflicts with the server	שינוי JMAP מתנגש עם השרת
 	JMAP edit refused by the server	שינוי JMAP נדחה על ידי השרת
 	JMAP edit belongs to a previous connection	שינוי JMAP שייך לחיבור קודם
+	No published IMAP/SMTP settings: check the server names under Server settings.	לא פורסמו הגדרות IMAP/SMTP: יש לבדוק את שמות השרתים בהגדרות השרת.
+	Only use this server if you trust it with your password.	יש להשתמש בשרת זה רק אם סומכים עליו עם הסיסמה שלך.
+	Possible JMAP server: {url}	שרת JMAP אפשרי: {url}
+	Use this JMAP server	שימוש בשרת JMAP זה

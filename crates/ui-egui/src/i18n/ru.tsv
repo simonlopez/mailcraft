@@ -2519,3 +2519,7 @@ count	occurrences	повторений
 	JMAP edit conflicts with the server	Изменение JMAP конфликтует с данными сервера
 	JMAP edit refused by the server	Сервер отклонил изменение JMAP
 	JMAP edit belongs to a previous connection	Изменение JMAP относится к предыдущему подключению
+	No published IMAP/SMTP settings: check the server names under Server settings.	Настройки IMAP/SMTP не опубликованы: проверьте имена серверов в настройках сервера.
+	Only use this server if you trust it with your password.	Используйте этот сервер, только если доверяете ему свой пароль.
+	Possible JMAP server: {url}	Возможный сервер JMAP: {url}
+	Use this JMAP server	Использовать этот сервер JMAP
