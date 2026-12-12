@@ -204,3 +204,96 @@ fn only_the_network_and_the_sign_in_keep_a_change_waiting() {
         assert!(!given_up.stops_the_queue(), "{given_up}");
     }
 }
+
+
+/// A server can advertise services globally without granting them on every account.
+#[test]
+fn session_negotiates_services_per_account() {
+    const CAL: &str = "urn:ietf:params:jmap:calendars";
+    const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
+    const SIEVE: &str = "urn:ietf:params:jmap:sieve";
+    let session = json!({
+        "capabilities": {
+            (CORE): {}, (MAIL): {}, (SUBMISSION): {}, (CAL): {"maxCalendarsPerEvent": 5},
+            (CONTACTS): {}, (SIEVE): {}, "urn:stalwart:jmap": {"exampleLimit": 10}
+        },
+        "accounts": {
+            "M": {"accountCapabilities": {(MAIL): {}}, "isReadOnly": false},
+            "C": {"accountCapabilities": {(CAL): {}, (CONTACTS): {}}, "isReadOnly": false},
+            "S": {"accountCapabilities": {(SIEVE): {}}, "isReadOnly": false},
+            "Shared": {"accountCapabilities": {(CAL): {}}, "isReadOnly": true}
+        },
+        "primaryAccounts": {(MAIL): "M", (CAL): "C", (CONTACTS): "C", (SIEVE): "S", (SUBMISSION): "M"},
+        "apiUrl": "/api/", "downloadUrl": "/d/{accountId}/{blobId}", "uploadUrl": "/u/{accountId}/"
+    });
+    let answer = |v: Value| Response { status: 200, body: v.to_string().into_bytes() };
+    let reply = |method: &str, account: &str, id: &str| {
+        answer(json!({"methodResponses": [[method, {"accountId": account, "list": [{"id": id}], "state": "1"}, "c0"]]}))
+    };
+    struct Recorded(std::cell::RefCell<Vec<Response>>, std::cell::RefCell<Vec<Request>>);
+    impl Http for Recorded {
+        async fn send(&self, req: Request) -> Result<Response> {
+            self.1.borrow_mut().push(req);
+            let mut replies = self.0.borrow_mut();
+            if replies.is_empty() { Err(Error::Io("unexpected request".into())) } else { Ok(replies.remove(0)) }
+        }
+    }
+    let http = Recorded(vec![
+        answer(session.clone()),
+        reply("Calendar/get", "Shared", "calendar1"),
+        reply("AddressBook/get", "C", "book1"),
+        reply("SieveScript/get", "S", "script1"),
+        reply("Calendar/get", "M", "unexpected"),
+    ].into(), Default::default());
+    let client = block_on(Client::connect(http, "https://mail.example.org/jmap/session", "me", "pw", false)).unwrap();
+    let caps = client.capabilities();
+    assert_eq!(caps.primary(MAIL), Some("M"));
+    assert_eq!(caps.primary(CAL), Some("C"));
+    assert_eq!(caps.primary(SIEVE), Some("S"));
+    assert_eq!(caps.primary(SUBMISSION), None);
+    assert!(!client.submission);
+    assert!(caps.account("M", CAL).is_none());
+    assert_eq!(caps.is_read_only("Shared"), Some(true));
+    assert_eq!(caps.is_read_only("missing"), None);
+    assert_eq!(caps.accounts_for(CAL).collect::<Vec<_>>(), ["C", "Shared"]);
+    assert!(caps.advertised().any(|c| c == "urn:stalwart:jmap"));
+    assert_eq!(caps.server(CAL).and_then(|v| v.get("maxCalendarsPerEvent")).and_then(Value::as_u64), Some(5));
+    // No HTTP call is issued for a capability not granted to this account.
+    assert!(matches!(block_on(client.calendars("M")), Err(Error::No(_))));
+    assert_eq!(client.http().1.borrow().len(), 1);
+    assert_eq!(block_on(client.calendars("Shared")).unwrap()[0]["id"], "calendar1");
+    assert_eq!(block_on(client.address_books("C")).unwrap()[0]["id"], "book1");
+    assert_eq!(block_on(client.sieve_scripts("S")).unwrap()[0]["id"], "script1");
+    assert!(matches!(block_on(client.calendars("C")), Err(Error::Protocol(_))));
+    let requests = client.http().1.borrow();
+    for (index, capability, method, account) in [
+        (1, CAL, "Calendar/get", "Shared"),
+        (2, CONTACTS, "AddressBook/get", "C"),
+        (3, SIEVE, "SieveScript/get", "S"),
+    ] {
+        let body: Value = serde_json::from_slice(&requests[index].body).unwrap();
+        assert_eq!(body["using"], json!([CORE, capability]));
+        assert_eq!(body["methodCalls"][0][0], method);
+        assert_eq!(body["methodCalls"][0][1]["accountId"], account);
+    }
+    // A real Session with explicit accounts must not select a primary mail account
+    // that does not grant mail.
+    let mut invalid = session;
+    invalid["primaryAccounts"][MAIL] = json!("C");
+    let result = block_on(Client::connect(Canned(vec![answer(invalid)].into()), "mail.example.org", "me", "pw", false));
+    assert!(matches!(result, Err(Error::Protocol(_))));
+}
+
+/// A legacy Session without account details can still read mail, but may not opt in to
+/// a new collaboration service from global advertisement alone.
+#[test]
+fn incomplete_session_does_not_grant_new_services() {
+    let session = json!({
+        "capabilities": {(CORE): {}, (MAIL): {}, "urn:ietf:params:jmap:contacts": {}},
+        "primaryAccounts": {(MAIL): "M", "urn:ietf:params:jmap:contacts": "M"},
+        "apiUrl": "/api/", "downloadUrl": "/d/{accountId}/{blobId}", "uploadUrl": "/u/{accountId}/"
+    });
+    let client = block_on(Client::connect(Canned(vec![Response { status: 200, body: session.to_string().into_bytes() }].into()), "mail.example.org", "me", "pw", false)).unwrap();
+    assert_eq!(client.capabilities().primary("urn:ietf:params:jmap:contacts"), None);
+    assert!(matches!(block_on(client.address_books("M")), Err(Error::No(_))));
+}
