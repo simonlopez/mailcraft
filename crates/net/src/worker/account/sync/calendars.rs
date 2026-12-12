@@ -219,6 +219,27 @@ impl Worker {
         let sync = crate::dav::sync(&dav, &at, &pim, now(), system_zone());
         self.dav_digest = dav.digest();
         let mut sync = sync?;
+        // Until JMAP PIM writes are implemented, keep any configured/discovered DAV
+        // service authoritative. Offer JMAP read-only data only where DAV is absent,
+        // never as a replacement after a failed DAV read.
+        if sync.errors.is_empty() && let Some(Conn::Jmap(client)) = &self.conn {
+            let mut preview = mailcraft_model::pim::JmapPreview::default();
+            if caldav.is_none() && given.username.is_none() && sync.caldav_home.is_none() && pim.jmap_calendar_preview_allowed() {
+                match client.calendar_preview(system_zone()) {
+                    Ok(value) => preview.calendars = value,
+                    Err(e) => sync.errors.push(format!("JMAP calendar preview: {e}")),
+                }
+            }
+            if carddav.is_none() && given.username.is_none() && sync.carddav_home.is_none() && pim.jmap_contact_preview_allowed() {
+                match client.contact_preview() {
+                    Ok(value) => preview.contacts = value,
+                    Err(e) => sync.errors.push(format!("JMAP contacts preview: {e}")),
+                }
+            }
+            if preview.calendars.is_some() || preview.contacts.is_some() {
+                sync.jmap_preview = Some(Box::new(preview));
+            }
+        }
         self.stamp(&mut sync, &pim);
         self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
         Ok(())
