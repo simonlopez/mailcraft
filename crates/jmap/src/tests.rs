@@ -902,14 +902,16 @@ fn session_endpoints_must_use_the_approved_origin() {
 fn sieve_blob_and_validation_use_the_service_account_without_storing_scripts() {
     const CAP: &str = "urn:ietf:params:jmap:sieve";
     let script = "keep;\r\n";
+    let uploaded = json!({"accountId":"P","blobId":"S1","size":script.len(),"type":"application/sieve"});
+    let invalid = json!({"accountId":"P","error":{"type":"invalidSieve","description":"line 1: unknown command"}});
     let c = service_client(
         CAP,
         Some(true),
         vec![
             Response { status: 200, body: script.as_bytes().to_vec() },
-            Response { status: 201, body: json!({"accountId":"P","blobId":"S1","size":script.len(),"type":"application/sieve"}).to_string().into_bytes() },
+            Response { status: 201, body: uploaded.to_string().into_bytes() },
             collaboration_reply("SieveScript/validate", json!({"accountId":"P","error":null})),
-            collaboration_reply("SieveScript/validate", json!({"accountId":"P","error":{"type":"invalidSieve","description":"line 1: unknown command"}})),
+            collaboration_reply("SieveScript/validate", invalid),
         ],
     );
     assert_eq!(block_on(c.download_sieve("P", "S0")).unwrap(), script);
