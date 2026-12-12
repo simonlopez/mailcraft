@@ -2712,3 +2712,7 @@ count	occurrences	Terminen
 	JMAP edit conflicts with the server	JMAP-Änderung steht im Konflikt mit dem Server
 	JMAP edit refused by the server	JMAP-Änderung vom Server abgelehnt
 	JMAP edit belongs to a previous connection	JMAP-Änderung gehört zu einer früheren Verbindung
+	No published IMAP/SMTP settings: check the server names under Server settings.	Keine veröffentlichten IMAP-/SMTP-Einstellungen: Prüfen Sie die Servernamen unter Servereinstellungen.
+	Only use this server if you trust it with your password.	Verwenden Sie diesen Server nur, wenn Sie ihm Ihr Passwort anvertrauen.
+	Possible JMAP server: {url}	Möglicher JMAP-Server: {url}
+	Use this JMAP server	Diesen JMAP-Server verwenden

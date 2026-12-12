@@ -2707,3 +2707,7 @@ count	occurrences	keer
 	JMAP edit conflicts with the server	JMAP-wijziging conflicteert met de server
 	JMAP edit refused by the server	JMAP-wijziging geweigerd door de server
 	JMAP edit belongs to a previous connection	JMAP-wijziging hoort bij een eerdere verbinding
+	No published IMAP/SMTP settings: check the server names under Server settings.	Geen gepubliceerde IMAP/SMTP-instellingen: controleer de servernamen onder Serverinstellingen.
+	Only use this server if you trust it with your password.	Gebruik deze server alleen als u hem uw wachtwoord toevertrouwt.
+	Possible JMAP server: {url}	Mogelijke JMAP-server: {url}
+	Use this JMAP server	Deze JMAP-server gebruiken

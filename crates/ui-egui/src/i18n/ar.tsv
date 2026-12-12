@@ -2716,3 +2716,7 @@ count	occurrences	مرات
 	JMAP edit conflicts with the server	تعديل JMAP يتعارض مع الخادم
 	JMAP edit refused by the server	رفض الخادم تعديل JMAP
 	JMAP edit belongs to a previous connection	تعديل JMAP يخص اتصالًا سابقًا
+	No published IMAP/SMTP settings: check the server names under Server settings.	لا توجد إعدادات IMAP/SMTP منشورة: تحقق من أسماء الخوادم ضمن إعدادات الخادم.
+	Only use this server if you trust it with your password.	لا تستخدم هذا الخادم إلا إذا كنت تثق به لإرسال كلمة مرورك إليه.
+	Possible JMAP server: {url}	خادم JMAP محتمل: {url}
+	Use this JMAP server	استخدم خادم JMAP هذا

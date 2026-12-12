@@ -2708,3 +2708,7 @@ count	occurrences	回
 	JMAP edit conflicts with the server	JMAP の変更がサーバーと競合しています
 	JMAP edit refused by the server	JMAP の変更はサーバーに拒否されました
 	JMAP edit belongs to a previous connection	JMAP の変更は以前の接続に属しています
+	No published IMAP/SMTP settings: check the server names under Server settings.	公開されているIMAP/SMTP設定がありません。サーバー設定でサーバー名を確認してください。
+	Only use this server if you trust it with your password.	パスワードを送信してもよいと信頼できる場合にのみ、このサーバーを使用してください。
+	Possible JMAP server: {url}	JMAPサーバーの候補: {url}
+	Use this JMAP server	このJMAPサーバーを使用
