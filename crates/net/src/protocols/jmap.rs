@@ -101,8 +101,11 @@ impl Client {
     ) -> Result<()> {
         let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:calendars") else { return Ok(()) };
         let calendars = self.calendars(account)?;
-        let next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Event, endpoint, login, account, previous))?;
+        let mut next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Event, endpoint, login, account, previous))?;
         let projected = mailcraft_jmap::pim::project_calendar_preview(account, zone, &calendars, next.objects.values())?;
+        next.writable_ids = next.objects.iter().filter(|(_, object)| {
+            self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(true, object, &calendars)
+        }).map(|(id, _)| id.clone()).collect();
         preview.calendars = Some(projected);
         raw.calendars = Some(next);
         Ok(())
@@ -115,8 +118,11 @@ impl Client {
     ) -> Result<()> {
         let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:contacts") else { return Ok(()) };
         let books = self.address_books(account)?;
-        let next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Contact, endpoint, login, account, previous))?;
+        let mut next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Contact, endpoint, login, account, previous))?;
         let projected = mailcraft_jmap::pim::project_contact_preview(account, &books, next.objects.values())?;
+        next.writable_ids = next.objects.iter().filter(|(_, object)| {
+            self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(false, object, &books)
+        }).map(|(id, _)| id.clone()).collect();
         preview.contacts = Some(projected);
         raw.contacts = Some(next);
         Ok(())
