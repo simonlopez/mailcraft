@@ -250,24 +250,23 @@ impl Worker {
                     Err(_) => sync.errors.push("JMAP edit could not be confirmed; it remains pending for reconciliation".into()),
                 }
             }
-            if calendar_allowed {
-                if let Err(e) = client.refresh_calendar_preview(
+            if calendar_allowed
+                && let Err(e) = client.refresh_calendar_preview(
                     endpoint,
                     &self.acc.username,
                     pim.jmap_raw.calendars.as_ref(),
                     system_zone(),
                     &mut preview,
                     &mut sync.jmap_raw,
-                ) {
-                    sync.errors.push(format!("JMAP calendar preview: {e}"));
-                }
+                )
+            {
+                sync.errors.push(format!("JMAP calendar preview: {e}"));
             }
-            if contact_allowed {
-                if let Err(e) =
+            if contact_allowed
+                && let Err(e) =
                     client.refresh_contact_preview(endpoint, &self.acc.username, pim.jmap_raw.contacts.as_ref(), &mut preview, &mut sync.jmap_raw)
-                {
-                    sync.errors.push(format!("JMAP contacts preview: {e}"));
-                }
+            {
+                sync.errors.push(format!("JMAP contacts preview: {e}"));
             }
             if preview.calendars.is_some() || preview.contacts.is_some() {
                 sync.jmap_preview = Some(Box::new(preview));
