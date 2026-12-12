@@ -440,3 +440,145 @@ fn complete_contacts_preview_maps_primary_book_and_contact() {
     assert_eq!(cards[0].card.emails[0].value, "ada@example.org");
     assert!(!cards[0].dirty);
 }
+
+
+/// Record exact requests as well as replies for the state-aware collaboration APIs.
+struct ServiceHttp(std::cell::RefCell<Vec<Response>>, std::cell::RefCell<Vec<Request>>);
+impl Http for ServiceHttp {
+    async fn send(&self, req: Request) -> Result<Response> {
+        self.1.borrow_mut().push(req);
+        let mut replies = self.0.borrow_mut();
+        if replies.is_empty() {
+            Err(Error::Io("unexpected service request".into()))
+        } else {
+            Ok(replies.remove(0))
+        }
+    }
+}
+
+fn service_client(cap: &str, writable: Option<bool>, replies: Vec<Response>) -> Client<ServiceHttp> {
+    let mut session = collaboration_session(cap, 2);
+    let mut value: Value = serde_json::from_slice(&session.body).unwrap();
+    if let Some(writable) = writable {
+        value["accounts"]["P"]["isReadOnly"] = json!(!writable);
+    } else {
+        value["accounts"]["P"].as_object_mut().unwrap().remove("isReadOnly");
+    }
+    value["capabilities"][CORE]["maxObjectsInSet"] = json!(2);
+    session.body = value.to_string().into_bytes();
+    let mut responses = vec![session];
+    responses.extend(replies);
+    block_on(Client::connect(ServiceHttp(responses.into(), Default::default()), "mail.example.org", "me", "pw", false)).unwrap()
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+#[test]
+fn collaboration_writes_are_conditional_and_use_only_explicit_patch_paths() {
+    for (cap, name, kind) in [
+        ("urn:ietf:params:jmap:calendars", "CalendarEvent/set", ServiceKind::Event),
+        ("urn:ietf:params:jmap:contacts", "ContactCard/set", ServiceKind::Contact),
+        ("urn:ietf:params:jmap:calendars", "Calendar/set", ServiceKind::Calendar),
+        ("urn:ietf:params:jmap:contacts", "AddressBook/set", ServiceKind::AddressBook),
+    ] {
+        let c = service_client(cap, Some(true), vec![
+            collaboration_reply(name, json!({"accountId":"P","oldState":"s0","newState":"s1","created":{"new":{"id":"E"}}})),
+            collaboration_reply(name, json!({"accountId":"P","oldState":"s1","newState":"s2","updated":{"E":null}})),
+            collaboration_reply(name, json!({"accountId":"P","oldState":"s2","newState":"s3","destroyed":["E"]})),
+        ]);
+        let data = object(json!({"name":"Example"}));
+        let patch = object(json!({"name/full":"Changed"}));
+        for (old, new, operation) in [
+            ("s0", "s1", ServiceMutation::Create(data.clone())),
+            ("s1", "s2", ServiceMutation::Patch { id:"E".into(), patch:patch.clone() }),
+            ("s2", "s3", ServiceMutation::Destroy("E".into())),
+        ] {
+            assert_eq!(block_on(c.mutate_service(kind, "P", old, operation)).unwrap(), MutationOutcome::Applied { new_state:new.into(), id:"E".into() });
+        }
+        let requests = c.http().1.borrow();
+        let body = |i: usize| serde_json::from_slice::<Value>(&requests[i].body).unwrap();
+        assert_eq!(body(1)["using"], json!([CORE, cap]));
+        assert_eq!(body(1)["methodCalls"][0][0], name);
+        assert_eq!(body(1)["methodCalls"][0][1], json!({"accountId":"P","ifInState":"s0","create":{"new":data}}));
+        assert_eq!(body(2)["methodCalls"][0][1], json!({"accountId":"P","ifInState":"s1","update":{"E":patch}}));
+        assert_eq!(body(3)["methodCalls"][0][1], json!({"accountId":"P","ifInState":"s2","destroy":["E"]}));
+    }
+}
+
+#[test]
+fn collaboration_writes_reject_unsafe_paths_permissions_and_stale_state() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let patch = || ServiceMutation::Patch { id:"E".into(), patch:object(json!({"name/full":"Changed"})) };
+    for writable in [None, Some(false)] {
+        let c = service_client(CAP, writable, vec![]);
+        assert!(matches!(block_on(c.mutate_service(ServiceKind::Contact, "P", "s1", patch())), Err(Error::No(_))));
+        assert_eq!(c.http().1.borrow().len(), 1);
+    }
+    let c = service_client(CAP, Some(true), vec![]);
+    for invalid in [json!({"uid":"changed"}), json!({"id":"changed"}), json!({"name":{},"name/full":"x"}), json!({"name/~2":"x"}), json!({})] {
+        assert!(matches!(block_on(c.mutate_service(ServiceKind::Contact, "P", "s1",
+            ServiceMutation::Patch { id:"E".into(), patch:object(invalid) })), Err(Error::Bad(_))));
+    }
+    assert!(matches!(block_on(c.mutate_service(ServiceKind::Contact, "P", "", patch())), Err(Error::Bad(_))));
+    assert_eq!(c.http().1.borrow().len(), 1);
+    let c = service_client(CAP, Some(true), vec![
+        collaboration_reply("error", json!({"type":"stateMismatch"})),
+        collaboration_reply("ContactCard/set", json!({"accountId":"P","oldState":"s1","newState":"s1","notUpdated":{"E":{"type":"forbidden"}}})),
+        collaboration_reply("ContactCard/set", json!({"accountId":"P","oldState":"s1","newState":"s2","updated":{"another":null}})),
+        collaboration_reply("CalendarEvent/set", json!({"accountId":"P","oldState":"s1","newState":"s2","updated":{"E":null}})),
+    ]);
+    assert_eq!(block_on(c.mutate_service(ServiceKind::Contact, "P", "s1", patch())).unwrap(), MutationOutcome::StateMismatch);
+    assert!(matches!(block_on(c.mutate_service(ServiceKind::Contact, "P", "s1", patch())), Err(Error::No(_))));
+    for _ in 0..2 {
+        assert!(matches!(block_on(c.mutate_service(ServiceKind::Contact, "P", "s1", patch())), Err(Error::Protocol(_))));
+    }
+    assert!(c.http().0.borrow().is_empty());
+}
+
+#[test]
+fn collaboration_changes_normalize_overlaps_and_report_reset() {
+    const CAP: &str = "urn:ietf:params:jmap:calendars";
+    let c = service_client(CAP, Some(false), vec![
+        collaboration_reply("CalendarEvent/changes", json!({"accountId":"P","oldState":"s0","newState":"mid","hasMoreChanges":true,
+            "created":["a","gone"],"updated":["a","b","gone"],"destroyed":["gone"]})),
+        collaboration_reply("CalendarEvent/changes", json!({"accountId":"P","oldState":"mid","newState":"s1","hasMoreChanges":false,
+            "created":[],"updated":["c"],"destroyed":[]})),
+        collaboration_reply("error", json!({"type":"cannotCalculateChanges"})),
+        collaboration_reply("CalendarEvent/changes", json!({"accountId":"P","oldState":"s1","newState":"s1","hasMoreChanges":true,
+            "created":[],"updated":[],"destroyed":[]})),
+    ]);
+    let first = block_on(c.service_changes(ServiceKind::Event, "P", "s0", 10)).unwrap();
+    assert_eq!(first, ChangeOutcome::Page(ChangePage { old_state:"s0".into(),new_state:"mid".into(),has_more:true,
+        created:vec!["a".into()],updated:vec!["b".into()],destroyed:vec!["gone".into()] }));
+    let second = block_on(c.service_changes(ServiceKind::Event, "P", "mid", 10)).unwrap();
+    assert_eq!(second, ChangeOutcome::Page(ChangePage { old_state:"mid".into(),new_state:"s1".into(),has_more:false,
+        created:vec![],updated:vec!["c".into()],destroyed:vec![] }));
+    assert_eq!(block_on(c.service_changes(ServiceKind::Event, "P", "expired", 10)).unwrap(), ChangeOutcome::ResetRequired);
+    assert!(matches!(block_on(c.service_changes(ServiceKind::Event, "P", "s1", 10)), Err(Error::Protocol(_))));
+    let requests = c.http().1.borrow();
+    let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(body["methodCalls"][0][1], json!({"accountId":"P","sinceState":"mid","maxChanges":10}));
+}
+
+#[test]
+fn targeted_collaboration_get_validates_ids_and_can_read_empty_state() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let c = service_client(CAP, Some(false), vec![
+        collaboration_reply("ContactCard/get", json!({"accountId":"P","state":"s0","list":[],"notFound":[]})),
+        collaboration_reply("ContactCard/get", json!({"accountId":"P","state":"s1","list":[{"id":"a","extension":{"keep":true}}],"notFound":["b"]})),
+        collaboration_reply("ContactCard/get", json!({"accountId":"P","state":"s1","list":[],"notFound":[]})),
+    ]);
+    let empty = block_on(c.service_get(ServiceKind::Contact, "P", &[])).unwrap();
+    assert_eq!(empty.state, "s0");
+    assert!(empty.objects.is_empty());
+    let ids = vec!["a".into(), "b".into()];
+    let read = block_on(c.service_get(ServiceKind::Contact, "P", &ids)).unwrap();
+    assert_eq!(read.state,"s1");
+    assert_eq!(read.not_found, ["b"]);
+    assert_eq!(read.objects[0]["extension"]["keep"], true);
+    assert!(matches!(block_on(c.service_get(ServiceKind::Contact, "P", &ids)), Err(Error::Protocol(_))));
+    assert!(matches!(block_on(c.service_get(ServiceKind::Contact, "P", &["a".into(),"a".into()])), Err(Error::Bad(_))));
+    assert_eq!(c.http().1.borrow().len(), 4);
+}
