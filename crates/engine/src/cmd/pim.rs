@@ -24,7 +24,8 @@ pub(super) fn commands() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("pim.jmapEdit", "Queue a JMAP text edit", "Calendar and People", |s, v| {
             let account = account_param(s, v)?;
-            s.queue_jmap_text(&account, p::req_str(v, "objectId")?, jmap_edit_field(v)?, p::req_str(v, "value")?.to_owned())
+            let value = v.get("value").and_then(Value::as_str).ok_or_else(|| CmdError::Params("value must be a string".into()))?;
+            s.queue_jmap_text(&account, p::req_str(v, "objectId")?, jmap_edit_field(v)?, value.to_owned())
         }).params(r#"{"account": string, "objectId": string, "field": "eventTitle"|"eventDescription"|"contactName", "value": string}"#),
         CommandSpec::new("pim.jmapEdits", "List pending and blocked JMAP edits", "Calendar and People", |s, v| {
             let account = account_param(s, v)?;
