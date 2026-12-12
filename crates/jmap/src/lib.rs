@@ -38,7 +38,7 @@ mod replace;
 mod search;
 mod state;
 mod sync;
-pub use client::Client;
+pub use client::{Client, SessionCapabilities};
 pub use mailboxes::{Mailbox, folders, list_folders, name_special};
 pub use replace::set_subject;
 pub use search::*;
