@@ -49,6 +49,8 @@ pub struct Data {
     pub calls: Vec<String>,
     /// The VacationResponse singleton.
     pub vacation: Value,
+    /// Some advertises Sieve; the list is the script metadata as the server keeps it.
+    pub sieve_scripts: Option<Vec<Value>>,
     /// Open event streams (push).
     pub listeners: Vec<std::sync::mpsc::Sender<String>>,
     /// The next so many `Mailbox/get` calls fail (a server that didn't answer).
@@ -204,6 +206,9 @@ impl Data {
             "Email/set" => self.email_set(name, args),
             "Email/import" => self.email_import(name, args),
             "Quota/get" => self.quota_get(name),
+            "SieveScript/get" if self.sieve_scripts.is_some() => {
+                (name.into(), json!({"accountId": ACCOUNT, "state": "s1", "list": self.sieve_scripts, "notFound": []}))
+            }
             "VacationResponse/get" => self.vacation_get(name),
             "VacationResponse/set" => self.vacation_set(name, args),
             "Identity/get" => self.identity_get(name),

@@ -3,7 +3,7 @@
 //! keeps its rules in its own script. Asked for when the Rules dialog opens, changed by the
 //! `rules.server…` commands, and shown as the server has them once it says.
 
-use mailcraft_model::organize::{NO_SERVER_RULES, Rule, ServerRule, ServerRuleOp, ServerRules};
+use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, NO_SERVER_RULES, Rule, ServerRule, ServerRuleOp, ServerRules};
 
 use super::*;
 
@@ -30,12 +30,14 @@ pub const OUTLOOK_LIST: &str =
     "Outlook keeps its own copy of these rules: changing them here removes it, with Outlook's rules that are turned off or run only on its computer";
 
 impl Session {
-    /// The accounts whose rules can be on their server: Exchange's (EWS), and IMAP accounts but
-    /// those whose server said it keeps none.
+    /// Exchange and Sieve accounts, excluding those without the service and browser JMAP.
     pub fn server_rule_accounts(&self) -> Vec<String> {
         self.accounts
             .iter()
-            .filter(|a| a.config.ews.is_some() || (a.config.is_imap() && a.server_rules != ServerRulesState::NotOffered))
+            .filter(|a| {
+                let sieve = a.config.is_imap() || (!self.jmap_only && a.config.jmap.is_some());
+                a.config.ews.is_some() || (sieve && a.server_rules != ServerRulesState::NotOffered)
+            })
             .map(|a| a.config.id.clone())
             .collect()
     }
@@ -46,11 +48,13 @@ impl Session {
         self.account(account).map_or(&NONE, |a| &a.server_rules)
     }
 
-    /// Ask an Exchange account's server for its rules.
+    /// Ask the server for its rules or JMAP script metadata.
     pub fn load_server_rules(&mut self, account: &str) -> CmdResult {
+        let native = !self.jmap_only;
         let a = self.account_mut(account).ok_or_else(|| CmdError::Params(format!("no account `{account}`")))?;
-        if a.config.ews.is_none() && !a.config.is_imap() {
-            return Err(CmdError::Params("only an Exchange or IMAP account keeps rules on its server that MailCraft can show".into()));
+        let offered = a.config.ews.is_some() || a.config.is_imap() || (native && a.config.jmap.is_some());
+        if !offered {
+            return Err(CmdError::Params("this account's server rules are not supported here".into()));
         }
         a.server_rules = ServerRulesState::Loading;
         self.jobs.push(Job::GetServerRules { account: account.to_string() });
@@ -79,7 +83,7 @@ impl Session {
                 }
                 ServerRulesState::Loaded { rules, error }
             }
-            (None, Some(e)) if e == NO_SERVER_RULES => ServerRulesState::NotOffered,
+            (None, Some(e)) if e == NO_SERVER_RULES || e == NO_JMAP_SERVER_RULES => ServerRulesState::NotOffered,
             (None, error) => ServerRulesState::Failed(error.unwrap_or_else(|| "the server gave no rules".into())),
         };
     }
@@ -87,7 +91,13 @@ impl Session {
     /// The rules as last read, ready to be changed: not while a change is on its way, nor
     /// beside Outlook's own copy of them unless `drop_outlook_list` says it goes.
     fn rules_to_change(&self, account: &str, drop_outlook_list: bool) -> std::result::Result<&ServerRules, CmdError> {
+        // Scripts are not individual rules. The legacy rule editor must never write them.
+        const READ_ONLY: &str = "JMAP Sieve scripts are read-only here";
+        if self.account(account).is_some_and(|a| a.config.jmap.is_some()) {
+            return Err(CmdError::Failed(READ_ONLY.into()));
+        }
         match self.server_rules(account) {
+            ServerRulesState::Loaded { rules, .. } if rules.sieve_scripts.is_some() => Err(CmdError::Failed(READ_ONLY.into())),
             ServerRulesState::Loaded { rules, .. } if rules.outlook_list && !drop_outlook_list => Err(CmdError::Failed(OUTLOOK_LIST.into())),
             ServerRulesState::Loaded { rules, .. } => Ok(rules),
             ServerRulesState::Loading => Err(CmdError::Failed("the rules are being read from the server".into())),

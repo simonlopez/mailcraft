@@ -35,6 +35,15 @@ pub struct ServerRule {
     pub raw: String,
 }
 
+/// A stored Sieve script, not a single rule. Names and activation are read from JMAP.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SieveScriptSummary {
+    pub id: String,
+    pub name: Option<String>,
+    pub is_active: bool,
+}
+
 /// The mailbox's rules on the server, in the order it runs them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +52,9 @@ pub struct ServerRules {
     /// it, and with it Outlook's rules that are turned off or run only on its computer.
     pub outlook_list: bool,
     pub rules: Vec<ServerRule>,
+    /// A read-only JMAP script listing; Some(empty) means the service has no scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sieve_scripts: Option<Vec<SieveScriptSummary>>,
     /// Sieve: the user's other script, which MailCraft's runs first and leaves as it is (one
     /// another program keeps, such as a webmail's filters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +68,8 @@ pub struct ServerRules {
 /// What a server that keeps no rules MailCraft can change says (an IMAP server without
 /// ManageSieve): its account has no rules on the server to show.
 pub const NO_SERVER_RULES: &str = "this server keeps no rules MailCraft can change (no ManageSieve)";
+/// The authenticated JMAP session has no primary Sieve account.
+pub const NO_JMAP_SERVER_RULES: &str = "this JMAP account does not offer Sieve";
 
 /// A change to the mailbox's rules on the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

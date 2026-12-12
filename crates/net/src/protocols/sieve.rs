@@ -331,6 +331,7 @@ impl<S: Read + Write> Client<S> {
             rules: listed(&kept.rules),
             other_script: s.other_running(),
             not_running: !s.ours_runs() && kept.rules.iter().any(|r| r.enabled),
+            ..Default::default()
         })
     }
 
