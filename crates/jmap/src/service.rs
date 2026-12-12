@@ -1,0 +1,284 @@
+//! State-aware collaboration writes and incremental reads (RFC 8620 §5).
+//! These APIs do not mutate the local PIM cache. A caller must persist objects and
+//! their state together, handle conflicts and avoid blindly replaying a creation
+//! after an ambiguous transport failure.
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceKind {
+    Calendar,
+    Event,
+    AddressBook,
+    Contact,
+}
+
+impl ServiceKind {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Calendar => ("urn:ietf:params:jmap:calendars", "Calendar"),
+            Self::Event => ("urn:ietf:params:jmap:calendars", "CalendarEvent"),
+            Self::AddressBook => ("urn:ietf:params:jmap:contacts", "AddressBook"),
+            Self::Contact => ("urn:ietf:params:jmap:contacts", "ContactCard"),
+        }
+    }
+}
+
+/// A single explicit mutation. Patch paths use JMAP's JSON Pointer escaping
+/// (without the leading slash). Do not build an update by serializing a lossy PIM
+/// projection: replace only the properties that the user actually edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceMutation {
+    Create(Map<String, Value>),
+    Patch { id: String, patch: Map<String, Value> },
+    Destroy(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MutationOutcome {
+    Applied { new_state: String, id: String },
+    StateMismatch,
+}
+
+/// One page of changes. Intermediate states are opaque and may be used for
+/// another /changes, not as the state of a full /get response. A destroyed ID
+/// wins over created/updated when an ID is reported in several lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangePage {
+    pub old_state: String,
+    pub new_state: String,
+    pub has_more: bool,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub destroyed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeOutcome {
+    Page(ChangePage),
+    ResetRequired,
+}
+
+/// A targeted /get read, including the state even when no objects were requested.
+/// A missing ID is not a deletion notification; the sync caller must reconcile
+/// it with /changes before committing a new cache state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRead {
+    pub state: String,
+    pub objects: Vec<Value>,
+    pub not_found: Vec<String>,
+}
+
+const MAX_CHANGES: usize = 1000;
+const MAX_MUTATION_BYTES: usize = 1 << 20;
+
+fn protocol(message: &str) -> Error {
+    Error::Protocol(message.into())
+}
+
+fn token<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))
+}
+
+fn error_type(error: &Error, expected: &str) -> bool {
+    matches!(error, Error::No(message) if message.split_whitespace().next() == Some(expected))
+}
+
+fn checked_ids(value: &Value, key: &str) -> Result<Vec<String>> {
+    let list = value.get(key).and_then(Value::as_array).ok_or_else(|| protocol("missing JMAP ID list"))?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for v in list {
+        let id = v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| protocol("invalid JMAP ID"))?;
+        if !seen.insert(id) {
+            return Err(protocol("duplicate ID in JMAP list"));
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+fn valid_patch_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.split('/').any(str::is_empty) {
+        return false;
+    }
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+            return false;
+        }
+    }
+    // ID and UID are immutable in the supported object types; other property
+    // and collection-level ACL restrictions remain the server's responsibility.
+    !matches!(path.split('/').next(), Some("id" | "uid" | "@type"))
+}
+
+fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
+    if patch.is_empty() || patch.len() > MAX_CHANGES || patch.keys().any(|key| !valid_patch_path(key)) {
+        return Err(Error::Bad("empty or invalid JMAP patch path".into()));
+    }
+    // A PatchObject may not contain both a path and one of its descendants.
+    let keys: HashSet<_> = patch.keys().map(String::as_str).collect();
+    for path in patch.keys() {
+        if path.match_indices('/').any(|(i, _)| path.get(..i).is_some_and(|parent| keys.contains(parent))) {
+            return Err(Error::Bad("overlapping JMAP patch paths".into()));
+        }
+    }
+    Ok(())
+}
+
+impl<H: Http> Client<H> {
+    fn require_service(&self, kind: ServiceKind, account: &str, write: bool) -> Result<(&'static str, &'static str)> {
+        let (cap, name) = kind.names();
+        if self.capabilities().server(CORE).is_none() || self.capabilities().account(account, cap).is_none() {
+            return Err(Error::No("the requested JMAP service is unavailable for this account".into()));
+        }
+        if write && self.capabilities().is_read_only(account) != Some(false) {
+            return Err(Error::No("JMAP account is read-only or its write permission is unknown".into()));
+        }
+        Ok((cap, name))
+    }
+
+    /// Send a single state-conditional create, update or destroy. No automatic
+    /// retry: when a request's outcome is unknown, reconcile it with the server.
+    pub async fn mutate_service(&self, kind: ServiceKind, account: &str, state: &str, mutation: ServiceMutation) -> Result<MutationOutcome> {
+        let (cap, name) = self.require_service(kind, account, true)?;
+        if state.is_empty() {
+            return Err(Error::Bad("a known JMAP object state is required for writes".into()));
+        }
+        let max_set = self.capabilities().server(CORE).and_then(|c| c.get("maxObjectsInSet")).and_then(Value::as_u64);
+        if max_set == Some(0) {
+            return Err(Error::No("server does not permit JMAP set objects".into()));
+        }
+        let (field, key, value, success, failure) = match mutation {
+            ServiceMutation::Create(object) => {
+                if object.contains_key("id") || object.is_empty() {
+                    return Err(Error::Bad("a JMAP create object must not contain a server ID".into()));
+                }
+                ("create", "new".to_owned(), Value::Object(object), "created", "notCreated")
+            }
+            ServiceMutation::Patch { id, patch } => {
+                validate_patch(&patch)?;
+                ("update", id, Value::Object(patch), "updated", "notUpdated")
+            }
+            ServiceMutation::Destroy(id) => ("destroy", id, Value::Null, "destroyed", "notDestroyed"),
+        };
+        if key.is_empty() || key.starts_with('#') {
+            return Err(Error::Bad("invalid JMAP mutation ID".into()));
+        }
+        let mut args = json!({"accountId": account, "ifInState": state});
+        args[field] = if field == "destroy" { json!([key]) } else { json!({(&key): value}) };
+        if serde_json::to_vec(&args).map_err(|e| Error::Bad(e.to_string()))?.len() > MAX_MUTATION_BYTES {
+            return Err(Error::Bad("JMAP mutation exceeds the client size limit".into()));
+        }
+        let method = format!("{name}/set");
+        let response = match self.call(&[CORE, cap], vec![(method.as_str(), args)]).await {
+            Err(e) if error_type(&e, "stateMismatch") => return Ok(MutationOutcome::StateMismatch),
+            other => other?,
+        };
+        let result = crate::client::service_result(&response, account)?;
+        if result.get("oldState").and_then(Value::as_str) != Some(state) {
+            return Err(protocol("JMAP mutation returned the wrong old state"));
+        }
+        // Check the per-object failure map; an HTTP 200 is not success.
+        if let Some(rejected) = result.get(failure).filter(|v| !v.is_null()) {
+            let map = rejected.as_object().ok_or_else(|| protocol("invalid JMAP mutation failure map"))?;
+            if !map.is_empty() {
+                if map.len() != 1 || !map.contains_key(&key) {
+                    return Err(protocol("JMAP mutation returned an unexpected failure ID"));
+                }
+                set_error(Some(result), failure)?;
+            }
+        }
+        let new_state = token(result, "newState")?.to_owned();
+        let id = match field {
+            "destroy" => {
+                let ids = checked_ids(result, success)?;
+                if ids.len() != 1 || ids.first() != Some(&key) {
+                    return Err(protocol("JMAP destroy was not confirmed"));
+                }
+                key
+            }
+            _ => {
+                let map = result.get(success).and_then(Value::as_object).ok_or_else(|| protocol("JMAP mutation was not confirmed"))?;
+                if map.len() != 1 {
+                    return Err(protocol("unexpected JMAP mutation result size"));
+                }
+                let object = map.get(&key).ok_or_else(|| protocol("JMAP mutation returned an unexpected ID"))?;
+                if field == "create" {
+                    token(object, "id")?.to_owned()
+                } else {
+                    if !object.is_null() && !object.is_object() {
+                        return Err(protocol("invalid JMAP update result"));
+                    }
+                    key
+                }
+            }
+        };
+        Ok(MutationOutcome::Applied { new_state, id })
+    }
+
+    /// Ask for one bounded change page. The caller follows has_more until the
+    /// last page, then reconciles targeted reads before advancing its cache state.
+    pub async fn service_changes(&self, kind: ServiceKind, account: &str, since: &str, limit: usize) -> Result<ChangeOutcome> {
+        let (cap, name) = self.require_service(kind, account, false)?;
+        if since.is_empty() || !(1..=MAX_CHANGES).contains(&limit) {
+            return Err(Error::Bad("invalid JMAP changes state or limit".into()));
+        }
+        let method = format!("{name}/changes");
+        let response = match self.call(&[CORE, cap], vec![(method.as_str(), json!({"accountId": account, "sinceState": since, "maxChanges": limit}))]).await {
+            Err(e) if error_type(&e, "cannotCalculateChanges") => return Ok(ChangeOutcome::ResetRequired),
+            other => other?,
+        };
+        let result = crate::client::service_result(&response, account)?;
+        if token(result, "oldState")? != since {
+            return Err(protocol("JMAP changes returned the wrong old state"));
+        }
+        let new_state = token(result, "newState")?.to_owned();
+        let has_more = result.get("hasMoreChanges").and_then(Value::as_bool).ok_or_else(|| protocol("missing JMAP hasMoreChanges"))?;
+        let mut created = checked_ids(result, "created")?;
+        let mut updated = checked_ids(result, "updated")?;
+        let destroyed = checked_ids(result, "destroyed")?;
+        if created.len().saturating_add(updated.len()).saturating_add(destroyed.len()) > limit
+            || (new_state == since && (has_more || !created.is_empty() || !updated.is_empty() || !destroyed.is_empty()))
+        {
+            return Err(protocol("invalid JMAP changes limit or state progression"));
+        }
+        let gone: HashSet<_> = destroyed.iter().map(String::as_str).collect();
+        created.retain(|id| !gone.contains(id.as_str()));
+        let new: HashSet<_> = created.iter().map(String::as_str).collect();
+        updated.retain(|id| !gone.contains(id.as_str()) && !new.contains(id.as_str()));
+        Ok(ChangeOutcome::Page(ChangePage { old_state: since.to_owned(), new_state, has_more, created, updated, destroyed }))
+    }
+
+    /// Fetch at most the negotiated /get object limit. An empty list deliberately
+    /// requests the current state without fetching any objects.
+    pub async fn service_get(&self, kind: ServiceKind, account: &str, ids: &[String]) -> Result<ServiceRead> {
+        let (cap, name) = self.require_service(kind, account, false)?;
+        let mut pending = HashSet::new();
+        if ids.len() > self.max_get || ids.iter().any(|id| id.is_empty() || !pending.insert(id.as_str())) {
+            return Err(Error::Bad("invalid or oversized JMAP get ID list".into()));
+        }
+        let method = format!("{name}/get");
+        let response = self.call(&[CORE, cap], vec![(method.as_str(), json!({"accountId": account, "ids": ids}))]).await?;
+        let result = crate::client::service_result(&response, account)?;
+        let state = token(result, "state")?.to_owned();
+        let not_found = checked_ids(result, "notFound")?;
+        let objects = result.get("list").and_then(Value::as_array).ok_or_else(|| protocol("missing JMAP object list"))?;
+        for object in objects {
+            if !pending.remove(token(object, "id")?) {
+                return Err(protocol("unexpected or duplicate JMAP get object"));
+            }
+        }
+        for id in &not_found {
+            if !pending.remove(id.as_str()) {
+                return Err(protocol("unexpected JMAP notFound ID"));
+            }
+        }
+        if !pending.is_empty() {
+            return Err(protocol("incomplete targeted JMAP get"));
+        }
+        Ok(ServiceRead { state, objects: objects.clone(), not_found })
+    }
+}
