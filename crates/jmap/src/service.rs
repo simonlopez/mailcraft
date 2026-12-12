@@ -148,7 +148,12 @@ impl<H: Http> Client<H> {
 
     /// Internal transport shared by explicitly authorized standard and vendor object types.
     pub(super) async fn mutate_object(
-        &self, cap: &str, name: &str, account: &str, state: &str, mutation: ServiceMutation,
+        &self,
+        cap: &str,
+        name: &str,
+        account: &str,
+        state: &str,
+        mutation: ServiceMutation,
     ) -> Result<MutationOutcome> {
         if state.is_empty() {
             return Err(Error::Bad("a known JMAP object state is required for writes".into()));
