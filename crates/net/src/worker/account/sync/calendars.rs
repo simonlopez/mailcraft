@@ -207,6 +207,17 @@ impl Worker {
         } else {
             Some(given.carddav.clone()).filter(|c| !c.trim().is_empty())
         };
+        // Decide independently for each collaboration service from the authenticated
+        // Session. An explicit DAV address, separate sign-in or existing DAV data
+        // remains authoritative, even if the JMAP server offers the service.
+        let capabilities = match &self.conn {
+            Some(Conn::Jmap(client)) => (
+                client.capabilities().primary("urn:ietf:params:jmap:calendars").is_some(),
+                client.capabilities().primary("urn:ietf:params:jmap:contacts").is_some(),
+            ),
+            _ => (false, false),
+        };
+        let prefer = jmap_first(capabilities, &given, &pim);
         let at = crate::dav::Where {
             email: &self.acc.email,
             username: &self.acc.username,
@@ -216,20 +227,17 @@ impl Worker {
             carddav: carddav.as_deref(),
             mails: !self.acc.is_calendar_only(),
         };
-        let sync = crate::dav::sync(&dav, &at, &pim, now(), system_zone());
+        let sync = crate::dav::sync_selected(&dav, &at, &pim, now(), system_zone(), (!prefer.0, !prefer.1));
         self.dav_digest = dav.digest();
         let mut sync = sync?;
-        // Until JMAP PIM writes are implemented, keep any configured/discovered DAV
-        // service authoritative. Offer JMAP read-only data only where DAV is absent,
-        // never as a replacement after a failed DAV read.
-        if sync.errors.is_empty()
-            && let Some(Conn::Jmap(client)) = &self.conn
+        // A failed JMAP read does not trigger a DAV fallback. Keep each backend's
+        // data separate; a DAV error on one service need not prevent the other's preview.
+        if let Some(Conn::Jmap(client)) = &self.conn
             && let Some(endpoint) = self.acc.jmap.as_deref()
         {
             use mailcraft_model::pim::{JmapEditAck, JmapEditStatus};
             let mut preview = mailcraft_model::pim::JmapPreview::default();
-            let calendar_allowed = caldav.is_none() && given.username.is_none() && sync.caldav_home.is_none() && pim.jmap_calendar_preview_allowed();
-            let contact_allowed = carddav.is_none() && given.username.is_none() && sync.carddav_home.is_none() && pim.jmap_contact_preview_allowed();
+            let (calendar_allowed, contact_allowed) = prefer;
             // The queue is loaded from the last durable PIM document, not from
             // an unsaved GUI edit. Process at most one intent per pass.
             if let Some(edit) = pim.jmap_edits.iter().find(|e| e.status == JmapEditStatus::Pending) {
@@ -371,6 +379,18 @@ impl Worker {
     }
 }
 
+/// Prefer an authenticated JMAP service only if doing so cannot displace an existing
+/// DAV configuration, cached remote collection or pending DAV work.
+fn jmap_first(capable: (bool, bool), given: &mailcraft_model::DavSettings, pim: &mailcraft_model::pim::Pim) -> (bool, bool) {
+    if given.username.is_some() {
+        return (false, false);
+    }
+    (
+        capable.0 && given.caldav.trim().is_empty() && pim.jmap_calendar_preview_allowed(),
+        capable.1 && given.carddav.trim().is_empty() && pim.jmap_contact_preview_allowed(),
+    )
+}
+
 /// The system's time zone, for calendar times written without one (`UTC` when it can't say).
 fn system_zone() -> mailcraft_model::zone::Zone {
     iana_time_zone::get_timezone().ok().and_then(|z| mailcraft_model::zone::Zone::named(&z)).unwrap_or_default()
@@ -389,6 +409,28 @@ fn waiting_for_engine(taken_in: u64, sent: (u64, Option<Instant>), now: Instant)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jmap_first_respects_independent_capabilities_and_dav_overrides() {
+        use mailcraft_model::{DavSettings, pim::Pim};
+
+        let mut pim = Pim::default();
+        let mut given = DavSettings::default();
+        assert_eq!(jmap_first((true, true), &given, &pim), (true, true));
+        assert_eq!(jmap_first((true, false), &given, &pim), (true, false));
+        assert_eq!(jmap_first((false, true), &given, &pim), (false, true));
+        assert_eq!(jmap_first((false, false), &given, &pim), (false, false));
+        given.caldav = "https://calendar.example.org/dav/".into();
+        assert_eq!(jmap_first((true, true), &given, &pim), (false, true));
+        given.caldav.clear();
+        given.username = Some("separate login".into());
+        assert_eq!(jmap_first((true, true), &given, &pim), (false, false));
+        given.username = None;
+        pim.carddav_home = Some("https://contacts.example.org/home/".into());
+        assert_eq!(jmap_first((true, true), &given, &pim), (true, false));
+        pim.caldav_home = Some("https://calendar.example.org/home/".into());
+        assert_eq!(jmap_first((true, true), &given, &pim), (false, false));
+    }
 
     /// A sync waits for the engine to take in the one sent before, for a while at most; the first
     /// doesn't wait, nor one after the last was taken in (or a later one, saved by another run).

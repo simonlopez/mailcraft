@@ -51,6 +51,19 @@ impl Run<'_> {
 /// Sync an account's calendars and address books with its server. `pim` is what the engine
 /// last saved; nothing is written here: the result is for the engine to merge.
 pub fn sync(dav: &Dav, at: &Where, pim: &Pim, now: i64, local: mailcraft_model::zone::Zone) -> Result<DavSync> {
+    sync_selected(dav, at, pim, now, local, (true, true))
+}
+
+/// Sync only the selected DAV services (calendars, contacts). A service already
+/// negotiated over JMAP must not run DAV discovery or sync the same collections.
+pub(crate) fn sync_selected(
+    dav: &Dav,
+    at: &Where,
+    pim: &Pim,
+    now: i64,
+    local: mailcraft_model::zone::Zone,
+    services: (bool, bool),
+) -> Result<DavSync> {
     let mut out = DavSync::default();
     // Where the collections live (looked up once; again a day after finding none, or after
     // signing in again). An address the user gave is followed instead of looking, and what's
@@ -83,22 +96,26 @@ pub fn sync(dav: &Dav, at: &Where, pim: &Pim, now: i64, local: mailcraft_model::
         }
     };
     let mut looked = false;
-    out.caldav_home = match &pim.caldav_home {
-        Some(h) if !h.is_empty() => Some(h.clone()),
-        _ if retry => {
-            looked = true;
-            find(Kind::Calendars, at.caldav, &mut out.errors)?
-        }
-        _ => None,
-    };
-    out.carddav_home = match &pim.carddav_home {
-        Some(h) if !h.is_empty() => Some(h.clone()),
-        _ if retry => {
-            looked = true;
-            find(Kind::Contacts, at.carddav, &mut out.errors)?
-        }
-        _ => None,
-    };
+    if services.0 {
+        out.caldav_home = match &pim.caldav_home {
+            Some(h) if !h.is_empty() => Some(h.clone()),
+            _ if retry => {
+                looked = true;
+                find(Kind::Calendars, at.caldav, &mut out.errors)?
+            }
+            _ => None,
+        };
+    }
+    if services.1 {
+        out.carddav_home = match &pim.carddav_home {
+            Some(h) if !h.is_empty() => Some(h.clone()),
+            _ if retry => {
+                looked = true;
+                find(Kind::Contacts, at.carddav, &mut out.errors)?
+            }
+            _ => None,
+        };
+    }
     out.checked = now;
     // The day is counted from the last look, not from this sync.
     out.homes_kept = !looked;
