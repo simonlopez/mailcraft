@@ -265,6 +265,9 @@ pub struct Tombstone {
 /// An account's calendars and address books.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pim {
+    /// Raw JMAP object snapshots, committed with the derived read-only previews.
+    #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
+    pub jmap_raw: JmapRawPim,
     #[serde(default)]
     pub calendars: Vec<CalendarInfo>,
     #[serde(default)]
@@ -428,6 +431,40 @@ pub struct HeldInvite {
     /// as the message may be moved by a rule meanwhile.
     pub ics: String,
     pub from: String,
+}
+
+/// Raw objects and the corresponding opaque JMAP object state, saved together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapRawService {
+    pub endpoint: String,
+    pub login: String,
+    pub principal: String,
+    pub account: String,
+    pub state: String,
+    pub objects: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl JmapRawService {
+    pub fn matches(&self, endpoint: &str, login: &str, principal: &str, account: &str) -> bool {
+        self.endpoint == endpoint && self.login == login && self.principal == principal
+            && self.account == account && !self.state.is_empty()
+    }
+}
+
+/// Each service has an independent state. An absent service in a sync result
+/// means that its cache must not advance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapRawPim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendars: Option<JmapRawService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<JmapRawService>,
+}
+
+impl JmapRawPim {
+    pub fn is_empty(&self) -> bool {
+        self.calendars.is_none() && self.contacts.is_none()
+    }
 }
 
 /// A read-only JMAP preview, independently complete for each supplied service.
@@ -605,6 +642,8 @@ pub struct DavSync {
     /// Optional read-only collaboration result, merged independently of DAV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jmap_preview: Option<Box<JmapPreview>>,
+    #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
+    pub jmap_raw: JmapRawPim,
 }
 
 impl Pim {
@@ -641,6 +680,7 @@ impl Pim {
     /// Calendars subscribed to by their links aren't the server's: they stay. Where the homes are
     /// is looked for again.
     pub fn leave_server(&mut self) {
+        self.jmap_raw = JmapRawPim::default();
         let mut kept_any = false;
         let stays = |calendar: &str| calendar == LOCAL || calendar.starts_with(SHARED) || is_web_calendar(calendar);
         self.events.retain_mut(|e| {
