@@ -317,6 +317,85 @@ pub fn contact_card(value: &Value) -> Result<Projection<Card>> {
     Ok(Projection { id, collections, model, source: value.clone() })
 }
 
+/// Assemble a complete preview for the primary calendar account. Multiple memberships
+/// are projected into a single collection for the current UID-keyed PIM engine; the raw
+/// projection APIs retain all memberships. Unknown collections or unsupported events
+/// fail the whole preview rather than deleting previously cached appointments.
+pub async fn read_calendar_preview<H: crate::Http>(
+    client: &crate::Client<H>,
+    account: &str,
+    floating_zone: Zone,
+) -> Result<(Vec<CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)> {
+    use std::collections::HashSet;
+    let calendars = client.calendars(account).await?;
+    let mut ids = HashSet::new();
+    let mut infos = Vec::new();
+    for value in &calendars {
+        let id = required(value, "id")?;
+        if !ids.insert(id) {
+            return Err(invalid("duplicate JMAP calendar id"));
+        }
+        let mut info = calendar_info(account, value)?;
+        info.color = u8::try_from(infos.len() % 8).unwrap_or_default();
+        infos.push(info);
+    }
+    let snapshot = client.calendar_events(account).await?;
+    let mut events = Vec::new();
+    let mut uids = HashSet::new();
+    for value in &snapshot.objects {
+        let p = calendar_event(value, floating_zone)?;
+        if p.collections.iter().any(|id| !ids.contains(id.as_str())) || !uids.insert(p.model.uid.clone()) {
+            return Err(invalid("JMAP calendar preview has an unknown collection or duplicate event UID"));
+        }
+        let first = p.collections.first().ok_or_else(|| invalid("JMAP event has no calendar"))?;
+        events.push(mailcraft_model::pim::StoredEvent {
+            calendar: collection_id(account, "calendar", first),
+            href: collection_id(account, "event", &p.id),
+            // No object-level ETag is supplied by the preview; never use this for writes.
+            etag: String::new(),
+            event: p.model,
+            dirty: false,
+        });
+    }
+    Ok((infos, events))
+}
+
+/// A complete preview of the primary contacts account. Do not mix it with DAV
+/// address books; the caller decides which backend is active for this service.
+pub async fn read_contact_preview<H: crate::Http>(
+    client: &crate::Client<H>,
+    account: &str,
+) -> Result<(Vec<BookInfo>, Vec<mailcraft_model::pim::StoredCard>)> {
+    use std::collections::HashSet;
+    let books = client.address_books(account).await?;
+    let mut ids = HashSet::new();
+    let mut infos = Vec::new();
+    for value in &books {
+        if !ids.insert(required(value, "id")?) {
+            return Err(invalid("duplicate JMAP address book id"));
+        }
+        infos.push(book_info(account, value)?);
+    }
+    let snapshot = client.contact_cards(account).await?;
+    let mut cards = Vec::new();
+    let mut uids = HashSet::new();
+    for value in &snapshot.objects {
+        let p = contact_card(value)?;
+        if p.collections.iter().any(|id| !ids.contains(id.as_str())) || !uids.insert(p.model.uid.clone()) {
+            return Err(invalid("JMAP contacts preview has an unknown collection or duplicate contact UID"));
+        }
+        let first = p.collections.first().ok_or_else(|| invalid("JMAP contact has no address book"))?;
+        cards.push(mailcraft_model::pim::StoredCard {
+            book: collection_id(account, "book", first),
+            href: collection_id(account, "contact", &p.id),
+            etag: String::new(),
+            card: p.model,
+            dirty: false,
+        });
+    }
+    Ok((infos, cards))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
