@@ -139,3 +139,47 @@ fn an_exchange_appointment_with_no_zone_is_in_the_computers() {
     let after = mailcraft_model::ical::occurrences(&none, start + 86_400, start + 9 * 86_400);
     assert_eq!(after.iter().map(|o| o.start).collect::<Vec<_>>(), [start + 7 * 86_400 + 3600], "09:00 in winter time too");
 }
+
+
+/// A JMAP-only collaboration service is visible through the existing PIM cache,
+/// but cannot be edited until its write transport is implemented. A later DAV
+/// discovery takes precedence for its service without touching the other preview.
+#[test]
+fn jmap_preview_is_read_only_and_dav_takes_precedence() {
+    use mailcraft_model::pim::{BookInfo, JmapPreview, LOCAL, StoredCard};
+    use mailcraft_model::vcard::Card;
+    let mut s = Session::open(Some(temp("jmap-preview")), mailcraft_model::dates::Clock::new(NOW, 0));
+    let id = s.run("account.add", &json!({
+        "email": "ana@example.org", "password": "pw", "jmap": "https://mail.example.org/.well-known/jmap"
+    })).unwrap()["account"].as_str().unwrap().to_string();
+    let cal = "jmap:A/calendar/C";
+    let book = "jmap:A/book/B";
+    let mut event = served(1).remove(0);
+    event.calendar = cal.into();
+    event.href = "jmap:A/event/E".into();
+    event.event.uid = "preview-event".into();
+    event.etag.clear();
+    let card = StoredCard {
+        book: book.into(), href: "jmap:A/contact/P".into(),
+        card: Card { uid: "preview-contact".into(), name: "Preview Contact".into(), ..Default::default() },
+        ..Default::default()
+    };
+    let preview = JmapPreview {
+        calendars: Some((vec![CalendarInfo { id: cal.into(), name: "JMAP Calendar".into(), read_only: true, ..Default::default() }], vec![event])),
+        contacts: Some((vec![BookInfo { id: book.into(), name: "JMAP Contacts".into(), read_only: true, ..Default::default() }], vec![card])),
+    };
+    for _ in 0..2 {
+        s.apply(Event::DavSynced { account: id.clone(), sync: Box::new(DavSync {
+            checked: NOW, jmap_preview: Some(Box::new(preview.clone())), ..Default::default()
+        }) });
+    }
+    assert_eq!(s.pim[&id].events.iter().filter(|e| e.calendar == cal).count(), 1);
+    assert_eq!(s.pim[&id].cards.iter().filter(|c| c.book == book).count(), 1);
+    assert_eq!(s.pim[&id].default_calendar().map(|c| c.id.as_str()), Some(LOCAL));
+    assert!(s.run("event.update", &json!({"uid":"preview-event", "summary":"Changed"})).is_err());
+    assert!(s.run("contact.update", &json!({"uid":"preview-contact", "name":"Changed"})).is_err());
+    s.apply(Event::DavSynced { account: id.clone(), sync: Box::new(sync(served(1), Vec::new())) });
+    assert!(s.pim[&id].events.iter().any(|e| e.calendar == CAL));
+    assert!(!s.pim[&id].events.iter().any(|e| e.calendar == cal));
+    assert!(s.pim[&id].cards.iter().any(|c| c.book == book));
+}
