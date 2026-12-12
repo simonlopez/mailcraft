@@ -286,6 +286,9 @@ impl Session {
             }
             p.books = list;
         }
+        if let Some(preview) = &sync.jmap_preview {
+            p.merge_jmap_preview(preview);
+        }
         p.ensure_defaults();
         for e in sync.errors.iter().take(3) {
             self.notice(format!("calendars, contacts and tasks: {e}"), true);
