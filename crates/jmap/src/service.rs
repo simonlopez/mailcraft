@@ -282,3 +282,136 @@ impl<H: Http> Client<H> {
         Ok(ServiceRead { state, objects: objects.clone(), not_found })
     }
 }
+
+
+/// Read the initial object state or update a previously validated raw cache. The
+/// cache is bound to the configured endpoint, login, authenticated principal and
+/// service account. A failed operation never mutates the caller's saved snapshot.
+impl<H: Http> Client<H> {
+    pub async fn refresh_pim_objects(
+        &self,
+        kind: ServiceKind,
+        endpoint: &str,
+        login: &str,
+        account: &str,
+        previous: Option<&mailcraft_model::pim::JmapRawService>,
+    ) -> Result<mailcraft_model::pim::JmapRawService> {
+        use mailcraft_model::pim::JmapRawService;
+        if !matches!(kind, ServiceKind::Event | ServiceKind::Contact) {
+            return Err(Error::Bad("unsupported raw PIM cache type".into()));
+        }
+        self.require_service(kind, account, false)?;
+        if let Some(old) = previous.filter(|old| old.matches(endpoint, login, self.username(), account)) {
+            if let Some(next) = self.refresh_pim_delta(kind, account, old).await? {
+                return Ok(next);
+            }
+            // The server explicitly cannot calculate changes: build a fresh snapshot
+            // rather than applying any of the partial changes already received.
+        }
+        let before = self.service_get(kind, account, &[]).await?.state;
+        let snapshot = match kind {
+            ServiceKind::Event => self.calendar_events(account).await?,
+            ServiceKind::Contact => self.contact_cards(account).await?,
+            _ => return Err(Error::Bad("unsupported raw PIM cache type".into())),
+        };
+        let after = self.service_get(kind, account, &[]).await?.state;
+        if before != after || snapshot.state.as_ref().is_some_and(|s| s != &after) {
+            return Err(Error::Closed("JMAP objects changed during full sync; retry later".into()));
+        }
+        let mut objects = BTreeMap::new();
+        for object in snapshot.objects {
+            let id = token(&object, "id")?.to_owned();
+            if objects.insert(id, object).is_some() {
+                return Err(protocol("duplicate JMAP cache ID"));
+            }
+        }
+        validate_raw_objects(&objects)?;
+        Ok(JmapRawService {
+            endpoint: endpoint.to_owned(), login: login.to_owned(), principal: self.username().to_owned(),
+            account: account.to_owned(), state: after, objects,
+        })
+    }
+
+    async fn refresh_pim_delta(
+        &self, kind: ServiceKind, account: &str, old: &mailcraft_model::pim::JmapRawService,
+    ) -> Result<Option<mailcraft_model::pim::JmapRawService>> {
+        const MAX_PAGES: usize = 64;
+        const MAX_IDS: usize = 10_000;
+        validate_raw_objects(&old.objects)?;
+        let mut state = old.state.clone();
+        let mut visited = HashSet::from([state.clone()]);
+        // Last reported action for each ID across all pages: true = fetch, false = remove.
+        let mut actions = BTreeMap::new();
+        let mut complete = false;
+        for _ in 0..MAX_PAGES {
+            let page = match self.service_changes(kind, account, &state, 500).await? {
+                ChangeOutcome::ResetRequired => return Ok(None),
+                ChangeOutcome::Page(page) => page,
+            };
+            for id in page.created.into_iter().chain(page.updated) {
+                actions.insert(id, true);
+            }
+            for id in page.destroyed {
+                actions.insert(id, false);
+            }
+            if actions.len() > MAX_IDS {
+                return Ok(None);
+            }
+            if page.new_state != state && !visited.insert(page.new_state.clone()) {
+                return Err(protocol("JMAP change states looped"));
+            }
+            state = page.new_state;
+            if !page.has_more {
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            return Ok(None);
+        }
+        let ids: Vec<_> = actions.iter().filter(|(_, fetch)| **fetch).map(|(id, _)| id.clone()).collect();
+        let mut next = old.clone();
+        for (id, fetch) in actions {
+            if !fetch {
+                next.objects.remove(&id);
+            }
+        }
+        // Every /get must describe the final /changes state. If changes occurred
+        // in between, retry from the old cache later; do not infer missing objects
+        // are deleted or commit a partial new state.
+        for chunk in ids.chunks(self.max_get.min(100)) {
+            let read = self.service_get(kind, account, chunk).await?;
+            if read.state != state || !read.not_found.is_empty() {
+                return Err(Error::Closed("JMAP objects changed during incremental sync; retry later".into()));
+            }
+            for object in read.objects {
+                let id = token(&object, "id")?.to_owned();
+                next.objects.insert(id, object);
+            }
+        }
+        let current = self.service_get(kind, account, &[]).await?;
+        if current.state != state {
+            return Err(Error::Closed("JMAP state changed before cache commit; retry later".into()));
+        }
+        validate_raw_objects(&next.objects)?;
+        next.state = state;
+        Ok(Some(next))
+    }
+}
+
+fn validate_raw_objects(objects: &BTreeMap<String, Value>) -> Result<()> {
+    if objects.len() > 10_000 {
+        return Err(protocol("JMAP raw cache exceeds its object limit"));
+    }
+    let mut bytes = 0usize;
+    for (id, object) in objects {
+        if token(object, "id")? != id {
+            return Err(protocol("JMAP raw cache ID mismatch"));
+        }
+        bytes = bytes.saturating_add(serde_json::to_vec(object).map_err(|e| Error::Protocol(e.to_string()))?.len());
+        if bytes > MAX_JSON {
+            return Err(protocol("JMAP raw cache exceeds its byte limit"));
+        }
+    }
+    Ok(())
+}
