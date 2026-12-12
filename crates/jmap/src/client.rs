@@ -4,6 +4,10 @@
 
 use super::*;
 
+const SIEVE: &str = "urn:ietf:params:jmap:sieve";
+/// Bound scripts independently of the much larger mail blob limit.
+const MAX_SIEVE: usize = 1 << 20;
+
 /// Capability and account information from the authenticated Session (RFC 8620 §2).
 /// Retain extension values verbatim so standard and vendor-specific services can read their
 /// limits. A server-wide capability alone never grants access to an individual account.
@@ -116,6 +120,15 @@ pub struct Client<H> {
     pub(super) vacation: bool,
     pub(super) max_get: usize,
     capabilities: SessionCapabilities,
+}
+
+// RFC 8620 §1.2: IDs are opaque ASCII strings, at most 255 octets. Restrict template
+// substitutions to that alphabet (in particular, no path traversal components).
+fn sieve_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 255 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err(Error::Bad("invalid JMAP Sieve ID".into()));
+    }
+    Ok(())
 }
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -272,7 +285,7 @@ impl<H: Http> Client<H> {
             // Collaboration responses must match the requested object type/method,
             // not merely its call ID. Leave established mail batch behavior alone.
             if let Some((method, _)) = calls.get(i)
-                && ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/"].iter().any(|prefix| method.starts_with(*prefix))
+                && ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/", "SieveScript/"].iter().any(|prefix| method.starts_with(*prefix))
                 && name != *method
             {
                 return Err(Error::Protocol("unexpected JMAP collaboration response method".into()));
@@ -309,7 +322,69 @@ impl<H: Http> Client<H> {
 
     /// List server-side Sieve scripts for an advertised Sieve account (RFC 9661).
     pub async fn sieve_scripts(&self, account: &str) -> Result<Vec<Value>> {
-        self.service_collections("urn:ietf:params:jmap:sieve", account, "SieveScript/get").await
+        self.service_collections(SIEVE, account, "SieveScript/get").await
+    }
+
+    /// Download the raw UTF-8 content of a Sieve script, using its service account, not the
+    /// primary mail account. No script is executed or modified.
+    pub async fn download_sieve(&self, account: &str, blob: &str) -> Result<String> {
+        self.require_sieve(account, false)?;
+        sieve_id(blob)?;
+        let url = expand(&self.download, &[("accountId", account), ("blobId", blob), ("type", "application/sieve"), ("name", "script.siv")]);
+        let resp = self.http.send(Request::get(&url, MAX_SIEVE).authorized(&self.auth).header("Accept", "application/sieve")).await?;
+        check(&resp)?;
+        if resp.body.is_empty() || resp.body.len() > MAX_SIEVE {
+            return Err(Error::Protocol("invalid JMAP Sieve script size".into()));
+        }
+        String::from_utf8(resp.body).map_err(|_| Error::Protocol("JMAP Sieve script is not UTF-8".into()))
+    }
+
+    /// Upload a temporary script blob for validation or a later explicit mutation. Honor the
+    /// server's Core upload limit and account's script size limit, as well as our own bound.
+    /// Uploading does not create, replace or activate a stored SieveScript.
+    pub async fn upload_sieve(&self, account: &str, script: &str) -> Result<String> {
+        let limits = self.require_sieve(account, true)?;
+        let core_limit = self.capabilities.server(CORE).and_then(|c| c.get("maxSizeUpload")).and_then(Value::as_u64);
+        let script_limit = limits.get("maxSizeScript").and_then(Value::as_u64);
+        let limit = core_limit.into_iter().chain(script_limit).fold(MAX_SIEVE as u64, u64::min);
+        if script.is_empty() || script.len() as u64 > limit {
+            return Err(Error::Bad("empty or oversized JMAP Sieve script".into()));
+        }
+        let url = expand(&self.upload, &[("accountId", account)]);
+        let resp = self.http.send(Request::post(&url, "application/sieve", script.as_bytes().to_vec(), 1 << 20).authorized(&self.auth)).await?;
+        check(&resp)?;
+        let v = json_body(&resp)?;
+        if v.get("accountId").and_then(Value::as_str) != Some(account) || v.get("size").and_then(Value::as_u64) != Some(script.len() as u64) {
+            return Err(Error::Protocol("JMAP Sieve upload account or size mismatch".into()));
+        }
+        let blob = str_at(&v, "blobId")?;
+        sieve_id(blob).map_err(|_| Error::Protocol("invalid JMAP Sieve upload blob ID".into()))?;
+        Ok(blob.to_owned())
+    }
+
+    /// Validate a previously uploaded script blob (RFC 9661 §2.6). None means valid; Some
+    /// contains the server's diagnostic for invalidSieve, not a transport failure.
+    pub async fn validate_sieve(&self, account: &str, blob: &str) -> Result<Option<String>> {
+        self.require_sieve(account, true)?;
+        sieve_id(blob)?;
+        let response = self.call(&[CORE, SIEVE], vec![("SieveScript/validate", json!({"accountId": account, "blobId": blob}))]).await?;
+        let result = service_result(&response, account)?;
+        match result.get("error") {
+            Some(Value::Null) => Ok(None),
+            Some(error) if error.get("type").and_then(Value::as_str) == Some("invalidSieve") => {
+                let description = error.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("invalidSieve");
+                Ok(Some(description.chars().take(4096).collect()))
+            }
+            _ => Err(Error::Protocol("invalid JMAP Sieve validation response".into())),
+        }
+    }
+
+    fn require_sieve(&self, account: &str, write: bool) -> Result<&Map<String, Value>> {
+        sieve_id(account)?;
+        if self.capabilities.server(CORE).is_none() || (write && self.capabilities.is_read_only(account) != Some(false)) {
+            return Err(Error::No("JMAP Sieve service or write permission unavailable".into()));
+        }
+        self.capabilities.account(account, SIEVE).ok_or_else(|| Error::No("JMAP Sieve service unavailable for this account".into()))
     }
 
     /// Fetch actual stored events, not synthetic recurrence instances. Recurrence rules,

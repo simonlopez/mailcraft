@@ -164,6 +164,21 @@ impl Client {
         Ok(block_on(self.0.sieve_scripts(account))?)
     }
 
+    /// Download script content without modifying the server's stored scripts.
+    pub fn download_sieve(&self, account: &str, blob: &str) -> Result<String> {
+        Ok(block_on(self.0.download_sieve(account, blob))?)
+    }
+
+    /// Upload a temporary Sieve blob, not a stored script.
+    pub fn upload_sieve(&self, account: &str, script: &str) -> Result<String> {
+        Ok(block_on(self.0.upload_sieve(account, script))?)
+    }
+
+    /// Validate an uploaded script blob; return the server diagnostic if invalid.
+    pub fn validate_sieve(&self, account: &str, blob: &str) -> Result<Option<String>> {
+        Ok(block_on(self.0.validate_sieve(account, blob))?)
+    }
+
     /// Reconcile one persisted text edit against the current remote object.
     pub fn deliver_pim_edit(
         &self,
