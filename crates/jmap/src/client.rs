@@ -89,6 +89,14 @@ pub struct SieveScript {
     pub is_active: bool,
 }
 
+/// An explicit change to a reviewed, inactive script. Never changes activation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SieveEdit {
+    Rename(String),
+    ReplaceBlob(String),
+    Destroy,
+}
+
 /// A full script listing and the opaque state required for conditional writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SieveListing {
