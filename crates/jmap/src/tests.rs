@@ -897,3 +897,95 @@ fn session_endpoints_must_use_the_approved_origin() {
     assert_eq!(connect(&changed).unwrap().api, "https://mail.example.org/api/");
     assert!(connect(&session).unwrap().events_url().is_some());
 }
+
+#[test]
+fn sieve_blob_and_validation_use_the_service_account_without_storing_scripts() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let script = "keep;\r\n";
+    let c = service_client(
+        CAP,
+        Some(true),
+        vec![
+            Response { status: 200, body: script.as_bytes().to_vec() },
+            Response { status: 201, body: json!({"accountId":"P","blobId":"S1","size":script.len(),"type":"application/sieve"}).to_string().into_bytes() },
+            collaboration_reply("SieveScript/validate", json!({"accountId":"P","error":null})),
+            collaboration_reply("SieveScript/validate", json!({"accountId":"P","error":{"type":"invalidSieve","description":"line 1: unknown command"}})),
+        ],
+    );
+    assert_eq!(block_on(c.download_sieve("P", "S0")).unwrap(), script);
+    assert_eq!(block_on(c.upload_sieve("P", script)).unwrap(), "S1");
+    assert_eq!(block_on(c.validate_sieve("P", "S1")).unwrap(), None);
+    assert_eq!(block_on(c.validate_sieve("P", "S1")).unwrap().as_deref(), Some("line 1: unknown command"));
+    let requests = c.http().1.borrow();
+    assert_eq!(requests[1].method, "GET");
+    assert!(requests[1].url.contains("/d/P/S0"));
+    assert_eq!(requests[1].max, 1 << 20);
+    assert_eq!(requests[2].method, "POST");
+    assert!(requests[2].url.contains("/u/P/"));
+    assert_eq!(requests[2].body, script.as_bytes());
+    assert!(requests[2].headers.iter().any(|(k, v)| k == "Content-Type" && v == "application/sieve"));
+    for request in &requests[3..] {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["using"], json!([CORE, CAP]));
+        assert_eq!(body["methodCalls"], json!([["SieveScript/validate", {"accountId":"P","blobId":"S1"}, "c0"]]));
+    }
+}
+
+#[test]
+fn sieve_rejects_ungranted_accounts_invalid_ids_and_read_only_uploads_before_http() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    for writable in [None, Some(false)] {
+        let c = service_client(CAP, writable, vec![Response { status: 200, body: b"keep;".to_vec() }]);
+        assert!(matches!(block_on(c.upload_sieve("P", "keep;")), Err(Error::No(_))));
+        assert!(matches!(block_on(c.validate_sieve("P", "S1")), Err(Error::No(_))));
+        assert_eq!(c.http().1.borrow().len(), 1);
+        assert_eq!(block_on(c.download_sieve("P", "S1")).unwrap(), "keep;");
+    }
+    let c = service_client(CAP, Some(true), vec![]);
+    assert!(matches!(block_on(c.download_sieve("M", "S1")), Err(Error::No(_))));
+    assert!(matches!(block_on(c.upload_sieve("M", "keep;")), Err(Error::No(_))));
+    assert!(matches!(block_on(c.download_sieve("P", "..")), Err(Error::Bad(_))));
+    assert!(matches!(block_on(c.validate_sieve("P", "")), Err(Error::Bad(_))));
+    assert!(matches!(block_on(c.upload_sieve("P", "")), Err(Error::Bad(_))));
+    assert!(matches!(block_on(c.upload_sieve("P", &"x".repeat((1 << 20) + 1))), Err(Error::Bad(_))));
+    assert_eq!(c.http().1.borrow().len(), 1);
+}
+
+#[test]
+fn sieve_rejects_invalid_blobs_and_malformed_validation_responses() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(
+        CAP,
+        Some(true),
+        vec![
+            Response { status: 200, body: vec![0xff] },
+            Response { status: 200, body: Vec::new() },
+            Response { status: 201, body: json!({"accountId":"M","blobId":"S1","size":5}).to_string().into_bytes() },
+            collaboration_reply("SieveScript/validate", json!({"accountId":"M","error":null})),
+            collaboration_reply("SieveScript/validate", json!({"accountId":"P"})),
+            collaboration_reply("SieveScript/get", json!({"accountId":"P","error":null})),
+        ],
+    );
+    for _ in 0..2 {
+        assert!(matches!(block_on(c.download_sieve("P", "S1")), Err(Error::Protocol(_))));
+    }
+    assert!(matches!(block_on(c.upload_sieve("P", "keep;")), Err(Error::Protocol(_))));
+    for _ in 0..3 {
+        assert!(matches!(block_on(c.validate_sieve("P", "S1")), Err(Error::Protocol(_))));
+    }
+}
+
+#[test]
+fn sieve_upload_honors_both_negotiated_size_limits() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    for (core, sieve) in [(4, 100), (100, 4)] {
+        let mut session: Value = serde_json::from_slice(&collaboration_session(CAP, 2).body).unwrap();
+        session["accounts"]["P"]["isReadOnly"] = json!(false);
+        session["accounts"]["P"]["accountCapabilities"][CAP]["maxSizeScript"] = json!(sieve);
+        session["capabilities"][CORE]["maxSizeUpload"] = json!(core);
+        let http = ServiceHttp(vec![Response { status: 200, body: session.to_string().into_bytes() }].into(), Default::default());
+        let c = block_on(Client::connect(http, "mail.example.org", "me", "pw", false)).unwrap();
+        assert!(matches!(block_on(c.upload_sieve("P", "keep;")), Err(Error::Bad(_))));
+        assert_eq!(c.http().1.borrow().len(), 1);
+    }
+}
