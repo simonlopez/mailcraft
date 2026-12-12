@@ -373,3 +373,70 @@ fn collaboration_snapshot_rejects_partial_or_changing_results() {
     assert_eq!(empty.state, None);
     assert_eq!(empty.query_state, "q1");
 }
+
+
+#[test]
+fn complete_calendar_preview_maps_objects_and_rejects_unknown_memberships() {
+    use mailcraft_model::zone::Zone;
+    const CAP: &str = "urn:ietf:params:jmap:calendars";
+    for membership in ["C", "unknown"] {
+        let answers = vec![
+            collaboration_session(CAP, 2),
+            collaboration_reply("Calendar/get", json!({
+                "accountId": "P", "list": [{"id":"C","name":"Work"}], "state":"c1"
+            })),
+            collaboration_reply("CalendarEvent/query", json!({
+                "accountId":"P", "queryState":"q1", "position":0, "ids":["E"]
+            })),
+            collaboration_reply("CalendarEvent/get", json!({
+                "accountId":"P", "state":"s1", "notFound":[],
+                "list":[{"id":"E","uid":"event-1","calendarIds":{(membership):true},
+                    "start":"2026-12-10T09:00:00","duration":"PT1H","title":"Meeting","timeZone":"UTC"}]
+            })),
+            collaboration_reply("CalendarEvent/query", json!({
+                "accountId":"P", "queryState":"q1", "position":1, "ids":[]
+            })),
+        ];
+        let client = block_on(Client::connect(Canned(answers.into()), "mail.example.org", "me", "pw", false)).unwrap();
+        let result = block_on(crate::pim::read_calendar_preview(&client, "P", Zone::default()));
+        if membership == "unknown" {
+            assert!(matches!(result, Err(Error::Protocol(_))));
+        } else {
+            let (calendars, events) = result.unwrap();
+            assert!(calendars[0].read_only);
+            assert_eq!(events[0].calendar, calendars[0].id);
+            assert_eq!(events[0].href, "jmap:P/event/E");
+            assert_eq!(events[0].event.summary, "Meeting");
+            assert!(!events[0].dirty);
+        }
+    }
+}
+
+#[test]
+fn complete_contacts_preview_maps_primary_book_and_contact() {
+    const CAP: &str = "urn:ietf:params:jmap:contacts";
+    let answers = vec![
+        collaboration_session(CAP, 2),
+        collaboration_reply("AddressBook/get", json!({
+            "accountId":"P","list":[{"id":"B","name":"People"}],"state":"b1"
+        })),
+        collaboration_reply("ContactCard/query", json!({
+            "accountId":"P","queryState":"q1","position":0,"ids":["P1"]
+        })),
+        collaboration_reply("ContactCard/get", json!({
+            "accountId":"P","state":"s1","notFound":[],
+            "list":[{"id":"P1","uid":"person-1","addressBookIds":{"B":true},
+                "name":{"full":"Ada Example"},"emails":{"e":{"address":"ada@example.org"}}}]
+        })),
+        collaboration_reply("ContactCard/query", json!({
+            "accountId":"P","queryState":"q1","position":1,"ids":[]
+        })),
+    ];
+    let client = block_on(Client::connect(Canned(answers.into()), "mail.example.org", "me", "pw", false)).unwrap();
+    let (books, cards) = block_on(crate::pim::read_contact_preview(&client, "P")).unwrap();
+    assert!(books[0].read_only);
+    assert_eq!(cards[0].book, books[0].id);
+    assert_eq!(cards[0].href, "jmap:P/contact/P1");
+    assert_eq!(cards[0].card.emails[0].value, "ada@example.org");
+    assert!(!cards[0].dirty);
+}
