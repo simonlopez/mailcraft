@@ -162,6 +162,14 @@ pub enum Event {
         rules: Option<crate::organize::ServerRules>,
         error: Option<String>,
     },
+    /// A selected script's source; use the redacted transit type so debug logs cannot show it.
+    SieveSource {
+        account: String,
+        request: u64,
+        id: String,
+        source: Option<Secret>,
+        error: Option<String>,
+    },
     /// The account's automatic replies as the server has them; `None` with an error when it
     /// offers none (or they couldn't be read or changed).
     Vacation {

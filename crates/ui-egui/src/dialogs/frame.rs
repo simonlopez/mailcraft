@@ -268,7 +268,11 @@ pub(crate) fn show(
     // half written, as Windows' dialogs never do).
     let escape = modal.is_top_modal && !modal.any_popup_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let beside = modal.backdrop_response.clicked() && d.closes_on_a_click_beside();
-    keep && (stays || !(escape || beside || modal.response.should_close()))
+    let open = keep && (stays || !(escape || beside || modal.response.should_close()));
+    if !open && matches!(d, Dialog::Rules) {
+        acts.push(Action::Run("rules.serverSource", json!({"close": true})));
+    }
+    open
 }
 
 /// A dialog in a window of its own (an item opened, [`Dialog::window_kind`]): as [`show`] lays

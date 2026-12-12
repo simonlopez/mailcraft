@@ -24,6 +24,15 @@ pub enum ServerRulesState {
     NotOffered,
 }
 
+/// A single in-memory source viewer, tied to its account configuration and request number.
+pub struct SieveView {
+    config: AccountConfig,
+    request: u64,
+    id: String,
+    /// None while reading; the source itself has a redacted Debug representation.
+    pub result: Option<Result<Secret, String>>,
+}
+
 /// Why a change isn't made while Outlook's own copy of the rules is beside them, until it's
 /// asked to remove it.
 pub const OUTLOOK_LIST: &str =
@@ -48,6 +57,46 @@ impl Session {
         self.account(account).map_or(&NONE, |a| &a.server_rules)
     }
 
+    /// The source viewer belongs only to the explicitly selected script on this configuration.
+    pub fn sieve_source(&self, account: &str, id: &str) -> Option<&SieveView> {
+        let view = self.sieve_view.as_ref()?;
+        (view.id == id && self.account(account).is_some_and(|a| a.config == view.config)).then_some(view)
+    }
+
+    /// Read a script that was listed for this account, never a caller-supplied blob.
+    pub fn load_sieve_source(&mut self, account: &str, id: &str) -> CmdResult {
+        let a = self.account(account).filter(|a| a.config.jmap.is_some()).ok_or_else(|| CmdError::Params("a JMAP account is required".into()))?;
+        let listed = matches!(&a.server_rules, ServerRulesState::Loaded { rules, .. }
+            if rules.sieve_scripts.as_ref().is_some_and(|scripts| scripts.iter().any(|script| script.id == id)));
+        if !listed {
+            return Err(CmdError::Params("read the Sieve scripts from the server first".into()));
+        }
+        let config = a.config.clone();
+        self.sieve_requests = self.sieve_requests.saturating_add(1);
+        let request = self.sieve_requests;
+        self.sieve_view = Some(SieveView { config, request, id: id.into(), result: None });
+        self.jobs.push(Job::GetSieveSource { account: account.into(), request, id: id.into() });
+        Ok(serde_json::json!({"pending": true}))
+    }
+
+    /// Close the viewer; a late response must not reopen it.
+    pub fn close_sieve_source(&mut self) {
+        self.sieve_view = None;
+    }
+
+    pub(crate) fn sieve_source_read(&mut self, account: &str, request: u64, id: &str, source: Option<Secret>, error: Option<String>) {
+        if !self.sieve_source(account, id).is_some_and(|view| view.request == request && view.result.is_none()) {
+            return;
+        }
+        if let Some(view) = self.sieve_view.as_mut() {
+            view.result = Some(match (source, error) {
+                (Some(text), None) if text.0.len() <= 1 << 20 => Ok(text),
+                (_, Some(error)) => Err(error),
+                _ => Err("the server gave no Sieve source".into()),
+            });
+        }
+    }
+
     /// Ask the server for its rules or JMAP script metadata.
     pub fn load_server_rules(&mut self, account: &str) -> CmdResult {
         let a = self.account_mut(account).ok_or_else(|| CmdError::Params(format!("no account `{account}`")))?;
@@ -56,6 +105,9 @@ impl Session {
             return Err(CmdError::Params("this account's server rules are not supported here".into()));
         }
         a.server_rules = ServerRulesState::Loading;
+        if self.sieve_view.as_ref().is_some_and(|view| view.config.id == account) {
+            self.close_sieve_source();
+        }
         self.jobs.push(Job::GetServerRules { account: account.to_string() });
         Ok(serde_json::json!({"pending": true}))
     }

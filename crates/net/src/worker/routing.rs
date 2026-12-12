@@ -207,6 +207,9 @@ impl Pool {
             Job::WorkTime { account, request, .. } if !running => {
                 self.sink.emit(Event::WorkTime { account, request, work: None, error: Some(OFFLINE.into()), written: false });
             }
+            Job::GetSieveSource { account, request, id } if mail_offline => {
+                self.sink.emit(Event::SieveSource { account, request, id, source: None, error: Some(OFFLINE.into()) });
+            }
             Job::GetServerRules { account } | Job::SetServerRules { account, .. } if mail_offline => {
                 self.sink.emit(Event::ServerRules { account, rules: None, error: Some(OFFLINE.into()) });
             }
@@ -352,7 +355,7 @@ impl Pool {
                 true
             }
             Job::ExpandGroups { .. } => true,
-            Job::GetServerRules { .. } | Job::SetServerRules { .. } | Job::FreeBusy { .. } => true,
+            Job::GetServerRules { .. } | Job::GetSieveSource { .. } | Job::SetServerRules { .. } | Job::FreeBusy { .. } => true,
             Job::FindIdentities { .. } => true,
             Job::FetchBody { key } => self.store.read_body(key).is_none(),
             _ => false,

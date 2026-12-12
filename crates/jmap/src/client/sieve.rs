@@ -50,6 +50,12 @@ impl<H: Http> Client<H> {
         Ok(Some(ServerRules { sieve_scripts: Some(scripts), ..Default::default() }))
     }
 
+    /// Read a script from the negotiated primary Sieve account, never the mail fallback.
+    pub async fn primary_sieve_source(&self, id: &str) -> Result<SieveSource> {
+        let account = self.capabilities.primary(SIEVE).ok_or_else(|| Error::No("this JMAP account does not offer Sieve".into()))?;
+        self.read_sieve_source(account, id).await
+    }
+
     /// Read a selected script by object ID, not an arbitrary blob ID. Refuse to present
     /// the result as current if the collection state or the selected metadata changed
     /// during the download. This is a checked read, not a transactional server snapshot.

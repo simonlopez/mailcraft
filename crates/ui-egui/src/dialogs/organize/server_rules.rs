@@ -4,7 +4,7 @@
 //! IMAP server MailCraft's rules run through Sieve (issue #243).
 
 use mailcraft_engine::ServerRulesState;
-use mailcraft_engine::model::organize::{ServerRule, ServerRules};
+use mailcraft_engine::model::organize::{ServerRule, ServerRules, SieveScriptSummary};
 
 use super::*;
 
@@ -97,10 +97,7 @@ pub(super) fn sections(ui: &mut Ui, s: &Session, t: &Tokens, acts: &mut Vec<Acti
                         ui.label(tl!("None"));
                     }
                     for script in scripts {
-                        ui.horizontal(|ui| {
-                            ui.label(tl!(if script.is_active { "On" } else { "Off" }));
-                            ui.add(egui::Label::new(script.name.as_deref().unwrap_or(&script.id)).truncate());
-                        });
+                        sieve_row(ui, s, t, &account, script, acts);
                     }
                 } else {
                     loaded(ui, s, t, &account, rules, new.then_some(Change::New), acts);
@@ -304,4 +301,34 @@ fn rule_row(ui: &mut Ui, s: &Session, t: &Tokens, account: &str, r: &ServerRule,
         });
     });
     wanted
+}
+
+/// Show only metadata until the user explicitly asks for the source.
+fn sieve_row(ui: &mut Ui, s: &Session, t: &Tokens, account: &str, script: &SieveScriptSummary, acts: &mut Vec<Action>) {
+    ui.push_id((account, &script.id), |ui| {
+        let view = s.sieve_source(account, &script.id);
+        ui.horizontal(|ui| {
+            ui.label(tl!(if script.is_active { "On" } else { "Off" }));
+            ui.add(egui::Label::new(script.name.as_deref().unwrap_or(&script.id)).truncate());
+            if ui.button(tl!(if view.is_some() { "Close" } else { "Code" })).clicked() {
+                let params = if view.is_some() { json!({"close": true}) } else { json!({"account": account, "id": script.id}) };
+                acts.push(Action::Run("rules.serverSource", params));
+            }
+        });
+        if let Some(view) = view {
+            match &view.result {
+                None => {
+                    ui.spinner();
+                    ui.label(tl!("Reading the rules on the server…"));
+                }
+                Some(Err(e)) => crate::dialogs::field_error(ui, t, e),
+                Some(Ok(source)) => {
+                    egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
+                        let mut shown = source.0.as_str();
+                        ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                    });
+                }
+            }
+        }
+    });
 }

@@ -20,6 +20,21 @@ fn role_of(distinguished: &str) -> Option<FolderRole> {
 }
 
 impl Worker {
+    /// Explicit source inspection only. Neither download nor error is written to the cache.
+    pub(crate) fn sieve_source(&mut self, request: u64, id: String) {
+        use mailcraft_model::job::Secret;
+
+        let result = self.connected_for_job().map_err(NetError::No).and_then(|()| match &self.conn {
+            Some(Conn::Jmap(c)) => c.primary_sieve_source(&id),
+            _ => Err(NetError::No(NO_JMAP_SERVER_RULES.into())),
+        });
+        let (source, error) = match result {
+            Ok(read) => (Some(Secret(read.source)), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        self.sink.emit(Event::SieveSource { account: self.id(), request, id, source, error });
+    }
+
     /// Read the rules, or change them (`set`: the changes, and whether Outlook's own copy of the
     /// rules goes) and read them again; said in [`Event::ServerRules`], with why a change failed
     /// beside the rules as the server still has them.

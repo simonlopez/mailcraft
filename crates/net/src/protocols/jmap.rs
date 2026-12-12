@@ -169,6 +169,11 @@ impl Client {
         Ok(block_on(self.0.primary_sieve_rules())?)
     }
 
+    /// Read a script from the negotiated primary Sieve account.
+    pub fn primary_sieve_source(&self, id: &str) -> Result<mailcraft_jmap::SieveSource> {
+        Ok(block_on(self.0.primary_sieve_source(id))?)
+    }
+
     /// Read a selected script and verify its metadata did not change during the download.
     pub fn read_sieve_source(&self, account: &str, id: &str) -> Result<mailcraft_jmap::SieveSource> {
         Ok(block_on(self.0.read_sieve_source(account, id))?)

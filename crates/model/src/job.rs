@@ -185,6 +185,8 @@ pub enum Job {
     /// Read the mailbox's rules on its server (Exchange's, issue #139; Sieve's, issue #243); answered by
     /// [`Event::ServerRules`].
     GetServerRules { account: String },
+    /// Download one explicitly selected JMAP Sieve script, without writing it.
+    GetSieveSource { account: String, request: u64, id: String },
     /// Change them, then read them again; `drop_outlook_list`: remove Outlook's own copy of the
     /// rules, which the server won't change them beside.
     /// `keywords`: each category's keyword by its name, for rules written as Sieve (issue #243).
@@ -409,6 +411,7 @@ impl Job {
             | Job::SetVacation { account, .. }
             | Job::WorkTime { account, .. }
             | Job::GetServerRules { account }
+            | Job::GetSieveSource { account, .. }
             | Job::SetServerRules { account, .. }
             | Job::SyncDav { account }
             | Job::ReadShared { account, .. }

@@ -333,6 +333,9 @@ pub struct Session {
     /// number the last one was asked with.
     account_check: Option<accounts::AccountCheck>,
     checks: u64,
+    /// The one explicitly requested Sieve source, never saved to disk.
+    sieve_view: Option<server_rules::SieveView>,
+    sieve_requests: u64,
     /// The messages on screen, newest first.
     pub list: Vec<SharedSummary>,
     /// Conversations over `list` (when [`Prefs::conversations`] is on).

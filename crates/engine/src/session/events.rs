@@ -127,6 +127,7 @@ impl Session {
             Event::Vacation { account, vacation, error } => self.vacation_read(&account, vacation, error),
             Event::WorkTime { account, request, work, error, written } => self.mailbox_work_read(&account, request, work, error, written),
             Event::ServerRules { account, rules, error } => self.server_rules_read(&account, rules, error),
+            Event::SieveSource { account, request, id, source, error } => self.sieve_source_read(&account, request, &id, source, error),
             Event::FreeBusy { account, from, to, answers } => self.free_busy_answered(&account, from, to, answers),
             Event::Rooms { account, rooms, error } => self.rooms_answered(&account, rooms, error),
             // Its text first (issue #24): shown, and nothing else until the whole message comes.

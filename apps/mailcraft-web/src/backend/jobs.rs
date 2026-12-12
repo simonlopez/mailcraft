@@ -91,6 +91,19 @@ pub(super) async fn job(sh: &Rcs, id: &str, j: Job) {
             emit(sh, Event::GroupsExpanded { account: id.to_string(), groups: addresses.into_iter().map(|a| (a, None)).collect(), error: None })
         }
         Job::GetServerRules { .. } => server_rules(sh, id, false).await,
+        Job::GetSieveSource { request, id: script, .. } => {
+            use mailcraft_engine::model::job::Secret;
+
+            let result = match client(sh, id) {
+                Some(c) => c.primary_sieve_source(&script).await,
+                None => Err(Error::No(OFFLINE.into())),
+            };
+            let (source, error) = match result {
+                Ok(read) => (Some(Secret(read.source)), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            emit(sh, Event::SieveSource { account: id.to_string(), request, id: script, source, error });
+        }
         Job::SetServerRules { .. } => server_rules(sh, id, true).await,
         // A mailbox's own work time is an Exchange or Microsoft 365 one's: the browser's accounts
         // are JMAP (the engine doesn't ask them).
