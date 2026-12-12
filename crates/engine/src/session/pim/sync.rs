@@ -46,7 +46,9 @@ impl Session {
         // The answers given here to invitations put on this computer, before the server's copy
         // of the same meeting (CalDAV scheduling) takes their place (issue #30).
         let answered = self.answered_here(account);
+        let jmap_scope = self.account(account).and_then(|a| a.config.jmap.as_ref().map(|endpoint| (endpoint.clone(), a.config.username.clone())));
         let p = self.pim_mut(account);
+        let fresh_preview = sync.pass == 0 || sync.pass > p.dav_pass;
         // Taken in: the next sync may start (it waits for this, saved below).
         p.dav_pass = p.dav_pass.max(sync.pass);
         // Task lists asked for, tried (made, and read with the others; or said why not).
@@ -286,8 +288,23 @@ impl Session {
             }
             p.books = list;
         }
-        if let Some(preview) = &sync.jmap_preview {
-            p.merge_jmap_preview(preview);
+        // A real DAV collection takes precedence during the read-only migration.
+        // Never keep a JMAP cursor after that service switches to DAV.
+        if sync.caldav_home.as_deref().is_some_and(|h| !h.is_empty()) || sync.calendars.is_some() {
+            p.jmap_raw.calendars = None;
+        }
+        if sync.carddav_home.as_deref().is_some_and(|h| !h.is_empty()) || sync.books.is_some() {
+            p.jmap_raw.contacts = None;
+        }
+        if fresh_preview && let Some(preview) = &sync.jmap_preview && let Some((endpoint, login)) = &jmap_scope {
+            if sync.jmap_raw.is_empty() {
+                // Older preview events (and existing fixtures) carry no raw state.
+                p.merge_jmap_preview(preview);
+                if preview.calendars.is_some() { p.jmap_raw.calendars = None; }
+                if preview.contacts.is_some() { p.jmap_raw.contacts = None; }
+            } else {
+                p.merge_jmap_raw_preview(preview, &sync.jmap_raw, endpoint, login);
+            }
         }
         p.ensure_defaults();
         for e in sync.errors.iter().take(3) {
