@@ -164,6 +164,16 @@ impl Client {
         Ok(block_on(self.0.sieve_scripts(account))?)
     }
 
+    /// List scripts with their current state, before an explicit write.
+    pub fn sieve_listing(&self, account: &str) -> Result<mailcraft_jmap::SieveListing> {
+        Ok(block_on(self.0.sieve_listing(account))?)
+    }
+
+    /// Create an inactive script without changing the existing active filter.
+    pub fn create_sieve(&self, account: &str, state: &str, name: &str, blob: &str) -> Result<mailcraft_jmap::MutationOutcome> {
+        Ok(block_on(self.0.create_sieve(account, state, name, blob))?)
+    }
+
     /// Download script content without modifying the server's stored scripts.
     pub fn download_sieve(&self, account: &str, blob: &str) -> Result<String> {
         Ok(block_on(self.0.download_sieve(account, blob))?)
