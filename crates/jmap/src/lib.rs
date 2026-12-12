@@ -40,7 +40,7 @@ mod search;
 mod service;
 mod state;
 mod sync;
-pub use client::{Client, ServiceSnapshot, SessionCapabilities, SieveEdit, SieveListing, SieveScript};
+pub use client::{Client, ServiceSnapshot, SessionCapabilities, SieveEdit, SieveListing, SieveScript, SieveSource};
 pub use mailboxes::{Mailbox, folders, list_folders, name_special};
 pub use replace::set_subject;
 pub use search::*;

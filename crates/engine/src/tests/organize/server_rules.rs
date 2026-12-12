@@ -198,5 +198,6 @@ fn jmap_sieve_scripts_are_read_without_enabling_legacy_rule_mutations() {
     s.apply(Event::ServerRules { account: id.clone(), rules: None, error: Some(NO_JMAP_SERVER_RULES.into()) });
     assert!(s.server_rule_accounts().is_empty());
     s.jmap_only = true;
-    assert!(s.load_server_rules(&id).is_err());
+    s.load_server_rules(&id).unwrap();
+    assert!(matches!(s.take_jobs().as_slice(), [Job::GetServerRules { .. }]));
 }

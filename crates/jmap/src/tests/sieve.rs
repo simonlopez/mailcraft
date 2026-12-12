@@ -380,3 +380,65 @@ fn sieve_activation_does_not_retry_lost_set_response() {
     assert!(matches!(block_on(c.set_sieve_active("P", "s0", &personal_script(), true)), Err(Error::Io(_))));
     assert_eq!(c.http().1.borrow().len(), 3);
 }
+
+#[test]
+fn primary_sieve_rules_distinguishes_absent_service_from_empty_listing() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client("urn:ietf:params:jmap:contacts", Some(false), vec![]);
+    assert!(block_on(c.primary_sieve_rules()).unwrap().is_none());
+    assert_eq!(c.http().1.borrow().len(), 1);
+    let empty = collaboration_reply("SieveScript/get", json!({"accountId":"P","state":"s0","notFound":[],"list":[]}));
+    let c = service_client(CAP, Some(false), vec![empty, sieve_listing_reply()]);
+    let rules = block_on(c.primary_sieve_rules()).unwrap().unwrap();
+    assert_eq!(rules.sieve_scripts, Some(Vec::new()));
+    let rules = block_on(c.primary_sieve_rules()).unwrap().unwrap();
+    let scripts = rules.sieve_scripts.unwrap();
+    assert_eq!(scripts[0].name.as_deref(), Some("managed"));
+    assert!(scripts[0].is_active && rules.rules.is_empty());
+    let requests = c.http().1.borrow();
+    for req in &requests[1..] {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["methodCalls"], json!([["SieveScript/get", {"accountId":"P","ids":null}, "c0"]]));
+    }
+}
+
+#[test]
+fn sieve_source_read_resolves_the_selected_id_on_the_service_account() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let script = "keep;\r\n";
+    let blob = Response { status: 200, body: script.as_bytes().to_vec() };
+    let c = service_client(CAP, Some(false), vec![sieve_listing_reply(), blob, sieve_listing_reply()]);
+    let read = block_on(c.read_sieve_source("P", "Managed")).unwrap();
+    assert_eq!(read.state, "s0");
+    assert_eq!(read.script.blob_id, "B1");
+    assert!(read.script.is_active);
+    assert_eq!(read.source, script);
+    let requests = c.http().1.borrow();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].method, "GET");
+    assert!(requests[2].url.contains("/d/P/B1"));
+}
+
+#[test]
+fn sieve_source_read_refuses_unknown_ids_and_concurrent_changes() {
+    const CAP: &str = "urn:ietf:params:jmap:sieve";
+    let c = service_client(CAP, Some(false), vec![sieve_listing_reply()]);
+    assert!(matches!(block_on(c.read_sieve_source("P", "..")), Err(Error::Bad(_))));
+    assert!(matches!(block_on(c.read_sieve_source("M", "Managed")), Err(Error::No(_))));
+    assert!(matches!(block_on(c.read_sieve_source("P", "B1")), Err(Error::No(_))));
+    assert_eq!(c.http().1.borrow().len(), 2);
+
+    for key in ["state", "blobId"] {
+        let script = json!({"id":"Managed","name":"managed","blobId":"B1","isActive":true});
+        let mut after = json!({"accountId":"P","state":"s0","notFound":[],"list":[script]});
+        if key == "state" {
+            after["state"] = json!("s1");
+        } else {
+            after["list"][0]["blobId"] = json!("B2");
+        }
+        let blob = Response { status: 200, body: b"keep;".to_vec() };
+        let c = service_client(CAP, Some(false), vec![sieve_listing_reply(), blob, collaboration_reply("SieveScript/get", after)]);
+        assert!(matches!(block_on(c.read_sieve_source("P", "Managed")), Err(Error::No(_))));
+        assert_eq!(c.http().1.borrow().len(), 4);
+    }
+}
