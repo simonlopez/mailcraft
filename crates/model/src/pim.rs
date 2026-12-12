@@ -15,6 +15,8 @@ pub mod work_hours;
 
 mod colors;
 mod groups;
+mod jmap_edits;
+pub use jmap_edits::{JmapEdit, JmapEditAck, JmapEditField, JmapEditPlan, JmapEditStatus, MAX_JMAP_EDITS};
 mod kept_file;
 mod task;
 pub use colors::server_color;
@@ -268,6 +270,9 @@ pub struct Pim {
     /// Raw JMAP object snapshots, committed with the derived read-only previews.
     #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
     pub jmap_raw: JmapRawPim,
+    /// Explicit local edit intents; retained across restart and conflicts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jmap_edits: Vec<JmapEdit>,
     #[serde(default)]
     pub calendars: Vec<CalendarInfo>,
     #[serde(default)]
@@ -668,6 +673,8 @@ pub struct DavSync {
     pub jmap_preview: Option<Box<JmapPreview>>,
     #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
     pub jmap_raw: JmapRawPim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jmap_edit_acks: Vec<JmapEditAck>,
 }
 
 impl Pim {
@@ -705,6 +712,9 @@ impl Pim {
     /// is looked for again.
     pub fn leave_server(&mut self) {
         self.jmap_raw = JmapRawPim::default();
+        for edit in &mut self.jmap_edits {
+            edit.status = JmapEditStatus::ScopeChanged;
+        }
         let mut kept_any = false;
         let stays = |calendar: &str| calendar == LOCAL || calendar.starts_with(SHARED) || is_web_calendar(calendar);
         self.events.retain_mut(|e| {
