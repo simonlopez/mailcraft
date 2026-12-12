@@ -38,6 +38,12 @@ fuzz_target!(|data: &[u8]| {
         }
         let _ = jmap::utc_date(s);
     }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
+        let _ = jmap::pim::calendar_event(&value, mailcraft_model::zone::Zone::default());
+        let _ = jmap::pim::contact_card(&value);
+        let _ = jmap::pim::calendar_info("test", &value);
+        let _ = jmap::pim::book_info("test", &value);
+    }
     let server = Server { answers: data.split(|b| *b == 0x0c).collect(), next: Cell::new(0) };
     jmap::block_on(async {
         let Ok(c) = Client::connect(server, "https://jmap.example/", "me", "pw", false).await else { return };
