@@ -150,9 +150,8 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
     // Discovered DAV addresses aren't shown in the traditional mail wizard. Limit
     // them to the incoming mail host rather than forwarding credentials to a new host.
     let mail_host = if c.imap.host.is_empty() { c.pop.as_ref().map_or("", |pop| pop.host.as_str()) } else { c.imap.host.as_str() };
-    let own_url = |address: &Option<String>| {
-        address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == mail_host)).cloned().unwrap_or_default()
-    };
+    let own_url =
+        |address: &Option<String>| address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == mail_host)).cloned().unwrap_or_default();
     let (caldav, carddav) = (own_url(&settings.caldav), own_url(&settings.carddav));
     if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
         c.dav = Some(DavSettings { caldav, carddav, username: None });

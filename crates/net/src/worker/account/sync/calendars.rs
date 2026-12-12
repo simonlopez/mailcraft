@@ -477,11 +477,8 @@ mod tests {
         use mailcraft_model::{DavSettings, pim::Pim};
 
         let mut pim = Pim::default();
-        let fallback = DavSettings {
-            caldav: "https://mail.example.org/dav/cal/".into(),
-            carddav: "https://mail.example.org/dav/card/".into(),
-            username: None,
-        };
+        let fallback =
+            DavSettings { caldav: "https://mail.example.org/dav/cal/".into(), carddav: "https://mail.example.org/dav/card/".into(), username: None };
         let mut given = DavSettings::default();
         let endpoint = "https://mail.example.org/jmap/session";
         assert!(scoped_dav_fallback(endpoint, &fallback, &given, &pim, (true, true)).is_none());
