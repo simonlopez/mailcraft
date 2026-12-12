@@ -384,7 +384,13 @@ pub fn show(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>) 
             });
             if mailcraft_engine::model::pim::is_jmap_collection(p.book) {
                 crate::dialogs::pim_dialogs::jmap_text::text_edit(
-                    ui, s, &t, p.account, &c.uid, mailcraft_engine::model::pim::JmapEditField::ContactName, acts,
+                    ui,
+                    s,
+                    &t,
+                    p.account,
+                    &c.uid,
+                    mailcraft_engine::model::pim::JmapEditField::ContactName,
+                    acts,
                 );
             }
             ui.add_space(18.0);

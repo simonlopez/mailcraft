@@ -446,7 +446,6 @@ fn redirects() {
     h.join().unwrap();
 }
 
-
 /// A JMAP password must not reach a different host or port through a later redirect.
 #[test]
 fn jmap_authenticated_redirects_stay_on_the_approved_origin() {

@@ -271,10 +271,7 @@ pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
 
 fn with_jmap_candidate(email: &str, traditional: Option<Found>, jmap: Option<JmapCandidate>) -> Option<Found> {
     let Some(candidate) = jmap else { return traditional };
-    let mut found = traditional.unwrap_or_else(|| Found {
-        config: AccountConfig::guess(email),
-        source: "guessed IMAP/SMTP settings".into(),
-    });
+    let mut found = traditional.unwrap_or_else(|| Found { config: AccountConfig::guess(email), source: "guessed IMAP/SMTP settings".into() });
     found.config.jmap = Some(candidate.session_url);
     found.source = format!("{}; {}", found.source, candidate.source);
     Some(found)
@@ -313,11 +310,7 @@ fn jmap_host(name: &str) -> Option<String> {
 }
 
 fn jmap_well_known(host: &str, port: u16) -> String {
-    if port == 443 {
-        format!("https://{host}{JMAP_WELL_KNOWN}")
-    } else {
-        format!("https://{host}:{port}{JMAP_WELL_KNOWN}")
-    }
+    if port == 443 { format!("https://{host}{JMAP_WELL_KNOWN}") } else { format!("https://{host}:{port}{JMAP_WELL_KNOWN}") }
 }
 
 /// A random choice from 0 through max, inclusive. Failure to obtain randomness must not
@@ -338,9 +331,7 @@ fn jmap_targets(records: Vec<crate::dns::Record>, draw: &mut impl FnMut(u32) -> 
         .into_iter()
         .take(64)
         .filter_map(|record| match record {
-            crate::dns::Record::Srv { priority, weight, port, target } if port != 0 => {
-                Some((priority, weight, port, jmap_host(&target)?))
-            }
+            crate::dns::Record::Srv { priority, weight, port, target } if port != 0 => Some((priority, weight, port, jmap_host(&target)?)),
             _ => None,
         })
         .collect();
@@ -377,11 +368,7 @@ fn jmap_targets(records: Vec<crate::dns::Record>, draw: &mut impl FnMut(u32) -> 
 /// challenge with WWW-Authenticate is a candidate; an arbitrary web page is not.
 /// Follow at most the HTTP layer's redirect limit, retaining the final destination so
 /// a caller can show the actual host and port before authenticating.
-fn probe_jmap(
-    start: &str,
-    source: &'static str,
-    fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
-) -> Option<JmapCandidate> {
+fn probe_jmap(start: &str, source: &'static str, fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>) -> Option<JmapCandidate> {
     let mut url = crate::http::Url::parse(start).ok()?;
     for _ in 0..=crate::http::MAX_REDIRECTS {
         if !url.https || jmap_host(&url.host).is_none() {
@@ -396,8 +383,7 @@ fn probe_jmap(
             url = next;
             continue;
         }
-        let requires_authentication = response.status == 401
-            && response.header("WWW-Authenticate").is_some_and(|v| !v.trim().is_empty());
+        let requires_authentication = response.status == 401 && response.header("WWW-Authenticate").is_some_and(|v| !v.trim().is_empty());
         let looks_like_session = response.ok()
             && response.body.len() <= MAX_JMAP_SESSION
             && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|session| {
@@ -405,10 +391,13 @@ fn probe_jmap(
                 caps.and_then(|c| c.get(JMAP_CORE)).is_some_and(serde_json::Value::is_object)
                     && caps.and_then(|c| c.get(JMAP_MAIL)).is_some_and(serde_json::Value::is_object)
                     && session.get("apiUrl").and_then(serde_json::Value::as_str).is_some_and(|u| !u.is_empty())
-                    && session.get("primaryAccounts").and_then(|a| a.get(JMAP_MAIL)).and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty())
+                    && session
+                        .get("primaryAccounts")
+                        .and_then(|a| a.get(JMAP_MAIL))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|id| !id.is_empty())
             });
-        return (requires_authentication || looks_like_session)
-            .then_some(JmapCandidate { session_url: address, source, requires_authentication });
+        return (requires_authentication || looks_like_session).then_some(JmapCandidate { session_url: address, source, requires_authentication });
     }
     None
 }
@@ -579,16 +568,29 @@ mod jmap_discovery_tests {
     #[test]
     fn jmap_respects_discovery_rules_and_no_service_record() {
         let off = DiscoverRules { dns: false, domain: false, ..DiscoverRules::default() };
-        assert!(discover_jmap_with("alice@example.org", &off, &mut |_| panic!("DNS disabled"), &mut |_| panic!("domain disabled"), &mut |_| 0).is_none());
-        assert!(discover_jmap_with(
-            "alice@example.org",
-            &DiscoverRules::default(),
-            &mut |_| vec![srv(0, 0, 0, "")],
-            &mut |_| panic!("service explicitly unavailable"),
-            &mut |_| 0,
-        )
-        .is_none());
-        assert!(discover_jmap_with("alice@bad.example/path", &DiscoverRules::default(), &mut |_| panic!("invalid domain"), &mut |_| panic!("invalid domain"), &mut |_| 0).is_none());
+        assert!(
+            discover_jmap_with("alice@example.org", &off, &mut |_| panic!("DNS disabled"), &mut |_| panic!("domain disabled"), &mut |_| 0).is_none()
+        );
+        assert!(
+            discover_jmap_with(
+                "alice@example.org",
+                &DiscoverRules::default(),
+                &mut |_| vec![srv(0, 0, 0, "")],
+                &mut |_| panic!("service explicitly unavailable"),
+                &mut |_| 0,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_jmap_with(
+                "alice@bad.example/path",
+                &DiscoverRules::default(),
+                &mut |_| panic!("invalid domain"),
+                &mut |_| panic!("invalid domain"),
+                &mut |_| 0
+            )
+            .is_none()
+        );
     }
 }
 

@@ -19,9 +19,9 @@ mod labels;
 mod meeting;
 mod online_meeting;
 pub(crate) use online_meeting::labels as meeting_labels;
+pub(crate) mod jmap_text;
 mod pattern;
 mod reading;
-pub(crate) mod jmap_text;
 mod reminders;
 pub(crate) use date_pick::{date_field, pattern as date_pattern, set_today};
 #[cfg(test)]

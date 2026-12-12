@@ -82,7 +82,10 @@ impl Client {
     }
 
     /// Project the primary calendar account for a read-only PIM preview.
-    pub fn calendar_preview(&self, zone: mailcraft_model::zone::Zone) -> Result<Option<(Vec<mailcraft_model::pim::CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)>> {
+    pub fn calendar_preview(
+        &self,
+        zone: mailcraft_model::zone::Zone,
+    ) -> Result<Option<(Vec<mailcraft_model::pim::CalendarInfo>, Vec<mailcraft_model::pim::StoredEvent>)>> {
         let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:calendars") else { return Ok(None) };
         Ok(Some(block_on(mailcraft_jmap::pim::read_calendar_preview(&self.0, account, zone))?))
     }
@@ -95,17 +98,26 @@ impl Client {
 
     /// Refresh the calendar preview from the durable raw snapshot, or bootstrap it.
     pub fn refresh_calendar_preview(
-        &self, endpoint: &str, login: &str, previous: Option<&mailcraft_model::pim::JmapRawService>,
-        zone: mailcraft_model::zone::Zone, preview: &mut mailcraft_model::pim::JmapPreview,
+        &self,
+        endpoint: &str,
+        login: &str,
+        previous: Option<&mailcraft_model::pim::JmapRawService>,
+        zone: mailcraft_model::zone::Zone,
+        preview: &mut mailcraft_model::pim::JmapPreview,
         raw: &mut mailcraft_model::pim::JmapRawPim,
     ) -> Result<()> {
         let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:calendars") else { return Ok(()) };
         let calendars = self.calendars(account)?;
         let mut next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Event, endpoint, login, account, previous))?;
         let projected = mailcraft_jmap::pim::project_calendar_preview(account, zone, &calendars, next.objects.values())?;
-        next.writable_ids = next.objects.iter().filter(|(_, object)| {
-            self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(true, object, &calendars)
-        }).map(|(id, _)| id.clone()).collect();
+        next.writable_ids = next
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(true, object, &calendars)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         preview.calendars = Some(projected);
         raw.calendars = Some(next);
         Ok(())
@@ -113,16 +125,25 @@ impl Client {
 
     /// Refresh contacts without rereading unchanged cards.
     pub fn refresh_contact_preview(
-        &self, endpoint: &str, login: &str, previous: Option<&mailcraft_model::pim::JmapRawService>,
-        preview: &mut mailcraft_model::pim::JmapPreview, raw: &mut mailcraft_model::pim::JmapRawPim,
+        &self,
+        endpoint: &str,
+        login: &str,
+        previous: Option<&mailcraft_model::pim::JmapRawService>,
+        preview: &mut mailcraft_model::pim::JmapPreview,
+        raw: &mut mailcraft_model::pim::JmapRawPim,
     ) -> Result<()> {
         let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:contacts") else { return Ok(()) };
         let books = self.address_books(account)?;
         let mut next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Contact, endpoint, login, account, previous))?;
         let projected = mailcraft_jmap::pim::project_contact_preview(account, &books, next.objects.values())?;
-        next.writable_ids = next.objects.iter().filter(|(_, object)| {
-            self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(false, object, &books)
-        }).map(|(id, _)| id.clone()).collect();
+        next.writable_ids = next
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                self.capabilities().is_read_only(account) == Some(false) && mailcraft_model::pim::jmap_text_write_allowed(false, object, &books)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         preview.contacts = Some(projected);
         raw.contacts = Some(next);
         Ok(())
@@ -144,20 +165,35 @@ impl Client {
     }
 
     /// Reconcile one persisted text edit against the current remote object.
-    pub fn deliver_pim_edit(&self, endpoint: &str, login: &str, edit: &mailcraft_model::pim::JmapEdit) -> Result<Option<mailcraft_model::pim::JmapEditAck>> {
+    pub fn deliver_pim_edit(
+        &self,
+        endpoint: &str,
+        login: &str,
+        edit: &mailcraft_model::pim::JmapEdit,
+    ) -> Result<Option<mailcraft_model::pim::JmapEditAck>> {
         Ok(block_on(self.0.deliver_pim_edit(endpoint, login, edit))?)
     }
 
     /// Apply a single explicit state-conditional collaboration mutation.
     /// The caller must handle StateMismatch and ambiguous transport errors.
     pub fn mutate_service(
-        &self, kind: mailcraft_jmap::ServiceKind, account: &str, state: &str, mutation: mailcraft_jmap::ServiceMutation,
+        &self,
+        kind: mailcraft_jmap::ServiceKind,
+        account: &str,
+        state: &str,
+        mutation: mailcraft_jmap::ServiceMutation,
     ) -> Result<mailcraft_jmap::MutationOutcome> {
         Ok(block_on(self.0.mutate_service(kind, account, state, mutation))?)
     }
 
     /// Read one incremental collaboration change page.
-    pub fn service_changes(&self, kind: mailcraft_jmap::ServiceKind, account: &str, since: &str, limit: usize) -> Result<mailcraft_jmap::ChangeOutcome> {
+    pub fn service_changes(
+        &self,
+        kind: mailcraft_jmap::ServiceKind,
+        account: &str,
+        since: &str,
+        limit: usize,
+    ) -> Result<mailcraft_jmap::ChangeOutcome> {
         Ok(block_on(self.0.service_changes(kind, account, since, limit))?)
     }
 

@@ -308,7 +308,9 @@ fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, sa
         }
         AccountKind::Jmap => {
             field_label(ui, "JMAP session address");
-            f.servers_edited |= ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.jmap_url).hint_text("https://api.example.com/jmap/session")).changed();
+            f.servers_edited |= ui
+                .add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.jmap_url).hint_text("https://api.example.com/jmap/session"))
+                .changed();
             ui.add_space(6.0);
             field_label(ui, "User name");
             ui.add_sized([w, crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.username).hint_text(tl!("Usually the email address")));

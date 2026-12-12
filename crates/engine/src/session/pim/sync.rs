@@ -296,12 +296,19 @@ impl Session {
         if sync.carddav_home.as_deref().is_some_and(|h| !h.is_empty()) || sync.books.is_some() {
             p.jmap_raw.contacts = None;
         }
-        if fresh_preview && let Some(preview) = &sync.jmap_preview && let Some((endpoint, login)) = &jmap_scope {
+        if fresh_preview
+            && let Some(preview) = &sync.jmap_preview
+            && let Some((endpoint, login)) = &jmap_scope
+        {
             if sync.jmap_raw.is_empty() {
                 // Older preview events (and existing fixtures) carry no raw state.
                 p.merge_jmap_preview(preview);
-                if preview.calendars.is_some() { p.jmap_raw.calendars = None; }
-                if preview.contacts.is_some() { p.jmap_raw.contacts = None; }
+                if preview.calendars.is_some() {
+                    p.jmap_raw.calendars = None;
+                }
+                if preview.contacts.is_some() {
+                    p.jmap_raw.contacts = None;
+                }
             } else {
                 p.merge_jmap_raw_preview(preview, &sync.jmap_raw, endpoint, login);
             }
