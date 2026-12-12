@@ -8,13 +8,19 @@ fn book(id: &str) -> BookInfo {
 }
 fn event(calendar: &str, uid: &str) -> StoredEvent {
     StoredEvent {
-        calendar: calendar.into(), href: format!("jmap:a/event/{uid}"),
-        event: CalEvent { uid: uid.into(), ..Default::default() }, ..Default::default()
+        calendar: calendar.into(),
+        href: format!("jmap:a/event/{uid}"),
+        event: CalEvent { uid: uid.into(), ..Default::default() },
+        ..Default::default()
     }
 }
 fn card(book: &str, uid: &str) -> StoredCard {
-    StoredCard { book: book.into(), href: format!("jmap:a/contact/{uid}"),
-        card: Card { uid: uid.into(), name: uid.into(), ..Default::default() }, ..Default::default() }
+    StoredCard {
+        book: book.into(),
+        href: format!("jmap:a/contact/{uid}"),
+        card: Card { uid: uid.into(), name: uid.into(), ..Default::default() },
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -28,10 +34,7 @@ fn preview_replaces_only_its_own_complete_service() {
         cards: vec![card(LOCAL, "local-card"), card(b, "old-card")],
         ..Default::default()
     };
-    p.merge_jmap_preview(&JmapPreview {
-        calendars: Some((vec![calendar(c)], vec![event(c, "new"), event(c, "local")])),
-        contacts: None,
-    });
+    p.merge_jmap_preview(&JmapPreview { calendars: Some((vec![calendar(c)], vec![event(c, "new"), event(c, "local")])), contacts: None });
     assert!(p.events.iter().any(|e| e.event.uid == "new"));
     assert!(!p.events.iter().any(|e| e.event.uid == "old"));
     assert_eq!(p.events.iter().filter(|e| e.event.uid == "local").count(), 1);
@@ -47,11 +50,8 @@ fn preview_replaces_only_its_own_complete_service() {
 
 #[test]
 fn existing_dav_and_pending_remote_work_prevent_preview_switch() {
-    let mut p = Pim {
-        calendars: vec![calendar("https://example.org/dav/cal/")],
-        books: vec![book("https://example.org/dav/book/")],
-        ..Default::default()
-    };
+    let mut p =
+        Pim { calendars: vec![calendar("https://example.org/dav/cal/")], books: vec![book("https://example.org/dav/book/")], ..Default::default() };
     let before = p.clone();
     p.merge_jmap_preview(&JmapPreview {
         calendars: Some((vec![calendar("jmap:a/calendar/c")], Vec::new())),
@@ -78,30 +78,27 @@ fn empty_success_removes_stale_preview_and_keeps_writable_defaults() {
         cards: vec![card("jmap:a/book/b", "old")],
         ..Default::default()
     };
-    p.merge_jmap_preview(&JmapPreview {
-        calendars: Some((Vec::new(), Vec::new())),
-        contacts: Some((Vec::new(), Vec::new())),
-    });
+    p.merge_jmap_preview(&JmapPreview { calendars: Some((Vec::new(), Vec::new())), contacts: Some((Vec::new(), Vec::new())) });
     assert!(p.events.is_empty());
     assert!(p.cards.is_empty());
     assert_eq!(p.calendars, vec![CalendarInfo::local()]);
     assert_eq!(p.books, vec![BookInfo::local()]);
 }
 
-
 #[test]
 fn raw_preview_persists_state_with_objects_and_rejects_wrong_scope() {
     let c = "jmap:a/calendar/c";
     let b = "jmap:a/book/b";
     let mut p = Pim::default();
-    let preview = JmapPreview {
-        calendars: Some((vec![calendar(c)], vec![event(c, "event")])),
-        contacts: Some((vec![book(b)], vec![card(b, "contact")])),
-    };
+    let preview =
+        JmapPreview { calendars: Some((vec![calendar(c)], vec![event(c, "event")])), contacts: Some((vec![book(b)], vec![card(b, "contact")])) };
     let endpoint = "https://mail.example.org/jmap";
     let source = |state: &str| JmapRawService {
-        endpoint: endpoint.into(), login: "me".into(), principal: "me".into(),
-        account: "a".into(), state: state.into(),
+        endpoint: endpoint.into(),
+        login: "me".into(),
+        principal: "me".into(),
+        account: "a".into(),
+        state: state.into(),
         objects: std::collections::BTreeMap::from([("e".into(), serde_json::json!({"id":"e","extension":{"unknown":true}}))]),
         writable_ids: Default::default(),
     };

@@ -222,7 +222,10 @@ impl Worker {
         // Until JMAP PIM writes are implemented, keep any configured/discovered DAV
         // service authoritative. Offer JMAP read-only data only where DAV is absent,
         // never as a replacement after a failed DAV read.
-        if sync.errors.is_empty() && let Some(Conn::Jmap(client)) = &self.conn && let Some(endpoint) = self.acc.jmap.as_deref() {
+        if sync.errors.is_empty()
+            && let Some(Conn::Jmap(client)) = &self.conn
+            && let Some(endpoint) = self.acc.jmap.as_deref()
+        {
             use mailcraft_model::pim::{JmapEditAck, JmapEditStatus};
             let mut preview = mailcraft_model::pim::JmapPreview::default();
             let calendar_allowed = caldav.is_none() && given.username.is_none() && sync.caldav_home.is_none() && pim.jmap_calendar_preview_allowed();
@@ -248,12 +251,21 @@ impl Worker {
                 }
             }
             if calendar_allowed {
-                if let Err(e) = client.refresh_calendar_preview(endpoint, &self.acc.username, pim.jmap_raw.calendars.as_ref(), system_zone(), &mut preview, &mut sync.jmap_raw) {
+                if let Err(e) = client.refresh_calendar_preview(
+                    endpoint,
+                    &self.acc.username,
+                    pim.jmap_raw.calendars.as_ref(),
+                    system_zone(),
+                    &mut preview,
+                    &mut sync.jmap_raw,
+                ) {
                     sync.errors.push(format!("JMAP calendar preview: {e}"));
                 }
             }
             if contact_allowed {
-                if let Err(e) = client.refresh_contact_preview(endpoint, &self.acc.username, pim.jmap_raw.contacts.as_ref(), &mut preview, &mut sync.jmap_raw) {
+                if let Err(e) =
+                    client.refresh_contact_preview(endpoint, &self.acc.username, pim.jmap_raw.contacts.as_ref(), &mut preview, &mut sync.jmap_raw)
+                {
                     sync.errors.push(format!("JMAP contacts preview: {e}"));
                 }
             }

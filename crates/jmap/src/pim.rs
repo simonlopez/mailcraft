@@ -3,7 +3,13 @@
 //! back to JMAP: properties that the current PIM model cannot express would be lost.
 //! In particular, do not feed a partial projection into the cache's full-sync merge.
 
-use mailcraft_model::{dates, ical::CalEvent, pim::{BookInfo, CalendarInfo}, vcard::{Card, PostalAddress, Typed}, zone::Zone};
+use mailcraft_model::{
+    dates,
+    ical::CalEvent,
+    pim::{BookInfo, CalendarInfo},
+    vcard::{Card, PostalAddress, Typed},
+    zone::Zone,
+};
 use serde_json::Value;
 
 use crate::{Error, Result, pct};
@@ -26,8 +32,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Protocol(format!("missing JMAP PIM {key}")))
+    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Protocol(format!("missing JMAP PIM {key}")))
 }
 
 fn map_values<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
@@ -40,8 +45,7 @@ fn enabled(value: &Value, key: &str) -> bool {
 
 fn memberships(value: &Value, key: &str) -> Result<Vec<String>> {
     let map = value.get(key).and_then(Value::as_object).ok_or_else(|| invalid("missing JMAP collection memberships"))?;
-    let ids: Vec<_> = map.iter().filter(|(id, member)| !id.is_empty() && member.as_bool() == Some(true))
-        .map(|(id, _)| id.clone()).collect();
+    let ids: Vec<_> = map.iter().filter(|(id, member)| !id.is_empty() && member.as_bool() == Some(true)).map(|(id, _)| id.clone()).collect();
     if ids.is_empty() {
         return Err(invalid("JMAP PIM object belongs to no collection"));
     }
@@ -78,8 +82,12 @@ pub fn book_info(account: &str, value: &Value) -> Result<BookInfo> {
 /// Strict whole-second LocalDateTime, checked before converting to the model's Unix seconds.
 fn local_datetime(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
-    if bytes.len() < 19 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-')
-        || bytes.get(10) != Some(&b'T') || bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':')
+    if bytes.len() < 19
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
     {
         return None;
     }
@@ -156,8 +164,10 @@ fn nonempty(value: &Value, key: &str) -> bool {
 /// frequency with interval and count. Reject unsupported rules/overrides rather than
 /// presenting a series as a single event or silently changing its recurrence.
 fn recurrence(value: &Value) -> Result<Option<String>> {
-    if nonempty(value, "recurrenceOverrides") || nonempty(value, "excludedRecurrenceRules")
-        || nonempty(value, "recurrenceId") || nonempty(value, "recurrenceRule")
+    if nonempty(value, "recurrenceOverrides")
+        || nonempty(value, "excludedRecurrenceRules")
+        || nonempty(value, "recurrenceId")
+        || nonempty(value, "recurrenceRule")
     {
         return Err(invalid("JMAP recurrence form is not yet supported"));
     }
@@ -233,7 +243,13 @@ pub fn calendar_event(value: &Value, floating_zone: Zone) -> Result<Projection<C
         start,
         end,
         all_day,
-        tzid: if all_day { String::new() } else if tzid.is_empty() { zone.id() } else { tzid.to_owned() },
+        tzid: if all_day {
+            String::new()
+        } else if tzid.is_empty() {
+            zone.id()
+        } else {
+            tzid.to_owned()
+        },
         rrule: recurrence(value)?,
         status: status.into(),
         sequence: value.get("sequence").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or_default(),
@@ -243,33 +259,52 @@ pub fn calendar_event(value: &Value, floating_zone: Zone) -> Result<Projection<C
 }
 
 fn components(value: &Value, kinds: &[&str]) -> String {
-    value.get("components").and_then(Value::as_array).into_iter().flatten()
-        .filter(|c| kinds.contains(&text(c, "kind"))).map(|c| text(c, "value"))
-        .filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" ")
+    value
+        .get("components")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| kinds.contains(&text(c, "kind")))
+        .map(|c| text(c, "value"))
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn kind(value: &Value) -> String {
     let contexts = value.get("contexts").unwrap_or(&Value::Null);
-    if enabled(contexts, "work") { "work".into() } else if enabled(contexts, "private") { "home".into() } else { String::new() }
+    if enabled(contexts, "work") {
+        "work".into()
+    } else if enabled(contexts, "private") {
+        "home".into()
+    } else {
+        String::new()
+    }
 }
 
 fn typed_values(value: &Value, key: &str, field: &str) -> Vec<Typed> {
     let mut values: Vec<_> = map_values(value, key).filter(|v| !text(v, field).trim().is_empty()).collect();
     values.sort_by_key(|v| v.get("pref").and_then(Value::as_u64).unwrap_or(u64::MAX));
-    values.into_iter().map(|v| {
-        let features = v.get("features").unwrap_or(&Value::Null);
-        let kind = if key == "phones" && enabled(features, "mobile") { "cell".into() }
-            else if key == "phones" && enabled(features, "fax") { "fax".into() } else { kind(v) };
-        Typed { value: text(v, field).to_owned(), kind }
-    }).collect()
+    values
+        .into_iter()
+        .map(|v| {
+            let features = v.get("features").unwrap_or(&Value::Null);
+            let kind = if key == "phones" && enabled(features, "mobile") {
+                "cell".into()
+            } else if key == "phones" && enabled(features, "fax") {
+                "fax".into()
+            } else {
+                kind(v)
+            };
+            Typed { value: text(v, field).to_owned(), kind }
+        })
+        .collect()
 }
 
 /// Project an individual/organization contact without destroying unknown JSContact
 /// properties. Groups have different membership semantics and are not ordinary cards.
 pub fn contact_card(value: &Value) -> Result<Projection<Card>> {
-    if value.get("@type").is_some_and(|v| v.as_str() != Some("Card"))
-        || text(value, "kind") == "group" || nonempty(value, "members")
-    {
+    if value.get("@type").is_some_and(|v| v.as_str() != Some("Card")) || text(value, "kind") == "group" || nonempty(value, "members") {
         return Err(invalid("JMAP contact group projection is not yet supported"));
     }
     let id = required(value, "id")?.to_owned();
@@ -277,27 +312,36 @@ pub fn contact_card(value: &Value) -> Result<Projection<Card>> {
     let collections = memberships(value, "addressBookIds")?;
     let name = value.get("name").unwrap_or(&Value::Null);
     let organization = map_values(value, "organizations").next();
-    let addresses = map_values(value, "addresses").map(|address| PostalAddress {
-        kind: kind(address),
-        street: components(address, &["number", "name", "street", "building", "floor", "apartment", "room", "extension", "postOfficeBox"]),
-        city: components(address, &["locality"]),
-        region: components(address, &["region"]),
-        postcode: components(address, &["postcode"]),
-        country: components(address, &["country"]),
-    }).filter(|a| !a.is_empty()).collect();
-    let birthday = map_values(value, "anniversaries").find_map(|v| {
-        if text(v, "kind") != "birth" { return None; }
-        let d = v.get("date")?;
-        let (month, day) = (u32::try_from(d.get("month")?.as_u64()?).ok()?, u32::try_from(d.get("day")?.as_u64()?).ok()?);
-        let year = d.get("year").and_then(Value::as_u64);
-        let check_year = i64::try_from(year.unwrap_or(2000)).ok()?;
-        if day == 0 || i64::from(day) > dates::month_len(check_year, month) { return None; }
-        match year {
-            Some(y) if (1..=9999).contains(&y) => Some(format!("{y:04}-{month:02}-{day:02}")),
-            None => Some(format!("--{month:02}-{day:02}")),
-            _ => None,
-        }
-    }).unwrap_or_default();
+    let addresses = map_values(value, "addresses")
+        .map(|address| PostalAddress {
+            kind: kind(address),
+            street: components(address, &["number", "name", "street", "building", "floor", "apartment", "room", "extension", "postOfficeBox"]),
+            city: components(address, &["locality"]),
+            region: components(address, &["region"]),
+            postcode: components(address, &["postcode"]),
+            country: components(address, &["country"]),
+        })
+        .filter(|a| !a.is_empty())
+        .collect();
+    let birthday = map_values(value, "anniversaries")
+        .find_map(|v| {
+            if text(v, "kind") != "birth" {
+                return None;
+            }
+            let d = v.get("date")?;
+            let (month, day) = (u32::try_from(d.get("month")?.as_u64()?).ok()?, u32::try_from(d.get("day")?.as_u64()?).ok()?);
+            let year = d.get("year").and_then(Value::as_u64);
+            let check_year = i64::try_from(year.unwrap_or(2000)).ok()?;
+            if day == 0 || i64::from(day) > dates::month_len(check_year, month) {
+                return None;
+            }
+            match year {
+                Some(y) if (1..=9999).contains(&y) => Some(format!("{y:04}-{month:02}-{day:02}")),
+                None => Some(format!("--{month:02}-{day:02}")),
+                _ => None,
+            }
+        })
+        .unwrap_or_default();
     let model = Card {
         uid,
         name: text(name, "full").to_owned(),
@@ -306,8 +350,15 @@ pub fn contact_card(value: &Value) -> Result<Projection<Card>> {
         emails: typed_values(value, "emails", "address"),
         phones: typed_values(value, "phones", "number"),
         org: organization.map(|o| text(o, "name")).unwrap_or_default().to_owned(),
-        department: organization.and_then(|o| o.get("units")).and_then(Value::as_array).into_iter().flatten()
-            .map(|u| text(u, "name")).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", "),
+        department: organization
+            .and_then(|o| o.get("units"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|u| text(u, "name"))
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
         title: map_values(value, "titles").map(|v| text(v, "name")).find(|n| !n.is_empty()).unwrap_or_default().to_owned(),
         note: map_values(value, "notes").map(|v| text(v, "note")).filter(|n| !n.is_empty()).collect::<Vec<_>>().join("\n\n"),
         addresses,

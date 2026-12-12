@@ -52,33 +52,34 @@ impl JmapEditField {
     /// Scheduling changes and complex recurrence are not safe in this initial
     /// write path, even if the user's edit only changes a title.
     pub fn current(self, object: &Value) -> Result<Option<Value>, &'static str> {
-        let nonempty = |key: &str| object.get(key).is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Object(o) => !o.is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            _ => true,
-        });
+        let nonempty = |key: &str| {
+            object.get(key).is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Object(o) => !o.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => true,
+            })
+        };
         if self.calendar() {
             if object.get("@type").is_some_and(|v| v.as_str() != Some("Event"))
-                || ["participants", "replyTo", "organizer", "recurrenceRules", "recurrenceOverrides",
-                    "excludedRecurrenceRules", "recurrenceId"].iter().any(|&key| nonempty(key))
+                || ["participants", "replyTo", "organizer", "recurrenceRules", "recurrenceOverrides", "excludedRecurrenceRules", "recurrenceId"]
+                    .iter()
+                    .any(|&key| nonempty(key))
             {
                 return Err("meeting or recurring event editing is not yet supported by JMAP");
             }
-            if self == Self::EventDescription
-                && object.get("descriptionContentType").is_some_and(|v| v.as_str() != Some("text/plain"))
-            {
+            if self == Self::EventDescription && object.get("descriptionContentType").is_some_and(|v| v.as_str() != Some("text/plain")) {
                 return Err("only plain-text JMAP descriptions can be edited");
             }
         } else if object.get("@type").is_some_and(|v| v.as_str() != Some("Card"))
-            || object.get("kind").and_then(Value::as_str) == Some("group") || nonempty("members")
+            || object.get("kind").and_then(Value::as_str) == Some("group")
+            || nonempty("members")
         {
             return Err("JMAP contact group editing is not yet supported");
         }
         let value = match self {
             Self::ContactName => {
-                let name = object.get("name").and_then(Value::as_object)
-                    .ok_or("contact has no structured name to edit")?;
+                let name = object.get("name").and_then(Value::as_object).ok_or("contact has no structured name to edit")?;
                 name.get("full")
             }
             _ => object.get(self.path()),
@@ -90,9 +91,7 @@ impl JmapEditField {
     }
 
     fn validate(self, value: &str) -> Result<(), &'static str> {
-        if value.len() > MAX_TEXT || value.contains('\0')
-            || (self != Self::EventDescription && value.trim().is_empty())
-        {
+        if value.len() > MAX_TEXT || value.contains('\0') || (self != Self::EventDescription && value.trim().is_empty()) {
             return Err("invalid or oversized JMAP text edit");
         }
         Ok(())
@@ -143,8 +142,15 @@ impl JmapEdit {
         let uid = object.get("uid").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or("JMAP object UID is missing")?;
         let original = field.current(object)?;
         Ok(Self {
-            endpoint: raw.endpoint.clone(), login: raw.login.clone(), principal: raw.principal.clone(),
-            account: raw.account.clone(), id: id.into(), uid: uid.into(), field, original, desired,
+            endpoint: raw.endpoint.clone(),
+            login: raw.login.clone(),
+            principal: raw.principal.clone(),
+            account: raw.account.clone(),
+            id: id.into(),
+            uid: uid.into(),
+            field,
+            original,
+            desired,
             status: JmapEditStatus::Pending,
         })
     }
@@ -153,7 +159,8 @@ impl JmapEdit {
     /// already on the server, no further write is necessary. A divergent edit
     /// is a conflict, not an instruction to overwrite another client's work.
     pub fn plan(&self, current: &Value) -> JmapEditPlan {
-        if self.status != JmapEditStatus::Pending || self.field.validate(&self.desired).is_err()
+        if self.status != JmapEditStatus::Pending
+            || self.field.validate(&self.desired).is_err()
             || current.get("id").and_then(Value::as_str) != Some(self.id.as_str())
             || current.get("uid").and_then(Value::as_str) != Some(self.uid.as_str())
         {
@@ -200,9 +207,7 @@ impl Pim {
         Some((id.as_str(), original))
     }
 
-    pub fn queue_jmap_edit(
-        &mut self, endpoint: &str, login: &str, id: &str, field: JmapEditField, desired: String,
-    ) -> Result<bool, &'static str> {
+    pub fn queue_jmap_edit(&mut self, endpoint: &str, login: &str, id: &str, field: JmapEditField, desired: String) -> Result<bool, &'static str> {
         if self.jmap_edits.len() >= MAX_JMAP_EDITS {
             return Err("JMAP edit queue is full");
         }
@@ -212,7 +217,8 @@ impl Pim {
             self.jmap_raw.contacts.as_ref()
         } else {
             None
-        }.ok_or("JMAP preview is not the active service")?;
+        }
+        .ok_or("JMAP preview is not the active service")?;
         if raw.endpoint != endpoint || raw.login != login {
             return Err("JMAP cache belongs to another connection");
         }
@@ -252,8 +258,11 @@ mod tests {
 
     fn raw(object: Value) -> JmapRawService {
         JmapRawService {
-            endpoint: "https://mail.example.org/jmap".into(), login: "me".into(), principal: "me".into(),
-            account: "P".into(), state: "s0".into(),
+            endpoint: "https://mail.example.org/jmap".into(),
+            login: "me".into(),
+            principal: "me".into(),
+            account: "P".into(),
+            state: "s0".into(),
             objects: std::collections::BTreeMap::from([("e".into(), object)]),
             writable_ids: std::collections::BTreeSet::from(["e".into()]),
         }
@@ -263,7 +272,7 @@ mod tests {
     fn text_edit_preserves_nested_and_unknown_fields_and_detects_conflicts() {
         let source = json!({"id":"e","uid":"u","name":{"full":"Before","components":[{"kind":"given","value":"Ada"}],"x:unknown":1},"x:other":2});
         let edit = JmapEdit::from_raw(&raw(source.clone()), "e", JmapEditField::ContactName, "After".into()).unwrap();
-        assert_eq!(edit.plan(&source), JmapEditPlan::Patch(Map::from_iter([("name/full".into(),json!("After"))])));
+        assert_eq!(edit.plan(&source), JmapEditPlan::Patch(Map::from_iter([("name/full".into(), json!("After"))])));
         let mut current = source;
         current["x:other"] = json!(3);
         assert!(matches!(edit.plan(&current), JmapEditPlan::Patch(_)));
@@ -279,28 +288,28 @@ mod tests {
     fn all_memberships_must_grant_explicit_full_write_permission() {
         let calendar = json!({"calendarIds":{"a":true,"b":true}});
         let rights = |id: &str, yes: bool| json!({"id":id,"myRights":{"mayWriteAll":yes,"mayWriteOwn":true}});
-        assert!(jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("b",true)]));
-        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("b",false)]));
-        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true)]));
-        assert!(!jmap_text_write_allowed(true,&calendar,&[rights("a",true),rights("a",true),rights("b",true)]));
+        assert!(jmap_text_write_allowed(true, &calendar, &[rights("a", true), rights("b", true)]));
+        assert!(!jmap_text_write_allowed(true, &calendar, &[rights("a", true), rights("b", false)]));
+        assert!(!jmap_text_write_allowed(true, &calendar, &[rights("a", true)]));
+        assert!(!jmap_text_write_allowed(true, &calendar, &[rights("a", true), rights("a", true), rights("b", true)]));
         let card = json!({"addressBookIds":{"a":true}});
-        assert!(jmap_text_write_allowed(false,&card,&[json!({"id":"a","myRights":{"mayWrite":true}})]));
-        assert!(!jmap_text_write_allowed(false,&card,&[json!({"id":"a","myRights":{}})]));
-        assert!(!jmap_text_write_allowed(false,&json!({"addressBookIds":{}}),&[]));
+        assert!(jmap_text_write_allowed(false, &card, &[json!({"id":"a","myRights":{"mayWrite":true}})]));
+        assert!(!jmap_text_write_allowed(false, &card, &[json!({"id":"a","myRights":{}})]));
+        assert!(!jmap_text_write_allowed(false, &json!({"addressBookIds":{}}), &[]));
     }
 
     #[test]
     fn target_is_hidden_without_write_eligibility_and_on_ambiguous_uid() {
         let mut p = Pim::default();
         p.jmap_raw.contacts = Some(raw(json!({"id":"e","uid":"u","name":{"full":"Before"}})));
-        assert_eq!(p.jmap_text_target("u",JmapEditField::ContactName),Some(("e","Before".into())));
+        assert_eq!(p.jmap_text_target("u", JmapEditField::ContactName), Some(("e", "Before".into())));
         let cache = p.jmap_raw.contacts.as_mut().unwrap();
         cache.writable_ids.clear();
-        assert!(p.jmap_text_target("u",JmapEditField::ContactName).is_none());
+        assert!(p.jmap_text_target("u", JmapEditField::ContactName).is_none());
         let cache = p.jmap_raw.contacts.as_mut().unwrap();
         cache.writable_ids.insert("e".into());
-        cache.objects.insert("another".into(),json!({"id":"another","uid":"u","name":{"full":"Other"}}));
-        assert!(p.jmap_text_target("u",JmapEditField::ContactName).is_none());
+        cache.objects.insert("another".into(), json!({"id":"another","uid":"u","name":{"full":"Other"}}));
+        assert!(p.jmap_text_target("u", JmapEditField::ContactName).is_none());
     }
 
     #[test]
@@ -310,10 +319,17 @@ mod tests {
             json!({"id":"e","uid":"u","recurrenceRules":[{"frequency":"weekly"}]}),
             json!({"id":"e","uid":"u","descriptionContentType":"text/html"}),
         ] {
-            assert!(JmapEdit::from_raw(&raw(object),"e",JmapEditField::EventDescription,"New".into()).is_err());
+            assert!(JmapEdit::from_raw(&raw(object), "e", JmapEditField::EventDescription, "New".into()).is_err());
         }
-        assert!(JmapEdit::from_raw(&raw(json!({"id":"e","uid":"u","kind":"group","name":{"full":"Group"}})),
-            "e",JmapEditField::ContactName,"New".into()).is_err());
+        assert!(
+            JmapEdit::from_raw(
+                &raw(json!({"id":"e","uid":"u","kind":"group","name":{"full":"Group"}})),
+                "e",
+                JmapEditField::ContactName,
+                "New".into()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -321,19 +337,19 @@ mod tests {
         let mut pim = Pim::default();
         pim.jmap_raw.calendars = Some(raw(json!({"id":"e","uid":"u","title":"Old"})));
         let endpoint = "https://mail.example.org/jmap";
-        assert!(pim.queue_jmap_edit(endpoint,"me","e",JmapEditField::EventTitle,"New".into()).unwrap());
-        assert!(pim.queue_jmap_edit(endpoint,"me","e",JmapEditField::EventTitle,"Other".into()).is_err());
+        assert!(pim.queue_jmap_edit(endpoint, "me", "e", JmapEditField::EventTitle, "New".into()).unwrap());
+        assert!(pim.queue_jmap_edit(endpoint, "me", "e", JmapEditField::EventTitle, "Other".into()).is_err());
         let serialized = serde_json::to_vec(&pim).unwrap();
         let mut restored: Pim = serde_json::from_slice(&serialized).unwrap();
         assert_eq!(pim.jmap_edits, restored.jmap_edits);
         let mut stale = restored.jmap_edits[0].clone();
         stale.desired = "Other".into();
-        restored.acknowledge_jmap_edit(&JmapEditAck {edit:stale,status:None});
-        assert_eq!(restored.jmap_edits.len(),1);
+        restored.acknowledge_jmap_edit(&JmapEditAck { edit: stale, status: None });
+        assert_eq!(restored.jmap_edits.len(), 1);
         let edit = restored.jmap_edits[0].clone();
-        restored.acknowledge_jmap_edit(&JmapEditAck {edit:edit.clone(),status:Some(JmapEditStatus::Conflict)});
-        assert_eq!(restored.jmap_edits[0].status,JmapEditStatus::Conflict);
-        restored.acknowledge_jmap_edit(&JmapEditAck {edit,status:None});
-        assert_eq!(restored.jmap_edits.len(),1);
+        restored.acknowledge_jmap_edit(&JmapEditAck { edit: edit.clone(), status: Some(JmapEditStatus::Conflict) });
+        assert_eq!(restored.jmap_edits[0].status, JmapEditStatus::Conflict);
+        restored.acknowledge_jmap_edit(&JmapEditAck { edit, status: None });
+        assert_eq!(restored.jmap_edits.len(), 1);
     }
 }

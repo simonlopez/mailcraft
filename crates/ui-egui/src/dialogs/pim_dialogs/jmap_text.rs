@@ -2,15 +2,15 @@
 //! standard forms stay read-only: their other fields cannot yet be round-tripped.
 
 use egui::{RichText, Ui};
-use mailcraft_engine::{Session, model::pim::{JmapEditField, JmapEditStatus}};
+use mailcraft_engine::{
+    Session,
+    model::pim::{JmapEditField, JmapEditStatus},
+};
 use serde_json::json;
 
 use crate::{Action, theme::Tokens, widgets};
 
-pub(crate) fn text_edit(
-    ui: &mut Ui, s: &Session, t: &Tokens, account: &str, uid: &str, field: JmapEditField,
-    acts: &mut Vec<Action>,
-) {
+pub(crate) fn text_edit(ui: &mut Ui, s: &Session, t: &Tokens, account: &str, uid: &str, field: JmapEditField, acts: &mut Vec<Action>) {
     if s.jmap_only {
         return;
     }
@@ -40,9 +40,12 @@ pub(crate) fn text_edit(
         ui.label(RichText::new(label).color(t.text));
         ui.label(&edit.desired);
         if edit.status != JmapEditStatus::Pending && widgets::secondary(ui, "Discard").clicked() {
-            acts.push(Action::Run("pim.jmapDiscardEdit", json!({
-                "account":account, "objectId":edit.id, "field":code
-            })));
+            acts.push(Action::Run(
+                "pim.jmapDiscardEdit",
+                json!({
+                    "account":account, "objectId":edit.id, "field":code
+                }),
+            ));
         }
         return;
     }
@@ -50,22 +53,25 @@ pub(crate) fn text_edit(
     // Draft state is local to this object/field and original server value. A
     // remote update resets an unsaved draft instead of silently rebasing it.
     let key = ui.scope_id().with((account, id, code, original.as_str()));
-    egui::CollapsingHeader::new(format!("{} · {label}", tl!("Edit")))
-        .id_salt((account, id, code))
-        .show(ui, |ui| {
-            let mut draft: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| original.clone());
-            if field == JmapEditField::EventDescription {
-                ui.add(widgets::text_area(&mut draft).desired_rows(3).desired_width(f32::INFINITY).char_limit(16_384));
-            } else {
-                ui.add_sized([ui.available_width(), crate::sizes::CONTROL_H], widgets::line_edit(&mut draft).char_limit(16_384));
-            }
-            ui.data_mut(|d| d.insert_temp(key, draft.clone()));
-            let ready = draft != original && draft.len() <= 64 * 1024 && !draft.contains('\0')
-                && (field == JmapEditField::EventDescription || !draft.trim().is_empty());
-            if widgets::primary_button(ui, "Save", t, ready).clicked() {
-                acts.push(Action::Run("pim.jmapEdit", json!({
+    egui::CollapsingHeader::new(format!("{} · {label}", tl!("Edit"))).id_salt((account, id, code)).show(ui, |ui| {
+        let mut draft: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| original.clone());
+        if field == JmapEditField::EventDescription {
+            ui.add(widgets::text_area(&mut draft).desired_rows(3).desired_width(f32::INFINITY).char_limit(16_384));
+        } else {
+            ui.add_sized([ui.available_width(), crate::sizes::CONTROL_H], widgets::line_edit(&mut draft).char_limit(16_384));
+        }
+        ui.data_mut(|d| d.insert_temp(key, draft.clone()));
+        let ready = draft != original
+            && draft.len() <= 64 * 1024
+            && !draft.contains('\0')
+            && (field == JmapEditField::EventDescription || !draft.trim().is_empty());
+        if widgets::primary_button(ui, "Save", t, ready).clicked() {
+            acts.push(Action::Run(
+                "pim.jmapEdit",
+                json!({
                     "account":account,"objectId":id,"field":code,"value":draft
-                })));
-            }
-        });
+                }),
+            ));
+        }
+    });
 }

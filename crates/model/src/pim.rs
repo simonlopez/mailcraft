@@ -455,8 +455,7 @@ pub struct JmapRawService {
 
 impl JmapRawService {
     pub fn matches(&self, endpoint: &str, login: &str, principal: &str, account: &str) -> bool {
-        self.endpoint == endpoint && self.login == login && self.principal == principal
-            && self.account == account && !self.state.is_empty()
+        self.endpoint == endpoint && self.login == login && self.principal == principal && self.account == account && !self.state.is_empty()
     }
 }
 
@@ -511,10 +510,8 @@ impl Pim {
     /// accepted by the current local model. Failed/omitted services stay unchanged.
     pub fn merge_jmap_raw_preview(&mut self, preview: &JmapPreview, raw: &JmapRawPim, endpoint: &str, login: &str) {
         let scoped = |cache: &JmapRawService| cache.endpoint == endpoint && cache.login == login && !cache.state.is_empty();
-        let calendars = preview.calendars.is_some() && self.jmap_calendar_preview_allowed()
-            && raw.calendars.as_ref().is_some_and(scoped);
-        let contacts = preview.contacts.is_some() && self.jmap_contact_preview_allowed()
-            && raw.contacts.as_ref().is_some_and(scoped);
+        let calendars = preview.calendars.is_some() && self.jmap_calendar_preview_allowed() && raw.calendars.as_ref().is_some_and(scoped);
+        let contacts = preview.contacts.is_some() && self.jmap_contact_preview_allowed() && raw.contacts.as_ref().is_some_and(scoped);
         if !calendars && !contacts {
             return;
         }
@@ -535,35 +532,58 @@ impl Pim {
     /// collections, and keep a writable local default. Preview IDs are never DAV URLs.
     pub fn merge_jmap_preview(&mut self, preview: &JmapPreview) {
         use std::collections::HashSet;
-        if self.jmap_calendar_preview_allowed() && let Some((calendars, events)) = &preview.calendars {
+        if self.jmap_calendar_preview_allowed()
+            && let Some((calendars, events)) = &preview.calendars
+        {
             let ids: HashSet<_> = calendars.iter().filter(|c| is_jmap_collection(&c.id) && c.read_only).map(|c| c.id.as_str()).collect();
             // The preview may not overwrite a local appointment or a dirty cached copy.
-            let retained: HashSet<_> = self.events.iter().filter(|e| !is_jmap_collection(&e.calendar) || e.dirty)
-                .map(|e| (e.event.uid.clone(), e.event.recurrence_id)).collect();
+            let retained: HashSet<_> = self
+                .events
+                .iter()
+                .filter(|e| !is_jmap_collection(&e.calendar) || e.dirty)
+                .map(|e| (e.event.uid.clone(), e.event.recurrence_id))
+                .collect();
             let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
             self.calendars.retain(|c| !is_jmap_collection(&c.id));
             self.events.retain(|e| !is_jmap_collection(&e.calendar) || e.dirty);
             self.calendars.extend(calendars.iter().filter(|c| ids.contains(c.id.as_str())).cloned());
-            self.events.extend(events.iter().filter(|e| {
-                ids.contains(e.calendar.as_str()) && is_jmap_collection(&e.href) && !e.dirty
-                    && !deleted.contains(e.href.as_str()) && !retained.contains(&(e.event.uid.clone(), e.event.recurrence_id))
-            }).cloned());
+            self.events.extend(
+                events
+                    .iter()
+                    .filter(|e| {
+                        ids.contains(e.calendar.as_str())
+                            && is_jmap_collection(&e.href)
+                            && !e.dirty
+                            && !deleted.contains(e.href.as_str())
+                            && !retained.contains(&(e.event.uid.clone(), e.event.recurrence_id))
+                    })
+                    .cloned(),
+            );
             if !self.calendars.iter().any(|c| c.id == LOCAL) {
                 self.calendars.insert(0, CalendarInfo::local());
             }
         }
-        if self.jmap_contact_preview_allowed() && let Some((books, cards)) = &preview.contacts {
+        if self.jmap_contact_preview_allowed()
+            && let Some((books, cards)) = &preview.contacts
+        {
             let ids: HashSet<_> = books.iter().filter(|b| is_jmap_collection(&b.id) && b.read_only).map(|b| b.id.as_str()).collect();
-            let retained: HashSet<_> = self.cards.iter().filter(|c| !is_jmap_collection(&c.book) || c.dirty)
-                .map(|c| c.card.uid.clone()).collect();
+            let retained: HashSet<_> = self.cards.iter().filter(|c| !is_jmap_collection(&c.book) || c.dirty).map(|c| c.card.uid.clone()).collect();
             let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
             self.books.retain(|b| !is_jmap_collection(&b.id));
             self.cards.retain(|c| !is_jmap_collection(&c.book) || c.dirty);
             self.books.extend(books.iter().filter(|b| ids.contains(b.id.as_str())).cloned());
-            self.cards.extend(cards.iter().filter(|c| {
-                ids.contains(c.book.as_str()) && is_jmap_collection(&c.href) && !c.dirty
-                    && !deleted.contains(c.href.as_str()) && !retained.contains(&c.card.uid)
-            }).cloned());
+            self.cards.extend(
+                cards
+                    .iter()
+                    .filter(|c| {
+                        ids.contains(c.book.as_str())
+                            && is_jmap_collection(&c.href)
+                            && !c.dirty
+                            && !deleted.contains(c.href.as_str())
+                            && !retained.contains(&c.card.uid)
+                    })
+                    .cloned(),
+            );
             if !self.books.iter().any(|b| b.id == LOCAL) {
                 self.books.insert(0, BookInfo::local());
             }

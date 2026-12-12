@@ -77,8 +77,7 @@ fn protocol(message: &str) -> Error {
 }
 
 fn token<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
-    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))
 }
 
 fn error_type(error: &Error, expected: &str) -> bool {
@@ -227,10 +226,11 @@ impl<H: Http> Client<H> {
             return Err(Error::Bad("invalid JMAP changes state or limit".into()));
         }
         let method = format!("{name}/changes");
-        let response = match self.call(&[CORE, cap], vec![(method.as_str(), json!({"accountId": account, "sinceState": since, "maxChanges": limit}))]).await {
-            Err(e) if error_type(&e, "cannotCalculateChanges") => return Ok(ChangeOutcome::ResetRequired),
-            other => other?,
-        };
+        let response =
+            match self.call(&[CORE, cap], vec![(method.as_str(), json!({"accountId": account, "sinceState": since, "maxChanges": limit}))]).await {
+                Err(e) if error_type(&e, "cannotCalculateChanges") => return Ok(ChangeOutcome::ResetRequired),
+                other => other?,
+            };
         let result = crate::client::service_result(&response, account)?;
         if token(result, "oldState")? != since {
             return Err(protocol("JMAP changes returned the wrong old state"));
@@ -283,7 +283,6 @@ impl<H: Http> Client<H> {
     }
 }
 
-
 /// Read the initial object state or update a previously validated raw cache. The
 /// cache is bound to the configured endpoint, login, authenticated principal and
 /// service account. A failed operation never mutates the caller's saved snapshot.
@@ -327,13 +326,21 @@ impl<H: Http> Client<H> {
         }
         validate_raw_objects(&objects)?;
         Ok(JmapRawService {
-            endpoint: endpoint.to_owned(), login: login.to_owned(), principal: self.username().to_owned(),
-            account: account.to_owned(), state: after, objects, writable_ids: Default::default(),
+            endpoint: endpoint.to_owned(),
+            login: login.to_owned(),
+            principal: self.username().to_owned(),
+            account: account.to_owned(),
+            state: after,
+            objects,
+            writable_ids: Default::default(),
         })
     }
 
     async fn refresh_pim_delta(
-        &self, kind: ServiceKind, account: &str, old: &mailcraft_model::pim::JmapRawService,
+        &self,
+        kind: ServiceKind,
+        account: &str,
+        old: &mailcraft_model::pim::JmapRawService,
     ) -> Result<Option<mailcraft_model::pim::JmapRawService>> {
         const MAX_PAGES: usize = 64;
         const MAX_IDS: usize = 10_000;
@@ -416,13 +423,15 @@ fn validate_raw_objects(objects: &BTreeMap<String, Value>) -> Result<()> {
     Ok(())
 }
 
-
 impl<H: Http> Client<H> {
     /// Deliver an explicitly queued text edit. The latest object is checked before
     /// writing, so even after losing a response the same intent is safe to reconcile.
     /// A concurrent state change leaves the intent pending for the next sync.
     pub async fn deliver_pim_edit(
-        &self, endpoint: &str, login: &str, edit: &mailcraft_model::pim::JmapEdit,
+        &self,
+        endpoint: &str,
+        login: &str,
+        edit: &mailcraft_model::pim::JmapEdit,
     ) -> Result<Option<mailcraft_model::pim::JmapEditAck>> {
         use mailcraft_model::pim::{JmapEditAck, JmapEditPlan, JmapEditStatus};
         if edit.status != JmapEditStatus::Pending {
@@ -431,7 +440,9 @@ impl<H: Http> Client<H> {
         let ack = |status| Some(JmapEditAck { edit: edit.clone(), status });
         let kind = if edit.field.calendar() { ServiceKind::Event } else { ServiceKind::Contact };
         let (capability, _) = kind.names();
-        if edit.endpoint != endpoint || edit.login != login || edit.principal != self.username()
+        if edit.endpoint != endpoint
+            || edit.login != login
+            || edit.principal != self.username()
             || self.capabilities().primary(capability) != Some(edit.account.as_str())
         {
             return Ok(ack(Some(JmapEditStatus::ScopeChanged)));
@@ -450,15 +461,12 @@ impl<H: Http> Client<H> {
             JmapEditPlan::AlreadyApplied => Ok(ack(None)),
             JmapEditPlan::Conflict => Ok(ack(Some(JmapEditStatus::Conflict))),
             JmapEditPlan::Patch(patch) => {
-                let collections = if edit.field.calendar() {
-                    self.calendars(&edit.account).await?
-                } else {
-                    self.address_books(&edit.account).await?
-                };
+                let collections =
+                    if edit.field.calendar() { self.calendars(&edit.account).await? } else { self.address_books(&edit.account).await? };
                 if !mailcraft_model::pim::jmap_text_write_allowed(edit.field.calendar(), current, &collections) {
                     return Ok(ack(Some(JmapEditStatus::Refused)));
                 }
-                match self.mutate_service(kind, &edit.account, &read.state, ServiceMutation::Patch { id:edit.id.clone(), patch }).await {
+                match self.mutate_service(kind, &edit.account, &read.state, ServiceMutation::Patch { id: edit.id.clone(), patch }).await {
                     Ok(MutationOutcome::Applied { .. }) => Ok(ack(None)),
                     Ok(MutationOutcome::StateMismatch) => Ok(None),
                     Err(Error::No(_) | Error::Bad(_)) => Ok(ack(Some(JmapEditStatus::Refused))),

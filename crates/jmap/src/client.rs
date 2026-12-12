@@ -64,11 +64,7 @@ impl SessionCapabilities {
     }
 
     fn legacy_mail_capability(&self, id: &str, capability: &str) -> bool {
-        if self.has_accounts {
-            self.account(id, capability).is_some()
-        } else {
-            self.server(capability).is_some()
-        }
+        if self.has_accounts { self.account(id, capability).is_some() } else { self.server(capability).is_some() }
     }
 }
 
@@ -91,8 +87,7 @@ pub(super) fn service_result<'a>(response: &'a [Value], account: &str) -> Result
 }
 
 fn remember_service_state(kept: &mut Option<String>, response: &Value, key: &str) -> Result<()> {
-    let value = response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))?;
+    let value = response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))?;
     if let Some(old) = kept {
         if old.as_str() != value {
             return Err(Error::Closed("JMAP collection changed during reading; retry the snapshot".into()));
@@ -346,9 +341,7 @@ impl<H: Http> Client<H> {
         let mut bytes = 0usize;
         for _ in 0..MAX_PAGES {
             let position = objects.len();
-            let response = self
-                .call(&[CORE, capability], vec![(query, json!({"accountId": account, "position": position, "limit": limit}))])
-                .await?;
+            let response = self.call(&[CORE, capability], vec![(query, json!({"accountId": account, "position": position, "limit": limit}))]).await?;
             let result = service_result(&response, account)?;
             if result.get("position").and_then(Value::as_u64) != u64::try_from(position).ok() {
                 return Err(Error::Protocol("JMAP query returned an unexpected position".into()));
