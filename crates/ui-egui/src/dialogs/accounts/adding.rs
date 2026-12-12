@@ -464,7 +464,9 @@ fn found_note(ui: &mut Ui, f: &AccountForm, s: &Session, t: &Tokens) {
 fn browser_sign_in(f: &AccountForm, s: &Session) -> Option<&'static str> {
     let p = if f.kind == AccountKind::Graph {
         Some("microsoft")
-    } else if f.kind.imap_or_pop() {
+    } else if f.kind != AccountKind::Jmap {
+        // Preserve the existing OAuth option for EWS as well as IMAP/POP.
+        // JMAP must not inherit the provider inferred from an unrelated IMAP host.
         mailcraft_engine::model::oauth_provider_for(&f.imap_host)
     } else {
         None
