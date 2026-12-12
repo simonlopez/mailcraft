@@ -93,6 +93,35 @@ impl Client {
         Ok(Some(block_on(mailcraft_jmap::pim::read_contact_preview(&self.0, account))?))
     }
 
+    /// Refresh the calendar preview from the durable raw snapshot, or bootstrap it.
+    pub fn refresh_calendar_preview(
+        &self, endpoint: &str, login: &str, previous: Option<&mailcraft_model::pim::JmapRawService>,
+        zone: mailcraft_model::zone::Zone, preview: &mut mailcraft_model::pim::JmapPreview,
+        raw: &mut mailcraft_model::pim::JmapRawPim,
+    ) -> Result<()> {
+        let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:calendars") else { return Ok(()) };
+        let calendars = self.calendars(account)?;
+        let next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Event, endpoint, login, account, previous))?;
+        let projected = mailcraft_jmap::pim::project_calendar_preview(account, zone, &calendars, next.objects.values())?;
+        preview.calendars = Some(projected);
+        raw.calendars = Some(next);
+        Ok(())
+    }
+
+    /// Refresh contacts without rereading unchanged cards.
+    pub fn refresh_contact_preview(
+        &self, endpoint: &str, login: &str, previous: Option<&mailcraft_model::pim::JmapRawService>,
+        preview: &mut mailcraft_model::pim::JmapPreview, raw: &mut mailcraft_model::pim::JmapRawPim,
+    ) -> Result<()> {
+        let Some(account) = self.capabilities().primary("urn:ietf:params:jmap:contacts") else { return Ok(()) };
+        let books = self.address_books(account)?;
+        let next = block_on(self.0.refresh_pim_objects(mailcraft_jmap::ServiceKind::Contact, endpoint, login, account, previous))?;
+        let projected = mailcraft_jmap::pim::project_contact_preview(account, &books, next.objects.values())?;
+        preview.contacts = Some(projected);
+        raw.contacts = Some(next);
+        Ok(())
+    }
+
     /// Read all calendar events in a bounded snapshot.
     pub fn calendar_events(&self, account: &str) -> Result<mailcraft_jmap::ServiceSnapshot> {
         Ok(block_on(self.0.calendar_events(account))?)
