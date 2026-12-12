@@ -445,3 +445,34 @@ fn redirects() {
     assert_eq!(send(&Request::post(&base, "text/plain", b"x".to_vec(), 100)).unwrap().status, 302);
     h.join().unwrap();
 }
+
+
+/// A JMAP password must not reach a different host or port through a later redirect.
+#[test]
+fn jmap_authenticated_redirects_stay_on_the_approved_origin() {
+    let request = Request::get("https://mail.example.org/.well-known/jmap", 1024).header("Authorization", "Basic dGVzdA==");
+    for destination in ["https://other.example.org/jmap", "https://mail.example.org:8443/jmap", "https://example.net/jmap"] {
+        let mut calls = 0;
+        let result = follow_jmap(&request, |_, _| {
+            calls += 1;
+            Ok(Response { status: 302, headers: vec![("Location".into(), destination.into())], ..Response::default() })
+        });
+        assert!(matches!(result, Err(NetError::Refused(_))), "{destination}");
+        assert_eq!(calls, 1, "no second request to {destination}");
+    }
+
+    let mut calls = 0;
+    let response = follow_jmap(&request, |sent, url| {
+        calls += 1;
+        assert!(sent.headers.iter().any(|(name, _)| name == "Authorization"));
+        Ok(if url.path == "/.well-known/jmap" {
+            Response { status: 302, headers: vec![("Location".into(), "/jmap/session".into())], ..Response::default() }
+        } else {
+            assert_eq!(url.path, "/jmap/session");
+            Response { status: 200, ..Response::default() }
+        })
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(response.status, 200);
+}
