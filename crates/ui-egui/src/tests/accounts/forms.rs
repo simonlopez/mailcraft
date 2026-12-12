@@ -291,6 +291,15 @@ fn cases() -> Vec<Case> {
         ("outlook.com without Microsoft sign-in", plain(), add("ana@outlook.com", false, |_| {}), None),
         ("outlook.com", with_oauth(), add("ana@outlook.com", false, |_| {}), Some("Sign in with Microsoft")),
         ("outlook.com over ews", with_oauth(), add("ana@outlook.com", false, |f| f.kind = AccountKind::Ews), None),
+        (
+            "outlook.com over jmap",
+            with_oauth(),
+            add("ana@outlook.com", false, |f| {
+                f.kind = AccountKind::Jmap;
+                f.jmap_url = "https://mail.example.org/jmap/session".into();
+            }),
+            None,
+        ),
         ("in the browser", browser(), add("zoe@fastmail.example", false, |_| {}), None),
         ("portable", portable(), add("zoe@example.org", false, |_| {}), Some("Connect")),
         ("to calendars only", plain(), add("zoe@example.org", false, |_| {}), Some("Add a CalDAV and CardDAV account")),
@@ -442,6 +451,7 @@ fn every_kind_of_account_draws_its_rows_and_gives_its_params() {
     rows("back from calendars only", &["Incoming mail (POP)"], &["Calendar and contacts server"]);
     rows("outlook.com", &["Sign in with Microsoft"], &["Password"]);
     rows("outlook.com over ews", &["Password", "Sign in with Microsoft"], &[]);
+    rows("outlook.com over jmap", &["Password", "Connect"], &["Sign in with Microsoft"]);
     rows("in the browser", &["JMAP session address"], &["Server settings", "IMAP and SMTP"]);
     rows("edit imap", &imap_rows, &["JMAP session address"]);
     // No sign-in for sending (#123): its own user name for that has nothing to do, and isn't shown.

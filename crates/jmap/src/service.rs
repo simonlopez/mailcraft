@@ -300,13 +300,13 @@ impl<H: Http> Client<H> {
             return Err(Error::Bad("unsupported raw PIM cache type".into()));
         }
         self.require_service(kind, account, false)?;
-        if let Some(old) = previous.filter(|old| old.matches(endpoint, login, self.username(), account)) {
-            if let Some(next) = self.refresh_pim_delta(kind, account, old).await? {
-                return Ok(next);
-            }
-            // The server explicitly cannot calculate changes: build a fresh snapshot
-            // rather than applying any of the partial changes already received.
+        if let Some(old) = previous.filter(|old| old.matches(endpoint, login, self.username(), account))
+            && let Some(next) = self.refresh_pim_delta(kind, account, old).await?
+        {
+            return Ok(next);
         }
+        // If the server cannot calculate changes, build a fresh snapshot rather than
+        // applying any of the partial changes already received.
         let before = self.service_get(kind, account, &[]).await?.state;
         let snapshot = match kind {
             ServiceKind::Event => self.calendar_events(account).await?,
