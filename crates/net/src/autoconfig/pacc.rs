@@ -49,13 +49,17 @@ fn https_url(address: &str) -> Option<String> {
     Some(format!("{}{}", url.origin(), url.path))
 }
 
-fn expected_digest(records: Vec<dns::Record>) -> Option<String> {
-    let mut digests = records.into_iter().filter_map(|record| match record {
-        dns::Record::Txt(parts) => digest_tag(&parts.concat()).map(str::to_owned),
-        _ => None,
-    });
-    let expected = digests.next()?;
-    digests.next().is_none().then_some(expected)
+/// A provider may publish both old and new digests during a configuration rotation
+/// (PACC §5.2.2.3). Treat each TXT record independently.
+fn expected_digests(records: Vec<dns::Record>) -> Vec<String> {
+    records
+        .into_iter()
+        .filter_map(|record| match record {
+            dns::Record::Txt(parts) => digest_tag(&parts.concat()).map(str::to_owned),
+            _ => None,
+        })
+        .filter(|d| d.len() == 44 && d.strip_suffix('=').is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))))
+        .collect()
 }
 
 fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
@@ -100,7 +104,10 @@ pub(super) fn discover(
         return None;
     }
     let domain = jmap_host(domain)?;
-    let expected = expected_digest(lookup(&format!("_ua-auto-config.{domain}"), dns::TXT))?;
+    let expected = expected_digests(lookup(&format!("_ua-auto-config.{domain}"), dns::TXT));
+    if expected.is_empty() {
+        return None;
+    }
     let mut address = format!("https://ua-auto-config.{domain}/.well-known/user-agent-configuration.json");
     for _ in 0..=http::MAX_REDIRECTS {
         let response = fetch(&address)?;
@@ -108,8 +115,10 @@ pub(super) fn discover(
             address = https_url(&format!("{}{}", next.origin(), next.path))?;
             continue;
         }
-        if response.ok() {
-            return parse(&expected, &response.body);
+        if response.status == 200 && response.body.len() <= MAX_XML {
+            let actual = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &response.body).as_ref());
+            let matching = expected.iter().find(|digest| digest.as_str() == actual)?;
+            return parse(matching, &response.body);
         }
         return None;
     }
@@ -259,10 +268,12 @@ mod tests {
             assert!(digest_tag(record).is_none());
         }
         assert_eq!(digest_tag("d=x; extra=y; a = sha256; v=UAAC1"), Some("x"));
-        let record = dns::Record::Txt(vec!["v=UAAC1; a=sha256; ".into(), "d=x".into()]);
-        assert_eq!(expected_digest(vec![record.clone()]).as_deref(), Some("x"));
-        assert!(expected_digest(vec![record.clone(), record]).is_none());
-        assert!(expected_digest(Vec::new()).is_none());
+        let valid = digest(FULL);
+        let record = dns::Record::Txt(vec!["v=UAAC1; a=sha256; ".into(), format!("d={valid}")]);
+        assert_eq!(expected_digests(vec![record.clone()]), vec![valid.clone()]);
+        assert_eq!(expected_digests(vec![record.clone(), record]), vec![valid.clone(), valid]);
+        assert!(expected_digests(Vec::new()).is_empty());
+        assert!(expected_digests(vec![dns::Record::Txt(vec!["v=UAAC1; a=sha256; d=x".into()])]).is_empty());
     }
 
     #[test]
@@ -279,6 +290,20 @@ mod tests {
         assert!(merge("alice@example.org", None, &settings, false).is_none());
         let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
         assert_eq!(merge("alice@example.org", Some(original.clone()), &settings, true), Some(original));
+    }
+
+    #[test]
+    fn accepts_either_digest_during_rotation_but_not_unpublished_content() {
+        let old = br#"{"protocols":{}}"#;
+        let record = |body: &[u8]| dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={}", digest(body))]);
+        let mut lookup = |_: &str, _: u16| vec![dns::Record::Txt(vec!["v=UAAC1; a=sha256; d=invalid".into()]), record(old), record(FULL)];
+        let rules = DiscoverRules::default();
+        for body in [old.as_slice(), FULL] {
+            let mut fetch = |_: &str| Some(http::Response { status: 200, body: body.to_vec(), ..http::Response::default() });
+            assert!(discover("alice@example.org", &rules, &mut lookup, &mut fetch).is_some());
+        }
+        let mut fetch = |_: &str| Some(http::Response { status: 200, body: b"{}".to_vec(), ..http::Response::default() });
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut fetch).is_none());
     }
 
     #[test]
