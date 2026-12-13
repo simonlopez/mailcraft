@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use crate::stream::{self, Stream};
 use crate::{NetError, Result};
 
+pub(crate) mod auth;
 mod body;
 mod streamed;
 pub use streamed::{exchange_into, get_into};

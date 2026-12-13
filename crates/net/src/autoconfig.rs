@@ -399,7 +399,7 @@ fn probe_jmap(
         let requires_authentication = response.status == 401
             && response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("WWW-Authenticate")).any(|(_, value)| {
                 if require_basic {
-                    crate::dav::digest::challenges(value).iter().any(|(scheme, _)| scheme == "basic")
+                    crate::http::auth::challenges(value).iter().any(|(scheme, _)| scheme == "basic")
                 } else {
                     !value.trim().is_empty()
                 }
