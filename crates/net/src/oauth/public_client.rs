@@ -378,12 +378,12 @@ mod tests {
             tokens: Tokens {
                 user: Some("Alice@example.org".into()),
                 ..tokens(
-                &response(json!({
-                    "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
-                })),
-                "mail",
-            )
-            .unwrap()
+                    &response(json!({
+                        "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
+                    })),
+                    "mail",
+                )
+                .unwrap()
             },
         }
     }
@@ -412,10 +412,14 @@ mod tests {
 
         let mut saved = None;
         grant
-            .refresh_with(send, |_, _| Ok("Alice@example.org".into()), |refresh| {
-                saved = Some(refresh.to_string());
-                Ok(())
-            })
+            .refresh_with(
+                send,
+                |_, _| Ok("Alice@example.org".into()),
+                |refresh| {
+                    saved = Some(refresh.to_string());
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(saved.as_deref(), Some("new-refresh"));
         assert_eq!(grant.tokens().access, "new-access");

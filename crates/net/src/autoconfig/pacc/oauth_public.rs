@@ -229,9 +229,7 @@ impl UsernameEndpoint {
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(NetError::Protocol("invalid OAuth access token".into()));
         }
-        let req = http::Request::get(&self.address, MAX_XML)
-            .header("Accept", "application/json")
-            .header("Authorization", &format!("Bearer {token}"));
+        let req = http::Request::get(&self.address, MAX_XML).header("Accept", "application/json").header("Authorization", &format!("Bearer {token}"));
         let response = send(&req)?;
         let invalid = || NetError::Auth("could not determine the authorized account identity".into());
         if response.status != 200 || !is_json(&response) || response.body.len() > MAX_XML {
@@ -426,33 +424,40 @@ mod tests {
         let issuer = "https://auth.example.org";
         let m = metadata_with(issuer, &mut |_| Some(response(&metadata(issuer)))).unwrap();
         let mut asked = Vec::new();
-        let endpoint = m.username_endpoint_with("https://mail.example.org/jmap", |req| {
-            assert!(req.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("Authorization")));
-            asked.push(req.url.clone());
-            Ok(if asked.len() == 1 {
-                http::Response { status: 307, headers: vec![("Location".into(), "/jmap/session".into())], ..Default::default() }
-            } else {
-                http::Response { status: 401, ..Default::default() }
+        let endpoint = m
+            .username_endpoint_with("https://mail.example.org/jmap", |req| {
+                assert!(req.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("Authorization")));
+                asked.push(req.url.clone());
+                Ok(if asked.len() == 1 {
+                    http::Response { status: 307, headers: vec![("Location".into(), "/jmap/session".into())], ..Default::default() }
+                } else {
+                    http::Response { status: 401, ..Default::default() }
+                })
             })
-        }).unwrap();
+            .unwrap();
         assert_eq!(endpoint.address(), "https://mail.example.org/jmap/session");
         assert_eq!(endpoint.issuer(), issuer);
         let mut asked = 0;
-        assert!(m.username_endpoint_with("https://mail.example.org/jmap", |_| {
-            asked += 1;
-            Ok(http::Response { status: 307, headers: vec![("Location".into(), "/unlisted".into())], ..Default::default() })
-        }).is_err());
+        assert!(
+            m.username_endpoint_with("https://mail.example.org/jmap", |_| {
+                asked += 1;
+                Ok(http::Response { status: 307, headers: vec![("Location".into(), "/unlisted".into())], ..Default::default() })
+            })
+            .is_err()
+        );
         assert_eq!(asked, 1);
     }
 
     #[test]
     fn username_verification_requires_exact_final_json_identity() {
         let endpoint = UsernameEndpoint { issuer: "https://auth.example.org".into(), address: "https://mail.example.org/jmap".into() };
-        let username = endpoint.verify_with("test-token", |req| {
-            assert_eq!(req.url, endpoint.address());
-            assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer test-token"));
-            Ok(response(&json!({"username":"Alice@example.org","other":true})))
-        }).unwrap();
+        let username = endpoint
+            .verify_with("test-token", |req| {
+                assert_eq!(req.url, endpoint.address());
+                assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer test-token"));
+                Ok(response(&json!({"username":"Alice@example.org","other":true})))
+            })
+            .unwrap();
         assert_eq!(username, "Alice@example.org");
         for bad in [json!({}), json!({"username":""}), json!({"username":"a b"}), json!({"username":"a\n"}), json!({"username":"é"})] {
             assert!(endpoint.verify_with("test-token", |_| Ok(response(&bad))).is_err());
