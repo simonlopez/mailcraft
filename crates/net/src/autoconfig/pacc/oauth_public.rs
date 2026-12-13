@@ -1,8 +1,9 @@
-//! Discovery-only checks for OAuth Public Clients (draft-ietf-mailmaint-oauth-public-08).
-//! Never register a client, open an authorization page, or send a credential here.
+//! OAuth Public Client discovery and explicit native client registration.
+//! Discovery never registers a client, opens a page, or sends a credential.
 
 use super::{MAX_XML, http, is_json, jmap_host};
-use serde_json::Value;
+use crate::{NetError, Result};
+use serde_json::{Value, json};
 
 /// Restrict the initial implementation to unambiguous HTTPS DNS URLs.
 /// In particular, do not normalize an issuer's spelling before comparing it.
@@ -63,20 +64,159 @@ fn valid_metadata(issuer: &str, body: &[u8]) -> bool {
         && (document.get("protected_resources").is_none() || strings(&document, "protected_resources").is_some())
 }
 
-/// The transport callback sends a single TLS 1.3 GET without credentials.
-/// Try OIDC only if the RFC 8414 response is unavailable/non-JSON, not if its
-/// successful metadata fails issuer or mandatory-property validation.
-fn metadata_available(issuer: &str, fetch: &mut impl FnMut(&str) -> Option<http::Response>) -> bool {
-    let Some(urls) = metadata_urls(issuer) else { return false };
-    for url in urls {
+/// A validated authorization server. Its endpoints cannot be replaced by callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metadata {
+    issuer: String,
+    registration_endpoint: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    scopes: Vec<String>,
+    protected_resources: Option<Vec<String>>,
+}
+
+impl Metadata {
+    /// Resolve RFC 8414/OIDC metadata with TLS 1.3, without following redirects.
+    pub fn discover(issuer: &str) -> Option<Self> {
+        metadata_with(issuer, &mut |url| super::super::fetch_json(url, true))
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn authorization_endpoint(&self) -> &str {
+        &self.authorization_endpoint
+    }
+
+    pub fn token_endpoint(&self) -> &str {
+        &self.token_endpoint
+    }
+
+    pub fn protected_resources(&self) -> Option<&[String]> {
+        self.protected_resources.as_deref()
+    }
+
+    /// The caller must explicitly choose and approve this server and services
+    /// before invoking registration. No registration is done during discovery.
+    pub fn register(&self, scopes: &[&str]) -> Result<Registration> {
+        self.register_with(scopes, http::send_pacc)
+    }
+
+    fn register_with(&self, scopes: &[&str], send: impl FnOnce(&http::Request) -> Result<http::Response>) -> Result<Registration> {
+        let scopes = self.selected_scopes(scopes)?;
+        let payload = json!({
+            "client_name": "MailCraft",
+            "software_version": env!("CARGO_PKG_VERSION"),
+            "redirect_uris": [LOOPBACK],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "scope": scopes.join(" "),
+            "dpop_bound_access_tokens": false
+        });
+        let request = http::Request::post(&self.registration_endpoint, "application/json", payload.to_string().into_bytes(), MAX_XML)
+            .header("Accept", "application/json");
+        let response = send(&request)?;
+        registration_response(&response, &scopes)
+    }
+
+    fn selected_scopes(&self, requested: &[&str]) -> Result<Vec<String>> {
+        let mut selected = Vec::new();
+        if requested.is_empty() {
+            return Err(NetError::Refused("choose at least one OAuth service before registration".into()));
+        }
+        for scope in requested {
+            if !matches!(*scope, MAIL | CALENDARS | CONTACTS) || !self.scopes.iter().any(|s| s == scope) {
+                return Err(NetError::Refused("the authorization server does not offer a requested MailCraft service".into()));
+            }
+            if !selected.iter().any(|s: &String| s == scope) {
+                selected.push((*scope).to_string());
+            }
+        }
+        if self.scopes.iter().any(|s| s == "offline_access") {
+            selected.push("offline_access".into());
+        }
+        Ok(selected)
+    }
+}
+
+pub const MAIL: &str = "urn:ietf:params:oauth:scope:mail";
+pub const CALENDARS: &str = "urn:ietf:params:oauth:scope:calendars";
+pub const CONTACTS: &str = "urn:ietf:params:oauth:scope:contacts";
+
+/// RFC 8252 loopback port is assigned at authorization time, not registration.
+pub const LOOPBACK: &str = "http://127.0.0.1/";
+
+/// Public client registration, not a credential or authorization grant.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Registration {
+    pub client_id: String,
+    pub scope: String,
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Registration(<redacted>)")
+    }
+}
+
+fn registration_response(response: &http::Response, required: &[String]) -> Result<Registration> {
+    let invalid = || NetError::Protocol("invalid OAuth public-client registration response".into());
+    if response.status != 201 || !is_json(response) || response.body.len() > MAX_XML {
+        return Err(NetError::Refused(format!("OAuth client registration did not succeed (HTTP {})", response.status)));
+    }
+    let doc: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+    let client_id = doc
+        .get("client_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 8192 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(invalid)?;
+    let scope = doc.get("scope").and_then(Value::as_str).ok_or_else(invalid)?;
+    let includes = |key, wanted: &[&str]| strings(&doc, key).is_some_and(|values| wanted.iter().all(|v| values.contains(v)));
+    if !includes("redirect_uris", &[LOOPBACK])
+        || !includes("grant_types", &["authorization_code", "refresh_token"])
+        || !includes("response_types", &["code"])
+        || doc.get("token_endpoint_auth_method").and_then(Value::as_str) != Some("none")
+        || doc.get("dpop_bound_access_tokens").is_some_and(|v| v.as_bool() != Some(false))
+        || !required.iter().all(|s| scope.split_ascii_whitespace().any(|v| v == s))
+    {
+        return Err(invalid());
+    }
+    // Never use a returned client_secret or registration access token. Do not
+    // request any additional scope merely because the server registered it.
+    Ok(Registration { client_id: client_id.into(), scope: required.join(" ") })
+}
+
+/// Try OIDC only if RFC 8414 is unavailable/non-JSON, not if the successful
+/// metadata fails issuer or mandatory-property validation.
+fn metadata_with(issuer: &str, fetch: &mut impl FnMut(&str) -> Option<http::Response>) -> Option<Metadata> {
+    for url in metadata_urls(issuer)? {
         if let Some(response) = fetch(&url)
             && response.status == 200
             && is_json(&response)
         {
-            return valid_metadata(issuer, &response.body);
+            if !valid_metadata(issuer, &response.body) {
+                return None;
+            }
+            let doc: Value = serde_json::from_slice(&response.body).ok()?;
+            let endpoint = |key| doc.get(key).and_then(Value::as_str).map(str::to_string);
+            let list = |key| strings(&doc, key).map(|values| values.into_iter().map(str::to_string).collect());
+            return Some(Metadata {
+                issuer: issuer.into(),
+                registration_endpoint: endpoint("registration_endpoint")?,
+                authorization_endpoint: endpoint("authorization_endpoint")?,
+                token_endpoint: endpoint("token_endpoint")?,
+                scopes: list("scopes_supported")?,
+                protected_resources: list("protected_resources"),
+            });
         }
     }
-    false
+    None
+}
+
+fn metadata_available(issuer: &str, fetch: &mut impl FnMut(&str) -> Option<http::Response>) -> bool {
+    metadata_with(issuer, fetch).is_some()
 }
 
 pub(super) fn probe_advertisement(body: &[u8], fetch: &mut impl FnMut(&str) -> Option<http::Response>) -> Option<&'static str> {
@@ -116,6 +256,67 @@ mod tests {
 
     fn response(value: &Value) -> http::Response {
         http::Response { status: 200, headers: vec![("Content-Type".into(), "application/json".into())], body: value.to_string().into_bytes() }
+    }
+
+    fn registration() -> Value {
+        json!({
+            "client_id": "swc1.example",
+            "redirect_uris": [LOOPBACK],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "scope": format!("{MAIL} offline_access"),
+            "client_secret": "must be ignored"
+        })
+    }
+
+    fn registered(value: &Value) -> http::Response {
+        http::Response { status: 201, ..response(value) }
+    }
+
+    #[test]
+    fn registration_is_explicit_and_requests_only_selected_services() {
+        let issuer = "https://auth.example.org";
+        let metadata = metadata_with(issuer, &mut |_| Some(response(&metadata(issuer)))).unwrap();
+        let mut requests = 0;
+        assert!(metadata.register_with(&[CONTACTS], |_| {
+            requests += 1;
+            Ok(registered(&registration()))
+        }).is_err());
+        assert_eq!(requests, 0);
+        let got = metadata.register_with(&[MAIL, MAIL], |req| {
+            assert_eq!(req.url, "https://auth.example.org/auth/register");
+            assert_eq!(req.method, "POST");
+            assert!(!req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Authorization")));
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["redirect_uris"], json!([LOOPBACK]));
+            assert_eq!(body["scope"], format!("{MAIL} offline_access"));
+            assert_eq!(body["token_endpoint_auth_method"], "none");
+            assert!(body.get("client_secret").is_none());
+            Ok(registered(&registration()))
+        }).unwrap();
+        assert_eq!(got.client_id, "swc1.example");
+        assert_eq!(got.scope, format!("{MAIL} offline_access"));
+        assert!(!format!("{got:?}").contains("swc1"));
+    }
+
+    #[test]
+    fn refuses_missing_scope_changed_callback_and_incompatible_registration() {
+        let required = vec![MAIL.to_string(), "offline_access".into()];
+        assert!(registration_response(&registered(&registration()), &required).is_ok());
+        for (key, value) in [
+            ("client_id", json!("")),
+            ("redirect_uris", json!(["https://other.example.org/callback"])),
+            ("scope", json!(MAIL)),
+            ("token_endpoint_auth_method", json!("client_secret_basic")),
+            ("dpop_bound_access_tokens", json!(true)),
+            ("grant_types", json!(["authorization_code"])),
+        ] {
+            let mut bad = registration();
+            bad[key] = value;
+            assert!(registration_response(&registered(&bad), &required).is_err(), "{key}");
+        }
+        assert!(registration_response(&response(&registration()), &required).is_err());
     }
 
     #[test]

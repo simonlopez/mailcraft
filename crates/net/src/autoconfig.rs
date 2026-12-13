@@ -24,6 +24,7 @@ use mailcraft_model::{AccountConfig, DavSettings, DiscoverRules, Security, Serve
 use crate::xml::{self, El};
 
 mod pacc;
+pub use pacc::oauth_public;
 
 /// Largest configuration file read.
 const MAX_XML: usize = 256 << 10;

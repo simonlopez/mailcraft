@@ -6,7 +6,7 @@
 use super::{AccountConfig, DavSettings, DiscoverRules, Found, MAX_XML, Security, ServerConfig, jmap_host};
 use crate::{dns, http};
 
-mod oauth_public;
+pub mod oauth_public;
 
 #[derive(Debug, Default)]
 pub(super) struct Settings {
