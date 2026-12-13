@@ -5,6 +5,8 @@ use super::{MAX_XML, http, is_json, jmap_host};
 use crate::{NetError, Result};
 use serde_json::{Value, json};
 
+mod dav_probe;
+
 /// Account provider marker for the native PACC OAuth Public Client profile.
 pub const PROVIDER: &str = "public-client";
 
@@ -421,17 +423,22 @@ impl Discovery {
         rules: &mailcraft_model::DiscoverRules,
         lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
         fetch: &mut impl FnMut(&str) -> Option<http::Response>,
-        identity_fetch: impl FnMut(&http::Request) -> crate::Result<http::Response>,
+        mut probe: impl FnMut(&http::Request) -> crate::Result<http::Response>,
     ) -> crate::Result<Self> {
         let missing = || NetError::Refused("no validated PACC public-client OAuth advertisement".into());
         let (_, body) = super::verified_document(email, rules, lookup, fetch).ok_or_else(missing)?;
         let document: Value = serde_json::from_slice(&body).map_err(|_| missing())?;
-        let services = super::parse_protocols(&document).ok_or_else(missing)?;
+        let mut services = super::parse_protocols(&document).ok_or_else(missing)?;
         let oauth = document.get("authentication").and_then(|a| a.get("oauth-public")).ok_or_else(missing)?;
         let issuer = oauth.get("issuer").and_then(Value::as_str).ok_or_else(missing)?;
         let username = oauth.get("usernameEndpoint").and_then(Value::as_str).ok_or_else(missing)?;
         let metadata = metadata_with(issuer, fetch).ok_or_else(missing)?;
-        let identity = metadata.username_endpoint_with(username, identity_fetch)?;
+        let identity = metadata.username_endpoint_with(username, &mut probe)?;
+        // Resolve DAV context paths before presenting the approval or selecting
+        // resource indicators. An unusable optional service cannot block mail.
+        for (address, scope) in [(&mut services.caldav, CALENDARS), (&mut services.carddav, CONTACTS)] {
+            *address = address.as_deref().and_then(|url| dav_probe::resolve(&metadata, url, scope, &mut probe).ok());
+        }
         Ok(Self { services, metadata, identity })
     }
 

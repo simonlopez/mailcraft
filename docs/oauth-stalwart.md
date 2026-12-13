@@ -30,6 +30,12 @@ public-client OAuth profile and PACC.
   authorization response issuer identification, the selected scopes and
   explicit protected resources. This implementation deliberately rejects
   issuers without an explicit protected-resource list.
+- For CalDAV and CardDAV, anonymous discovery follows bounded TLS 1.3
+  redirects before approval. A new origin must match the issuer's explicit
+  protected resources before it is probed, and the final context path must
+  match a listed resource. Review the final address shown by MailCraft.
+  Redirects that require an authenticated request to reveal their destination
+  remain unsupported; an authenticated redirect never forwards the token.
 - Arrange a graphical browser on the same machine as the test. The loopback
   callback must reach the test process. On Linux/BSD the test uses
   `xdg-open`; on macOS, `open`; on Windows, the URL handler.

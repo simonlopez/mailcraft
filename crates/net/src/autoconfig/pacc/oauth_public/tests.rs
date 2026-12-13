@@ -357,3 +357,53 @@ fn oidc_fallback_does_not_follow_redirects_or_bypass_invalid_metadata() {
     }));
     assert_eq!(asked, 1);
 }
+
+#[test]
+fn discovery_approves_resolved_dav_context_and_preserves_independent_services() {
+    let issuer = "https://auth.example.org";
+    let initial = "https://mail.example.org/.well-known/caldav";
+    let final_url = "https://calendar.example.org/dav/";
+    let identity = "https://mail.example.org/jmap";
+    let document = json!({
+        "protocols": {
+            "jmap": {"url": "https://mail.example.org/jmap/session"},
+            "caldav": {"url": initial},
+            "carddav": {"url": "https://mail.example.org/.well-known/carddav"}
+        },
+        "authentication": {"password": false, "oauth-public": {"issuer": issuer, "usernameEndpoint": identity}}
+    });
+    let mut oauth = metadata(issuer);
+    oauth["scopes_supported"] = json!([MAIL, CALENDARS, CONTACTS]);
+    oauth["protected_resources"] = json!([identity, final_url]);
+    let digest = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &response(&document).body).as_ref());
+    let mut lookup = |_: &str, _: u16| vec![crate::dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={digest}")])];
+    let mut fetch = |url: &str| {
+        if url.starts_with("https://ua-auto-config.example.org/") { Some(response(&document)) } else { Some(response(&oauth)) }
+    };
+    let mut probes = Vec::new();
+    let discovery = Discovery::discover_with("alice@example.org", &Default::default(), &mut lookup, &mut fetch, |req| {
+        assert!(req.headers.iter().all(|(name, _)| !name.eq_ignore_ascii_case("Authorization")));
+        probes.push(req.url.clone());
+        let target = match req.url.as_str() {
+            url if url == initial => Some(final_url),
+            "https://mail.example.org/.well-known/carddav" => Some("https://unlisted.example.org/card/"),
+            url if url == identity || url == final_url => None,
+            _ => panic!("unexpected probe"),
+        };
+        Ok(match target {
+            Some(url) => http::Response { status: 307, headers: vec![("Location".into(), url.into())], ..Default::default() },
+            None => http::Response { status: 401, ..Default::default() },
+        })
+    })
+    .unwrap();
+    assert_eq!(probes, [identity, initial, final_url, "https://mail.example.org/.well-known/carddav"]);
+    let candidate = discovery.candidate("alice@example.org").unwrap();
+    assert!(candidate.source.contains(final_url));
+    assert!(!candidate.source.contains("unlisted.example.org"));
+    let mut selected = candidate.config.select_public_mail("jmap").unwrap();
+    selected.public_jmap_pim = None;
+    let dav = selected.dav.as_ref().unwrap();
+    assert_eq!(dav.caldav, final_url);
+    assert!(dav.carddav.is_empty());
+    assert_eq!(discovery.selection(&selected).unwrap().endpoints, ["https://mail.example.org/jmap/session", final_url]);
+}
