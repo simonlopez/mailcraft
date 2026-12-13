@@ -75,6 +75,32 @@ fn a_literal_login_needs_its_continuation() {
 }
 
 #[test]
+fn oauthbearer_imap_negotiation_and_error_acknowledgement() {
+    for (caps, challenge, prefix) in [
+        ("AUTH=OAUTHBEARER SASL-IR", "", "M1 AUTHENTICATE OAUTHBEARER dG9rZW4=\r\n"),
+        ("AUTH=OAUTHBEARER", "+ \r\n", "M1 AUTHENTICATE OAUTHBEARER\r\ndG9rZW4=\r\n"),
+    ] {
+        for (verdict, suffix, ok) in [
+            ("M1 OK [CAPABILITY IMAP4rev1] done\r\n", "", true),
+            ("+ eyJzdGF0dXMiOiI0MDEifQ==\r\nM1 NO token-secret\r\n", "AQ==\r\n", false),
+            ("M1 NO token-secret\r\n", "", false),
+        ] {
+            let input = format!("* OK [CAPABILITY IMAP4rev1 {caps}] ready\r\n{challenge}{verdict}");
+            let mut c = Client::from_stream(Script::new(input.as_bytes())).unwrap();
+            let result = c.login_oauthbearer("dG9rZW4=");
+            assert_eq!(result.is_ok(), ok);
+            if let Err(e) = result {
+                assert!(!e.to_string().contains("token-secret"));
+            }
+            assert_eq!(c.conn.into_inner().written, format!("{prefix}{suffix}").as_bytes());
+        }
+    }
+    let mut c = Client::from_stream(Script::new(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2] ready\r\n")).unwrap();
+    assert!(c.login_oauthbearer("dG9rZW4=").is_err());
+    assert!(c.conn.into_inner().written.is_empty());
+}
+
+#[test]
 fn pacc_imap_capability_probe_does_not_send_credentials() {
     use mailcraft_model::SignInMethod;
     for (caps, available) in [("AUTH=PLAIN LOGINDISABLED", true), ("AUTH=OAUTHBEARER LOGINDISABLED", false)] {

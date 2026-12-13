@@ -152,6 +152,14 @@ fn proto(m: impl Into<String>) -> NetError {
 }
 
 impl Client<Stream> {
+    /// Open an explicitly approved PACC POP endpoint using a verified OAuth grant.
+    pub fn connect_oauthbearer(server: &ServerConfig, grant: &crate::oauth::public_client::Grant) -> Result<Self> {
+        let ir = grant.mail_bearer(server, 995)?;
+        let mut client = Self::connect_trusting(server, stream::Trusted { tls13: true, ..Default::default() })?;
+        client.login_oauthbearer(&ir)?;
+        Ok(client)
+    }
+
     /// Connect as the server settings say (no sign-in yet): `trusted` is what the account trusts
     /// besides the usual authorities ([`stream::tls_trusting`]).
     pub fn connect_trusting(cfg: &ServerConfig, trusted: stream::Trusted<'_>) -> Result<Client<Stream>> {
@@ -349,7 +357,36 @@ impl<S: Read + Write> Client<S> {
         if l.starts_with("+OK") { Ok(()) } else { Err(refused(&l)) }
     }
 
-    /// Sign in with an OAuth token (`AUTH XOAUTH2`).
+    /// RFC 5034/7628: CAPA must advertise OAUTHBEARER. Use a separate
+    /// initial response if it would exceed the 255-octet AUTH command limit.
+    fn login_oauthbearer(&mut self, ir: &str) -> Result<()> {
+        use crate::oauth::public_client::bearer_refused;
+        let (_, sasl) = self.pacc_capabilities()?;
+        if !sasl.iter().any(|name| name == "OAUTHBEARER") {
+            return Err(bearer_refused());
+        }
+        let cmd = format!("AUTH OAUTHBEARER {ir}");
+        if cmd.len() + 2 <= 255 {
+            self.send(&cmd)?;
+        } else {
+            self.send("AUTH OAUTHBEARER")?;
+            if self.line().map_err(|_| bearer_refused())?.trim_end() != "+" {
+                return Err(bearer_refused());
+            }
+            self.send(ir)?;
+        }
+        let reply = self.line().map_err(|_| bearer_refused())?;
+        if reply == "+OK" || reply.starts_with("+OK ") {
+            return Ok(());
+        }
+        if reply.starts_with("+ ") || reply == "+" {
+            self.send("AQ==")?;
+            let _ = self.line();
+        }
+        Err(bearer_refused())
+    }
+
+    /// Sign in with an OAuth token (AUTH XOAUTH2).
     pub fn login_xoauth2(&mut self, user: &str, token: &str) -> Result<()> {
         self.ok(&format!("AUTH XOAUTH2 {}", crate::oauth::xoauth2(user, token))).map(drop).map_err(|e| auth(&e))
     }

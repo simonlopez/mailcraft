@@ -260,7 +260,7 @@ impl UsernameEndpoint {
 
 /// Match HTTP resource paths at segment boundaries and prefer the longest
 /// matching path. Bare DNS names are for non-HTTP protocols only.
-fn resource_match(entry: &str, endpoint: &str) -> Option<usize> {
+pub(crate) fn resource_match(entry: &str, endpoint: &str) -> Option<usize> {
     if endpoint.starts_with("https://") {
         let target = https(endpoint.split('#').next()?, false)?;
         let resource = https(entry, true)?;

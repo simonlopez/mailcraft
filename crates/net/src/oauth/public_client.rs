@@ -10,7 +10,9 @@ use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+mod sasl;
 mod saved;
+pub(crate) use sasl::bearer_refused;
 pub use saved::SavedGrant;
 
 /// A code accepted for this issuer and registration, consumed on exchange.
