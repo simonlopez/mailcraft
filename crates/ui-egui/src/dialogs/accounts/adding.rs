@@ -311,6 +311,11 @@ fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
     }
     ui.add_space(4.0);
     about(ui, t, &tf!("Possible JMAP server: {url}", url = url));
+    if let Some(Some((Some(_), source))) = s.discovered.get(email)
+        && source.contains("JMAP")
+    {
+        about(ui, t, source);
+    }
     about(ui, t, tl!("Only use this server if you trust it with your password."));
     if ui.add_enabled(!f.check.running(s), egui::Button::new(tl!("Use this JMAP server"))).clicked() {
         f.jmap_url = url.clone();
@@ -504,7 +509,9 @@ fn found_note(ui: &mut Ui, f: &AccountForm, s: &Session, t: &Tokens) {
             ui.add_space(4.0);
             let domain = email.rsplit_once('@').map_or(email.as_str(), |(_, d)| d);
             about(ui, t, &tf!("Found the server settings for {domain}.", domain = domain));
-            about(ui, t, source);
+            if source.contains("PACC") || source.contains("JMAP") {
+                about(ui, t, source);
+            }
         }
         (_, Some(None)) => {
             ui.add_space(4.0);
