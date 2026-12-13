@@ -169,11 +169,12 @@ mod tests {
             }
         }
         // A message being written; a signature's HTML code; a file, an attachment and a part of
-        // a message shown to be read; a test of word selection.
-        const OWN: [(&str, &str); 6] = [
+        // a message shown to be read; read-only Sieve source; a test of word selection.
+        const OWN: [(&str, &str); 7] = [
             ("rich_edit.rs", "TextEdit::multiline(&mut text)"),
             ("signatures.rs", "TextEdit::multiline(code)"),
             ("other.rs", "TextEdit::multiline(&mut shown)"),
+            ("server_rules.rs", "TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace)"),
             ("attachments.rs", "TextEdit::multiline(&mut text)"),
             ("body.rs", "TextEdit::multiline(&mut text)"),
             ("word_select.rs", "TextEdit::multiline(text)"),
