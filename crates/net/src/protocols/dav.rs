@@ -119,7 +119,7 @@ pub struct Dav {
     /// Set while the account's server is being looked for: who may have the password then.
     /// Only for Password auth.
     guard: std::sync::Mutex<Option<guard::Guard>>,
-    /// For an automatic JMAP DAV alternative: the already approved HTTPS origin.
+    /// For automatic PACC DAV: the already approved HTTPS origin.
     origin: Option<String>,
 }
 
@@ -145,7 +145,7 @@ impl Dav {
         }
     }
 
-    /// Scope a DAV session to the authenticated JMAP origin. All DAV methods,
+    /// Scope a DAV session to the approved HTTPS origin. All DAV methods,
     /// returned hrefs and authenticated redirects must stay within that origin.
     pub(crate) fn with_origin(mut self, origin: String) -> Dav {
         self.origin = Some(origin);
@@ -233,7 +233,7 @@ impl Dav {
         if let Some(origin) = &self.origin
             && !Url::parse(&req.url).is_ok_and(|u| u.https && &u.origin() == origin)
         {
-            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved JMAP origin".into()));
+            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved origin".into()));
         }
         match &self.auth {
             Auth::Bearer(b) => match b.for_url(&req.url) {
@@ -330,6 +330,10 @@ impl Dav {
 
     /// The home of the user's calendars or address books, found from the account's domain.
     pub fn discover(&self, kind: Kind, email: &str, imap_host: &str) -> Result<Option<String>> {
+        if let Some(origin) = &self.origin {
+            // A missing service can only be looked for on the already approved origin.
+            return self.home_from(kind, &format!("{origin}{}", kind.well_known()));
+        }
         let domain = email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()).unwrap_or_default();
         let srv = if domain.is_empty() {
             None

@@ -94,6 +94,30 @@ fn pacc_mail_policy_follows_only_selected_unchanged_endpoints() {
 }
 
 #[test]
+fn pacc_dav_policy_is_saved_only_for_the_discovered_addresses() {
+    let mut s = Session::blank();
+    let email = "alice@example.org";
+    let mut found = mailcraft_model::AccountConfig::guess(email);
+    let dav = mailcraft_model::DavSettings {
+        caldav: "https://imap.example.org/dav/cal/".into(),
+        carddav: "https://imap.example.org/dav/card/".into(),
+        username: None,
+    };
+    found.dav = Some(dav.clone());
+    found.pacc_dav_tls13 = Some(dav.clone());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
+    let args = json!({"email": email, "password": "pw", "caldav": dav.caldav, "carddav": dav.carddav});
+    let id = s.run("account.add", &args).unwrap()["account"].as_str().unwrap().to_string();
+    assert_eq!(s.account(&id).unwrap().config.pacc_dav_tls13.as_ref(), Some(&dav));
+
+    let mut manual = Session::blank();
+    manual.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found)), source: "PACC".into() });
+    let args = json!({"email": email, "password": "pw", "caldav": "https://manual.example.org/cal/"});
+    let id = manual.run("account.add", &args).unwrap()["account"].as_str().unwrap().to_string();
+    assert!(manual.account(&id).unwrap().config.pacc_dav_tls13.is_none());
+}
+
+#[test]
 fn oauth_accounts_sign_in_through_the_browser() {
     let store = temp("oauth");
     let mut s = Session::open(Some(store.clone()), mailcraft_model::dates::Clock::new(NOW, 0));

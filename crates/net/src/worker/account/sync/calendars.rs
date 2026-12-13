@@ -182,7 +182,19 @@ impl Worker {
             Some(u) => (u.clone(), self.creds.as_ref().and_then(|c| c.get_secret(&self.acc, DAV_SECRET)).unwrap_or_default()),
             None => (self.acc.login_name().to_string(), Auth::held(&self.auth).secret.clone()),
         };
-        Ok(crate::dav::Dav::new(&user, &password).with_digest(self.dav_digest.take()))
+        let mut dav = crate::dav::Dav::new(&user, &password).with_digest(self.dav_digest.take());
+        if let Some(origin) = pacc_mail_dav_origin(&self.acc)? {
+            dav = dav.with_origin(origin);
+        } else if self.acc.oauth.is_none()
+            && let (Some(endpoint), Some(fallback)) = (self.acc.jmap.as_deref(), self.acc.jmap_dav_fallback.as_ref())
+        {
+            // Auxiliary DAV operations must obey the same origin and TLS policy.
+            let pim: mailcraft_model::pim::Pim = self.store.load_account_doc(&self.acc.id, mailcraft_model::pim::PIM_DOC).unwrap_or_default();
+            if let Some((origin, _)) = scoped_dav_fallback(endpoint, fallback, &given, &pim, (false, false)) {
+                dav = dav.with_origin(origin);
+            }
+        }
+        Ok(dav)
     }
 
     /// One sync with the CalDAV and CardDAV server: the addresses given by hand (issue #7), or
@@ -389,6 +401,26 @@ impl Worker {
     }
 }
 
+/// Keep the automatic DAV addresses on the selected mail server's HTTPS origin.
+fn pacc_mail_dav_origin(account: &AccountConfig) -> Result<Option<String>> {
+    let Some(settings) = account.pacc_dav_tls13.as_ref().filter(|s| account.dav.as_ref() == Some(*s)) else { return Ok(None) };
+    let mail = account.pop.as_ref().unwrap_or(&account.imap);
+    let refused = || NetError::Refused("automatic DAV addresses no longer match the selected mail server".into());
+    let mut origin = None;
+    for address in [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()) {
+        let url = crate::http::Url::parse(address)?;
+        if !url.https || url.port != 443 || !url.host.eq_ignore_ascii_case(&mail.host) || mail.host.is_empty() || settings.username.is_some() {
+            return Err(refused());
+        }
+        let here = url.origin();
+        if origin.as_ref().is_some_and(|o| o != &here) {
+            return Err(refused());
+        }
+        origin = Some(here);
+    }
+    Ok(origin)
+}
+
 /// Prefer an authenticated JMAP service only if doing so cannot displace an existing
 /// DAV configuration, cached remote collection or pending DAV work.
 fn jmap_first(capable: (bool, bool), given: &mailcraft_model::DavSettings, pim: &mailcraft_model::pim::Pim) -> (bool, bool) {
@@ -449,6 +481,24 @@ fn waiting_for_engine(taken_in: u64, sent: (u64, Option<Instant>), now: Instant)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacc_mail_dav_policy_is_bound_to_the_selected_host_and_addresses() {
+        let mut account = AccountConfig::guess("alice@example.org");
+        account.imap.host = "mail.example.org".into();
+        let settings = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/dav/cal/".into(),
+            carddav: "https://mail.example.org/dav/card/".into(),
+            username: None,
+        };
+        account.dav = Some(settings.clone());
+        account.pacc_dav_tls13 = Some(settings);
+        assert_eq!(pacc_mail_dav_origin(&account).unwrap().as_deref(), Some("https://mail.example.org"));
+        account.imap.host = "manual.example.org".into();
+        assert!(pacc_mail_dav_origin(&account).is_err());
+        account.pacc_dav_tls13 = None;
+        assert!(pacc_mail_dav_origin(&account).unwrap().is_none());
+    }
 
     #[test]
     fn jmap_first_respects_independent_capabilities_and_dav_overrides() {

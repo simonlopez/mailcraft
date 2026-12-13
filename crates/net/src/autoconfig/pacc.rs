@@ -189,7 +189,9 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
         |address: &Option<String>| address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == mail_host)).cloned().unwrap_or_default();
     let (caldav, carddav) = (own_url(&settings.caldav), own_url(&settings.carddav));
     if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
-        c.dav = Some(DavSettings { caldav, carddav, username: None });
+        let dav = DavSettings { caldav, carddav, username: None };
+        c.pacc_dav_tls13 = Some(dav.clone());
+        c.dav = Some(dav);
     }
     // Keep the DAV alternatives for JMAP separate from traditional mail setup.
     // The JMAP wizard approves the final Session origin, not arbitrary DAV hosts.
@@ -252,6 +254,7 @@ mod tests {
         assert_eq!(found.config.pop, Some(ServerConfig { host: "mail.example.org".into(), port: 995, security: Security::Tls }));
         assert_eq!(found.config.pacc_mail_tls13.len(), 3);
         let dav = found.config.dav.unwrap();
+        assert_eq!(found.config.pacc_dav_tls13.as_ref(), Some(&dav));
         assert_eq!(dav.caldav, "https://mail.example.org/dav/cal/");
         assert_eq!(dav.carddav, "https://mail.example.org/dav/card/");
         assert!(found.config.jmap.is_none(), "JMAP still needs a probe");

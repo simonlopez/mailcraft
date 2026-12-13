@@ -379,6 +379,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
             (!caldav.is_empty() || !carddav.is_empty()).then_some(mailcraft_model::DavSettings { caldav, carddav, username: None })
         },
         jmap_dav_fallback,
+        pacc_dav_tls13: if plain { None } else { discovered.and_then(|c| c.pacc_dav_tls13.clone()) },
         user_agent,
         root_folder,
         trusted_certificates: Vec::new(),
@@ -404,6 +405,9 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     // The outgoing server's own sign-in (IMAP or POP with SMTP).
     let mut config = config;
     config.retain_pacc_mail_tls13();
+    if config.pacc_dav_tls13 != config.dav {
+        config.pacc_dav_tls13 = None;
+    }
     sign_in_methods(v, &mut config)?;
     let smtp_password = smtp_sign_in(v, &mut config, true)?;
     // `pst`: an existing data file whose mail comes into the account first. Checked before the

@@ -646,6 +646,9 @@ impl Session {
 
     pub fn update_account(&mut self, mut config: AccountConfig, password: Option<String>) -> CmdResult {
         config.migrate_signature();
+        if config.pacc_dav_tls13 != config.dav {
+            config.pacc_dav_tls13 = None;
+        }
         if let Some(why) = self.org_refuses_servers(&config) {
             return Err(CmdError::Params(why.into()));
         }
