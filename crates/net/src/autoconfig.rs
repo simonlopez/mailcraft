@@ -634,9 +634,7 @@ mod jmap_discovery_tests {
         assert!(probe(vec![auth("Bearer realm=\"Basic\"")]).is_none());
         assert!(probe(vec![auth("Bearer realm=\"mail\""), auth("Basic realm=\"mail\"")]).is_some());
         assert!(probe(vec![auth("Bearer realm=\"mail\", bAsIc realm=\"mail\"")]).is_some());
-        assert!(
-            probe_jmap(start, "JMAP PACC", true, &mut |_| Some(redirect("https://mail.example.org:8443/session"))).is_none()
-        );
+        assert!(probe_jmap(start, "JMAP PACC", true, &mut |_| Some(redirect("https://mail.example.org:8443/session"))).is_none());
     }
 
     fn pacc_record(body: &[u8]) -> Record {
