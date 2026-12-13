@@ -91,9 +91,9 @@ fn tokens(response: &Response, scope: &str) -> Result<Tokens> {
         return Err(NetError::Protocol(format!("OAuth token service unavailable (HTTP {})", response.status)));
     }
     if response.status != 200 {
-        let temporarily_unavailable = serde_json::from_slice::<Value>(&response.body).ok().is_some_and(|doc| {
-            doc.get("error").and_then(Value::as_str).is_some_and(|e| matches!(e, "server_error" | "temporarily_unavailable"))
-        });
+        let temporarily_unavailable = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .is_some_and(|doc| doc.get("error").and_then(Value::as_str).is_some_and(|e| matches!(e, "server_error" | "temporarily_unavailable")));
         if temporarily_unavailable {
             return Err(NetError::Protocol("OAuth token service temporarily unavailable".into()));
         }
@@ -310,17 +310,20 @@ mod tests {
         };
         let mut stored = String::new();
         let t = grant
-            .exchange_with(|req| {
-                assert_eq!(req.url, "https://auth.example.org/token");
-                assert_eq!(req.method, "POST");
-                let body = String::from_utf8_lossy(&req.body);
-                assert!(body.contains("code_verifier=verifier") && body.contains("client_id=client"));
-                assert!(!body.contains("client_secret"));
-                Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
-            }, |refresh| {
-                stored = refresh.into();
-                Ok(())
-            })
+            .exchange_with(
+                |req| {
+                    assert_eq!(req.url, "https://auth.example.org/token");
+                    assert_eq!(req.method, "POST");
+                    let body = String::from_utf8_lossy(&req.body);
+                    assert!(body.contains("code_verifier=verifier") && body.contains("client_id=client"));
+                    assert!(!body.contains("client_secret"));
+                    Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
+                },
+                |refresh| {
+                    stored = refresh.into();
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(stored, "refresh");
         assert_eq!(t.tokens().access, "access");
@@ -332,9 +335,13 @@ mod tests {
             token_url: "https://auth.example.org/token".into(),
             client_id: "client".into(),
             scope: "mail".into(),
-            tokens: tokens(&response(json!({
-                "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
-            })), "mail").unwrap(),
+            tokens: tokens(
+                &response(json!({
+                    "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
+                })),
+                "mail",
+            )
+            .unwrap(),
         }
     }
 
@@ -361,17 +368,24 @@ mod tests {
         assert_eq!(grant.tokens().refresh.as_deref(), Some("old-refresh"));
 
         let mut saved = None;
-        grant.refresh_with(send, |refresh| {
-            saved = Some(refresh.to_string());
-            Ok(())
-        }).unwrap();
+        grant
+            .refresh_with(send, |refresh| {
+                saved = Some(refresh.to_string());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(saved.as_deref(), Some("new-refresh"));
         assert_eq!(grant.tokens().access, "new-access");
         assert_eq!(grant.tokens().refresh.as_deref(), Some("new-refresh"));
-        grant.refresh_with(|req| {
-            assert!(String::from_utf8_lossy(&req.body).contains("refresh_token=new-refresh"));
-            Ok(rotated("newer-refresh"))
-        }, |_| Ok(())).unwrap();
+        grant
+            .refresh_with(
+                |req| {
+                    assert!(String::from_utf8_lossy(&req.body).contains("refresh_token=new-refresh"));
+                    Ok(rotated("newer-refresh"))
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
         assert_eq!(grant.tokens().refresh.as_deref(), Some("newer-refresh"));
     }
 
@@ -379,10 +393,17 @@ mod tests {
     fn non_rotating_refresh_never_reaches_secret_store() {
         let mut grant = renewable();
         let mut persisted = false;
-        assert!(grant.refresh_with(|_| Ok(rotated("old-refresh")), |_| {
-            persisted = true;
-            Ok(())
-        }).is_err());
+        assert!(
+            grant
+                .refresh_with(
+                    |_| Ok(rotated("old-refresh")),
+                    |_| {
+                        persisted = true;
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
         assert!(!persisted);
         assert_eq!(grant.tokens().access, "old-access");
     }
