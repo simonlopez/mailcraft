@@ -10,9 +10,12 @@ fn public_grant_secret_is_separate_and_account_scoped() {
     let store = MemoryCredentials::default();
     let a = AccountConfig { id: "a1".into(), ..Default::default() };
     let b = AccountConfig { id: "a2".into(), ..Default::default() };
-    let saved = SavedGrant::decode(r#"{"version":1,"issuer":"https://auth.example.org","token_url":"https://auth.example.org/token",
+    let saved = SavedGrant::decode(
+        r#"{"version":1,"issuer":"https://auth.example.org","token_url":"https://auth.example.org/token",
         "identity_url":"https://mail.example.org/jmap","client_id":"client","scope":"mail","resources":["https://mail.example.org/jmap"],
-        "username":"alice@example.org","refresh":"refresh-secret"}"#).unwrap();
+        "username":"alice@example.org","refresh":"refresh-secret"}"#,
+    )
+    .unwrap();
     store.set(&a, "ordinary-password").unwrap();
     store.save_public_grant(&a, &saved).unwrap();
     assert_eq!(store.get(&a).as_deref(), Some("ordinary-password"));

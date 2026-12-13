@@ -61,10 +61,7 @@ mod tests {
     #[test]
     fn oauthbearer_gs2_and_bearer_syntax() {
         let ir = initial_response("a,b=c", "abc+/==", "mail.example.org", 993).unwrap();
-        assert_eq!(
-            crate::ews::unb64(&ir).unwrap(),
-            b"n,a=a=2Cb=3Dc,\x01host=mail.example.org\x01port=993\x01auth=Bearer abc+/==\x01\x01"
-        );
+        assert_eq!(crate::ews::unb64(&ir).unwrap(), b"n,a=a=2Cb=3Dc,\x01host=mail.example.org\x01port=993\x01auth=Bearer abc+/==\x01\x01");
         for token in ["", "=", "a=b", "a b", "a\x01host=evil", "a\r\n"] {
             assert!(initial_response("alice", token, "mail.example.org", 993).is_err());
         }

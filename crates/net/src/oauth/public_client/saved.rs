@@ -91,14 +91,7 @@ impl SavedGrant {
         Ok(grant)
     }
 
-    fn restore(
-        self,
-        metadata: &Metadata,
-        identity: &UsernameEndpoint,
-        endpoints: &[&str],
-        scopes: &[&str],
-        username: &str,
-    ) -> Result<Grant> {
+    fn restore(self, metadata: &Metadata, identity: &UsernameEndpoint, endpoints: &[&str], scopes: &[&str], username: &str) -> Result<Grant> {
         let mut endpoints = endpoints.to_vec();
         endpoints.push(identity.address());
         let resources = metadata.resource_indicators(&endpoints)?;
@@ -152,9 +145,7 @@ mod tests {
     fn stored_grant_revalidates_exact_binding_before_refresh() {
         let metadata = Metadata::test_metadata();
         let identity = UsernameEndpoint::test_endpoint();
-        let restore = |saved: SavedGrant, endpoints: &[&str], username: &str| {
-            saved.restore(&metadata, &identity, endpoints, &[MAIL], username)
-        };
+        let restore = |saved: SavedGrant, endpoints: &[&str], username: &str| saved.restore(&metadata, &identity, endpoints, &[MAIL], username);
         let endpoints = ["https://mail.example.org/jmap/session"];
         let secret = stored().encode().unwrap();
         let grant = restore(SavedGrant::decode(&secret).unwrap(), &endpoints, "Alice@example.org").unwrap();
