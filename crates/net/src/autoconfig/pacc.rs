@@ -156,6 +156,11 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
         return Some(found);
     }
     let c = &mut found.config;
+    // The same Session can have been found through SRV or well-known first.
+    // Once the verified PACC document names it too, require TLS 1.3 before sign-in.
+    if c.jmap.is_some() && c.jmap == settings.jmap {
+        c.jmap_tls13 = true;
+    }
     if let Some(submit) = &settings.submit {
         if let Some(imap) = &settings.imap {
             if &c.smtp != submit {
@@ -188,7 +193,14 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
     let own_url =
         |address: &Option<String>| address.as_ref().filter(|a| http::Url::parse(a).is_ok_and(|u| u.host == mail_host)).cloned().unwrap_or_default();
     let (caldav, carddav) = (own_url(&settings.caldav), own_url(&settings.carddav));
-    if (!caldav.is_empty() || !carddav.is_empty()) && c.dav.is_none() {
+    // Stalwart also advertises its DAV paths in Mozilla autoconfig, without the
+    // final slash. Promote those same endpoints to the verified PACC policy,
+    // but do not replace unrelated legacy DAV addresses or a separate login.
+    let matches = |old: &str, new: &str| old.is_empty() || (!new.is_empty() && old.trim_end_matches('/') == new.trim_end_matches('/'));
+    let compatible = c.dav.as_ref().is_none_or(|old| {
+        old.username.is_none() && matches(&old.caldav, &caldav) && matches(&old.carddav, &carddav)
+    });
+    if (!caldav.is_empty() || !carddav.is_empty()) && compatible {
         let dav = DavSettings { caldav, carddav, username: None };
         c.pacc_dav_tls13 = Some(dav.clone());
         c.dav = Some(dav);
@@ -292,6 +304,32 @@ mod tests {
         let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
         let merged = merge("alice@example.org", Some(original.clone()), &settings, true).unwrap();
         assert_eq!(merged.config, original.config, "do not combine POP with a different provider's submission server");
+    }
+
+    #[test]
+    fn verified_pacc_strengthens_matching_legacy_endpoints() {
+        let settings = parse(&digest(FULL), FULL).unwrap();
+        let email = "alice@example.org";
+        let mut config = AccountConfig::guess(email);
+        config.jmap = Some("https://mail.example.org/jmap/session".into());
+        config.dav = Some(DavSettings {
+            caldav: "https://mail.example.org/dav/cal".into(),
+            carddav: "https://mail.example.org/dav/card".into(),
+            username: None,
+        });
+        let original = Found { config, source: "provider autoconfig; JMAP DNS".into() };
+        let merged = merge(email, Some(original.clone()), &settings, true).unwrap().config;
+        assert!(merged.jmap_tls13);
+        assert_eq!(merged.pacc_dav_tls13, merged.dav);
+        assert_eq!(merged.dav.unwrap().caldav, "https://mail.example.org/dav/cal/");
+
+        let mut other = original;
+        other.config.jmap = Some("https://other.example.org/session".into());
+        other.config.dav.as_mut().unwrap().caldav = "https://other.example.org/cal/".into();
+        let merged = merge(email, Some(other.clone()), &settings, true).unwrap().config;
+        assert!(!merged.jmap_tls13);
+        assert!(merged.pacc_dav_tls13.is_none());
+        assert_eq!(merged.dav, other.config.dav);
     }
 
     #[test]
