@@ -99,3 +99,46 @@ fn a_portable_copy_keeps_a_password_on_this_computer_when_asked() {
     assert!(matches!(s.take_jobs().as_slice(), [Job::Start { .. }]));
     assert!(s.remembered.is_empty());
 }
+
+
+#[test]
+fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
+    let mut s = sample_session("public-client-add");
+    s.oauth_available = vec!["public-client".into()];
+    let email = "alice@example.org";
+    let approval = "PACC OAuth: issuer https://auth.example.org";
+    let dav = mailcraft_model::DavSettings {
+        caldav: "https://mail.example.org/cal/".into(),
+        carddav: "https://mail.example.org/card/".into(),
+        username: None,
+    };
+    let candidate = AccountConfig {
+        email: email.into(),
+        username: email.into(),
+        oauth: Some("public-client".into()),
+        jmap: Some("https://mail.example.org/jmap/session".into()),
+        jmap_tls13: true,
+        dav: Some(dav.clone()),
+        pacc_dav_tls13: Some(dav),
+        ..Default::default()
+    };
+    s.discovered.insert(email.into(), Some((Some(candidate), approval.into())));
+    assert!(s.run("account.add", &json!({"email": email, "password": "do-not-send"})).is_err());
+    assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": "old"})).is_err());
+    let params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false});
+    let id = s.run("account.addPublic", &params).unwrap()["account"].as_str().unwrap().to_string();
+    let config = &s.account(&id).unwrap().config;
+    assert_eq!(config.oauth_user.as_deref(), Some(email));
+    assert!(config.jmap_tls13);
+    assert_eq!(config.dav.as_ref(), config.pacc_dav_tls13.as_ref());
+    assert!(config.dav.as_ref().unwrap().carddav.is_empty());
+    assert!(
+        s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, approval: text, .. } if account.id == id && text == approval))
+    );
+
+    s.apply(Event::SignedIn { account: id.clone(), user: Some("wrong@example.org".into()) });
+    assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { .. })));
+    s.apply(Event::SignedIn { account: id.clone(), user: Some(email.into()) });
+    assert_eq!(s.account(&id).unwrap().config.oauth_user.as_deref(), Some(email));
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { account, .. } if account.id == id)));
+}

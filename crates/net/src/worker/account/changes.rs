@@ -210,6 +210,7 @@ impl Worker {
             | Job::StopSearch => {}
             Job::Start { .. }
             | Job::StartPublic { .. }
+            | Job::SignInPublic { .. }
             | Job::SmtpPassword { .. }
             | Job::DavPassword { .. }
             | Job::Remember { .. }

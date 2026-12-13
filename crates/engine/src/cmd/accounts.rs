@@ -24,6 +24,9 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("account.add", "Add account", "File › Accounts", add_account)
             .params(r#"{"email": string, "password"?: string, "oauth"?: "google"|"microsoft", "deferSignIn"?: bool, "local"?: bool, "name"?: string, "username"?: string, "imapHost"?: string, "imapPort"?: number, "imapSecurity"?: "tls"|"starttls"|"none", "smtpHost"?: string, "smtpPort"?: number, "smtpSecurity"?: …, "smtpUsername"?: string and "smtpPassword"?: string (the outgoing server's own sign-in, when it isn't the incoming server's), "signIn"?: "automatic"|"password"|"ntlm" (how the incoming server is signed in to), "smtpSignIn"?: "automatic"|"password"|"ntlm"|"none" (the outgoing server's; "none": it takes mail without a sign-in), "jmap"?: string (a JMAP session URL, instead of IMAP and SMTP), "pop"?: true (POP3 instead of IMAP: popHost, popPort, popSecurity, "popDelete"?: bool to remove mail from the server once downloaded, else a copy stays: "popKeepDays"?: number (removed that many days after downloading; 14 when not given, 0 for never), "popDeleteWithTrash"?: bool (removed once deleted here for good)), "pst"?: string (an existing Outlook data file whose mail comes in first), "ews"?: string|true (on-premises Exchange: its EWS address or server name, or true to find it with Autodiscover; username DOMAIN\\user or an address), "graph"?: true|string (Exchange Online through Microsoft Graph; signs in with Microsoft), "dav"?: string (calendars and contacts only, with no mail server: its CalDAV and CardDAV server's address; signs in as username, or the address, with password), "caldav"?: string and "carddav"?: string (a mail account's calendar and contacts servers, as its provider's settings name them; else found from the address), "userAgent"?: string (with ews: the User-Agent its requests name instead of MailCraft's, for a server that lets in only clients it knows), "onlineOnly"?: bool (keep none of its mail on this computer; not for POP), "rootFolder"?: string (IMAP: the folder the server keeps the others in, such as INBOX), "trustedCertificates"?: [string] (fingerprints of servers' own certificates the user trusted as the settings were checked)}"#)
             .asks(),
+        CommandSpec::new("account.addPublic", "Authorize discovered OAuth account", "File › Accounts", add_public_account)
+            .params(r#"{"email": string, "approval": string, "username": string, "calendars"?: bool, "contacts"?: bool}"#)
+            .asks(),
         CommandSpec::new("account.exportPst", "Export to Outlook data file", "File › Open & Export", |s, v| {
             let path = p::req_str(v, "path")?.to_string();
             let account = account_param(s, v)?;
@@ -255,6 +258,7 @@ pub(super) fn server(v: &Value, prefix: &str, guess: &ServerConfig) -> Result<Se
 }
 
 pub(super) fn add_account(s: &mut Session, v: &Value) -> CmdResult {
+    refuse_public_password_path(s, v)?;
     // The organisation's servers for the address, where none are named (issue #245).
     let with_org = s.with_org_servers(v);
     let v = &with_org;
@@ -272,6 +276,60 @@ pub(super) fn add_account(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"account": id}))
 }
 
+/// Do not let a discovered public-client candidate enter the legacy password
+/// check/add or provider OAuth path, including a direct command invocation.
+fn refuse_public_password_path(s: &Session, v: &Value) -> Result<(), CmdError> {
+    let candidate = p::str(v, "email").and_then(|email| s.discovered.get(&email.trim().to_ascii_lowercase()));
+    if p::str(v, "oauth") == Some("public-client")
+        || matches!(candidate, Some(Some((Some(c), _))) if c.oauth.as_deref() == Some("public-client"))
+    {
+        return Err(CmdError::Params("use the explicit public-client OAuth approval command for this account".into()));
+    }
+    Ok(())
+}
+
+fn add_public_account(s: &mut Session, v: &Value) -> CmdResult {
+    if s.jmap_only || !s.oauth_available.iter().any(|p| p == "public-client") {
+        return Err(CmdError::Params("public-client OAuth requires the desktop app".into()));
+    }
+    let email = p::req_str(v, "email")?.trim().to_ascii_lowercase();
+    let approval = p::req_str(v, "approval")?;
+    let username = p::req_str(v, "username")?.trim();
+    if username.is_empty() || username.len() >= 320 || !username.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CmdError::Params("enter the exact OAuth sign-in user name".into()));
+    }
+    let Some(Some((Some(candidate), source))) = s.discovered.get(&email) else {
+        return Err(CmdError::Params("discover and review the public-client OAuth services first".into()));
+    };
+    if candidate.oauth.as_deref() != Some("public-client") || source != approval || !source.starts_with("PACC OAuth: ") {
+        return Err(CmdError::Params("the OAuth discovery approval changed; review the candidate again".into()));
+    }
+    let mut config = candidate.clone();
+    config.name = p::str(v, "name").unwrap_or(&candidate.name).trim().to_string();
+    config.username = username.into();
+    config.oauth_user = Some(username.into());
+    config.online_only = p::bool(v, "onlineOnly").unwrap_or(false) && config.can_be_online_only();
+    // Optional services must be individually selected; no new endpoint is
+    // taken from the command parameters or inferred from the mail server.
+    if let Some(dav) = &mut config.dav {
+        if p::bool(v, "calendars") != Some(true) {
+            dav.caldav.clear();
+        }
+        if p::bool(v, "contacts") != Some(true) {
+            dav.carddav.clear();
+        }
+        if dav.caldav.is_empty() && dav.carddav.is_empty() {
+            config.dav = None;
+        }
+    }
+    config.pacc_dav_tls13.clone_from(&config.dav);
+    if !config.has_server() {
+        return Err(CmdError::Params("choose at least one discovered OAuth service".into()));
+    }
+    let id = s.add_public_account(config, approval.to_string())?;
+    Ok(json!({"account": id}))
+}
+
 /// The account `account.add` makes from its params (the organisation's servers already in), and
 /// what goes with it: what `account.check` checks before it's added.
 pub(super) struct NewAccount {
@@ -284,6 +342,7 @@ pub(super) struct NewAccount {
 }
 
 pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError> {
+    refuse_public_password_path(s, v)?;
     let email = p::req_str(v, "email")?;
     let guess = AccountConfig::guess(email);
     let local = p::bool(v, "local").unwrap_or(false);

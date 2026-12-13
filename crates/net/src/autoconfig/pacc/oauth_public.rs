@@ -447,6 +447,68 @@ impl Discovery {
         &self.identity
     }
 
+    /// Displayable, exact approval of the authorization server and resolved
+    /// identity endpoint. The worker compares it again before registration.
+    pub fn approval(&self) -> String {
+        format!(
+            "PACC OAuth: issuer {}; authorization {}; token {}; registration {}; identity {}; scopes {}; resources {}",
+            self.metadata.issuer,
+            self.metadata.authorization_endpoint,
+            self.metadata.token_endpoint,
+            self.metadata.registration_endpoint,
+            self.identity.address(),
+            self.metadata.scopes.join(", "),
+            self.metadata.protected_resources.as_deref().unwrap_or_default().join(", ")
+        )
+    }
+
+    /// Build a conservative candidate for the existing account discovery UI.
+    /// Prefer JMAP, then IMAP/submission, then POP/submission; only include
+    /// explicit DAV endpoints with their own advertised scope and resource.
+    /// No authenticated check, registration or credential is performed.
+    pub fn candidate(&self, email: &str) -> Result<crate::autoconfig::Found> {
+        use mailcraft_model::{AccountConfig, DavSettings, ServerConfig};
+
+        let mut config = AccountConfig::guess(email);
+        config.oauth = Some(crate::oauth::public_client::PROVIDER.into());
+        config.imap = ServerConfig::default();
+        config.smtp = ServerConfig::default();
+        config.pop = None;
+        config.jmap = None;
+        config.dav = None;
+        let mail = self.metadata.selected_scopes(&[MAIL]).is_ok();
+        if mail {
+            if let Some(url) = self.services.jmap.as_ref().filter(|url| self.metadata.permits_resource(&crate::jmap::session_url(url))) {
+                config.jmap = Some(url.clone());
+                config.jmap_tls13 = true;
+            } else if let Some(submit) = self.services.submit.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
+                if let Some(imap) = self.services.imap.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
+                    config.imap = imap.clone();
+                    config.smtp = submit.clone();
+                    config.pacc_mail_tls13 = vec![imap.clone(), submit.clone()];
+                } else if let Some(pop) = self.services.pop.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
+                    config.pop = Some(pop.clone());
+                    config.smtp = submit.clone();
+                    config.pacc_mail_tls13 = vec![pop.clone(), submit.clone()];
+                }
+            }
+        }
+        let service = |scope, address: &Option<String>| {
+            address.as_ref().filter(|url| self.metadata.selected_scopes(&[scope]).is_ok() && self.metadata.permits_resource(url)).cloned()
+        };
+        let dav = DavSettings {
+            caldav: service(CALENDARS, &self.services.caldav).unwrap_or_default(),
+            carddav: service(CONTACTS, &self.services.carddav).unwrap_or_default(),
+            username: None,
+        };
+        if !dav.caldav.is_empty() || !dav.carddav.is_empty() {
+            config.dav = Some(dav.clone());
+            config.pacc_dav_tls13 = Some(dav);
+        }
+        self.selection(&config)?;
+        Ok(crate::autoconfig::Found { config, source: self.approval() })
+    }
+
     /// Check the exact selected service addresses against fresh discovery.
     /// No replacement service, fallback or same-origin path substitution is
     /// accepted, even when the issuer lists a broader protected resource.
@@ -568,6 +630,11 @@ mod tests {
             jmap_tls13: true,
             ..Default::default()
         };
+        let candidate = discovered.candidate("alice@example.org").unwrap();
+        assert_eq!(candidate.config.oauth.as_deref(), Some("public-client"));
+        assert_eq!(candidate.config.jmap, account.jmap);
+        assert!(candidate.source.contains(issuer));
+        assert!(candidate.source.contains("identity https://mail.example.org/jmap"));
         let selected = discovered.selection(&account).unwrap();
         assert_eq!(selected.endpoints, ["https://mail.example.org/jmap/session"]);
         assert_eq!(selected.scopes, [MAIL]);

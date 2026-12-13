@@ -449,6 +449,15 @@ impl Session {
         // when the mailbox won't open under that, and named when it still won't.
         let user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty() && u.len() < 320);
         if let Some(a) = self.account_mut(account) {
+            // Native public-client grants bind the exact verified user,
+            // including when it equals the email. Do not elide or normalize it.
+            if a.config.oauth.as_deref() == Some("public-client") {
+                if user.is_some() && user == a.config.oauth_user {
+                    let config = a.config.clone();
+                    self.jobs.push(Job::Start { account: config, password: None });
+                }
+                return;
+            }
             let other = user.filter(|u| !u.eq_ignore_ascii_case(&a.config.email));
             let changed = a.config.oauth_user != other;
             a.config.oauth_user = other.clone();

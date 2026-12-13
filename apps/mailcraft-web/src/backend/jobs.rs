@@ -172,6 +172,7 @@ pub(super) async fn job(sh: &Rcs, id: &str, j: Job) {
         ),
         Job::Start { .. }
         | Job::StartPublic { .. }
+        | Job::SignInPublic { .. }
         | Job::SmtpPassword { .. }
         | Job::DavPassword { .. }
         | Job::Remember { .. }

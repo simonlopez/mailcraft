@@ -5,7 +5,7 @@
 use super::*;
 use crate::autoconfig::oauth_public::{Discovery, MAIL};
 use crate::dav::{Dav, Kind};
-use crate::oauth::public_client::{Grant, PROVIDER, SharedGrant};
+use crate::oauth::public_client::{self, AuthorizationCode, Grant, PROVIDER, SharedGrant};
 use mailcraft_model::SignInMethod;
 
 pub(super) fn is_public(account: &AccountConfig) -> bool {
@@ -24,6 +24,8 @@ pub(super) struct PublicAccount {
 
 enum PublicState {
     Pending(mailcraft_model::DiscoverRules),
+    Authorizing,
+    Failed,
     Active(SharedGrant),
     Retired,
 }
@@ -89,6 +91,54 @@ impl PublicAccount {
         Self { account: account.clone(), state: Mutex::new(PublicState::Pending(rules)) }
     }
 
+    fn authorizing(account: &AccountConfig) -> Self {
+        Self { account: account.clone(), state: Mutex::new(PublicState::Authorizing) }
+    }
+
+    fn still_authorizing(&self) -> bool {
+        self.state.lock().is_ok_and(|state| matches!(*state, PublicState::Authorizing))
+    }
+
+    fn cancel_authorization(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && matches!(*state, PublicState::Authorizing | PublicState::Failed)
+        {
+            *state = PublicState::Retired;
+        }
+    }
+
+    fn authorization_failed(&self) -> bool {
+        self.state.lock().is_ok_and(|state| matches!(*state, PublicState::Authorizing | PublicState::Failed))
+    }
+
+    /// The browser wait never owns this mutex. Removal or replacement may
+    /// retire the attempt before the code returns, in which case no exchange
+    /// or credential write takes place. Persist and publish under one lock.
+    fn finish_authorization(&self, code: AuthorizationCode, creds: &dyn Credentials) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| missing())?;
+        if !matches!(*state, PublicState::Authorizing) {
+            return Err(missing());
+        }
+        *state = PublicState::Retired;
+        let result = code
+            .exchange_for_account(&self.account, |saved| creds.save_public_grant(&self.account, saved))
+            .and_then(|grant| {
+                Self::validate(&self.account, &grant, creds)?;
+                Ok(grant)
+            });
+        match result {
+            Ok(grant) => {
+                *state = PublicState::Active(SharedGrant::new(grant));
+                Ok(())
+            }
+            Err(error) => {
+                creds.delete_public_grant(&self.account);
+                *state = PublicState::Failed;
+                Err(error)
+            }
+        }
+    }
+
     fn update_rules(&self, rules: &mailcraft_model::DiscoverRules) {
         if let Ok(mut state) = self.state.lock()
             && let PublicState::Pending(current) = &mut *state
@@ -146,6 +196,75 @@ impl PublicAccount {
 }
 
 impl Pool {
+    pub(super) fn cancel_public_authorizations(&self) {
+        for owner in self.public_grants.values() {
+            owner.cancel_authorization();
+        }
+    }
+
+    /// Start a browser flow only for an explicitly approved configuration.
+    /// The approval text is an exact metadata snapshot, not an arbitrary URL.
+    pub(super) fn sign_in_public(&mut self, account: AccountConfig, rules: mailcraft_model::DiscoverRules, approval: String) {
+        let fail = |sink: &Sink, id: String, error: String| sink.emit(Event::Status { account: id, status: SyncStatus::NeedsPassword { error } });
+        if self.offline || !is_public(&account) || account.id.is_empty() || account.oauth_user.is_none() {
+            return fail(&self.sink, account.id, "public-client authorization requires an approved online account".into());
+        }
+        self.forget_public_authorization(&account);
+        self.configs.insert(account.id.clone(), account.clone());
+        self.public_rules.insert(account.id.clone(), rules.clone());
+        let owner = Arc::new(PublicAccount::authorizing(&account));
+        self.public_grants.insert(account.id.clone(), owner.clone());
+        let (sink, creds, id) = (self.sink.clone(), self.creds.clone(), account.id.clone());
+        self.sink.emit(Event::Status { account: id.clone(), status: SyncStatus::Connecting });
+        let attempt = owner.clone();
+        let spawned = super::routing::threads::spawn("mail-public-sign-in", move || {
+            let result = (|| {
+                let discovery = Discovery::discover(&account.email, &rules)?;
+                if discovery.approval() != approval || !attempt.still_authorizing() {
+                    return Err(NetError::Refused("OAuth discovery changed; review and approve the services again".into()));
+                }
+                let selection = discovery.selection(&account)?;
+                let registration = discovery.metadata().register(&selection.scopes)?;
+                let endpoints: Vec<&str> = selection.endpoints.iter().map(String::as_str).collect();
+                let mut open = |url: &str| {
+                    if !attempt.still_authorizing() {
+                        return Err("authorization was cancelled".into());
+                    }
+                    sink.emit(Event::OpenUrl { url: url.into() });
+                    Ok(())
+                };
+                let code = public_client::authorize(
+                    discovery.metadata(),
+                    &registration,
+                    &endpoints,
+                    discovery.identity(),
+                    account.oauth_user.as_deref(),
+                    &account.email,
+                    &mut open,
+                    Duration::from_secs(5 * 60),
+                )?;
+                attempt.finish_authorization(code, creds.as_ref())
+            })();
+            match result {
+                Ok(()) if attempt.is_current(1) => sink.emit(Event::SignedIn { account: account.id, user: account.oauth_user }),
+                Ok(()) => {}
+                Err(e) if attempt.authorization_failed() => {
+                    attempt.retire();
+                    fail(&sink, account.id, e.to_string());
+                }
+                Err(e) => {
+                    // A retired attempt may have been removed or replaced.
+                    // Never write a credential or emit a stale success.
+                    log::debug!("public-client authorization ended: {e}");
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            owner.retire();
+            fail(&self.sink, id, format!("the sign-in couldn't begin: {e}"));
+        }
+    }
+
     /// Install a verified, already persisted grant for an explicitly approved
     /// native mail account. The caller must complete authorization or freshly
     /// revalidate and resume a saved grant first. The ordinary Start job then
@@ -438,6 +557,20 @@ mod tests {
         assert!(w.secret().is_err());
         assert!(w.connect().is_err());
         assert_eq!(creds.get(&account).as_deref(), Some("legacy-password"));
+    }
+
+    #[test]
+    fn public_worker_cancelled_browser_attempt_cannot_publish_grant() {
+        let account = account();
+        let owner = PublicAccount::authorizing(&account);
+        let creds = MemoryCredentials::default();
+        assert!(owner.still_authorizing());
+        assert!(owner.with(&creds, None, |_| -> Result<()> { panic!("grant published before authorization") }).is_err());
+        owner.cancel_authorization();
+        assert!(!owner.still_authorizing());
+        assert!(!owner.authorization_failed());
+        assert!(owner.with(&creds, None, |_| Ok(())).is_err());
+        assert!(creds.load_public_grant(&account).unwrap().is_none());
     }
 
     #[test]

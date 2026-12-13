@@ -35,6 +35,10 @@ pub struct AccountForm {
     pub pacc_approved: Vec<(String, mailcraft_engine::model::ServerConfig)>,
     /// Explicit approval of PACC DAV URLs on a traditional mail account.
     pub pacc_dav_approved: Vec<(String, String)>,
+    /// Optional public-client services, selected only for the current address.
+    pub public_for: Option<String>,
+    pub public_calendars: bool,
+    pub public_contacts: bool,
     /// Keep the other protocol's user name when switching to or from JMAP.
     pub other_username: String,
     /// EWS: the Exchange server's address or name (empty: Autodiscover finds it).

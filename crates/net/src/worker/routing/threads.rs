@@ -361,6 +361,14 @@ impl Pool {
     pub(super) fn discover(&self, email: String, rules: mailcraft_model::DiscoverRules) {
         let (sink, asked) = (self.sink.clone(), email.clone());
         let spawned = spawn("mail-discover", move || {
+            // Prefer a verified native public-client candidate, without
+            // probing it with a password or guessing additional services.
+            if let Ok(discovery) = crate::autoconfig::oauth_public::Discovery::discover(&email, &rules)
+                && let Ok(found) = discovery.candidate(&email)
+            {
+                sink.emit(Event::Discovered { email, config: Some(Box::new(found.config)), source: found.source });
+                return;
+            }
             let mut found = crate::autoconfig::discover_all(&email, &rules);
             if let Some(f) = &mut found {
                 probe_pacc_mail(f, probe_password);

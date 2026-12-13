@@ -34,6 +34,7 @@ pub struct AuthorizationCode {
     identity: UsernameEndpoint,
     expected_user: Option<String>,
     resources: Vec<String>,
+    account_binding: Option<String>,
 }
 
 /// A renewable grant bound to the exact client and token endpoint used for
@@ -136,6 +137,20 @@ impl AuthorizationCode {
         self.exchange_with(http::send_pacc_once, UsernameEndpoint::verify, persist)
     }
 
+    /// Persist the exact local approval in the initial exchange itself,
+    /// before the access token becomes available to the worker.
+    pub(crate) fn exchange_for_account(
+        mut self,
+        account: &mailcraft_model::AccountConfig,
+        persist: impl FnOnce(&SavedGrant) -> Result<()>,
+    ) -> Result<Grant> {
+        if self.expected_user.is_none() || self.expected_user != account.oauth_user {
+            return Err(NetError::Auth("OAuth account identity has not been approved".into()));
+        }
+        self.account_binding = Some(saved::account_binding(account)?);
+        self.exchange(persist)
+    }
+
     fn exchange_with(
         self,
         send: impl FnOnce(&Request) -> Result<Response>,
@@ -161,7 +176,7 @@ impl AuthorizationCode {
             tokens,
             identity: self.identity,
             resources: self.resources,
-            account_binding: None,
+            account_binding: self.account_binding,
         };
         let saved = SavedGrant::from_tokens(&grant, &grant.tokens)?;
         persist(&saved).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
@@ -368,6 +383,7 @@ pub fn authorize(
         identity: identity.clone(),
         expected_user: expected_user.map(str::to_string),
         resources,
+        account_binding: None,
     })
 }
 
@@ -413,6 +429,7 @@ mod tests {
             scope: "mail".into(),
             identity: UsernameEndpoint::test_endpoint(),
             expected_user: Some("Alice@example.org".into()),
+            account_binding: None,
             resources: vec!["https://mail.example.org/jmap".into()],
         };
         let mut stored = String::new();

@@ -40,6 +40,7 @@ impl Pool {
             Job::StopIndex { account } => self.indexer.stop(&account),
             Job::CheckUpdates => self.check_updates(),
             Job::SignIn { account } => self.sign_in(account),
+            Job::SignInPublic { account, rules, approval } => self.sign_in_public(account, rules, approval),
             Job::AllowDirectory { account } => self.allow_directory(account),
             Job::Discover { email, rules } => self.discover(email, rules),
             Job::CheckAccount { check, account, password, smtp_password } => self.check_account(check, account, password, smtp_password),
@@ -325,6 +326,7 @@ impl Pool {
     fn work_offline(&mut self, on: bool) {
         self.offline = on;
         if on {
+            self.cancel_public_authorizations();
             let ids: Vec<String> = self.workers.keys().cloned().collect();
             for id in ids {
                 self.stop(&id);

@@ -49,6 +49,9 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         said.anyway = false;
     }
     basics(ui, f, s, &said, acts);
+    if let Some((candidate, approval)) = public_candidate(f, s) {
+        return public_account(ui, f, s, t, acts, candidate, approval);
+    }
     offer_jmap(ui, f, s, t);
     // What looking the servers up found: only IMAP and POP have servers to look up.
     if f.kind.imap_or_pop() {
@@ -202,6 +205,11 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
         }
         // Look the settings up once the address is typed (when the box is left).
         let email = f.email.trim().to_ascii_lowercase();
+        if f.public_for.as_deref() != Some(email.as_str()) {
+            f.public_for = Some(email.clone());
+            f.public_calendars = false;
+            f.public_contacts = false;
+        }
         f.pacc_approved.retain(|(address, _)| address == &email);
         f.pacc_dav_approved.retain(|(address, _)| address == &email);
         if (r.lost_focus() || (f.advanced && !s.jmap_only))
@@ -262,13 +270,92 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
         // Live, which take no passwords from mail apps (when this copy can sign in there).
         let browser_only = f.kind == AccountKind::Graph
             || (f.kind.imap_or_pop() && mailcraft_engine::model::microsoft_consumer(&f.email) && s.oauth_available.iter().any(|p| p == "microsoft"));
-        if !browser_only {
+        if public_candidate(f, s).is_some() {
+            f.password.clear();
+        } else if !browser_only {
             ui.add_space(6.0);
             field_label(ui, "Password");
             widgets::password_field(ui, &mut f.password, "");
             checking::under(ui, &Tokens::of(ui), said, Field::Password);
         }
     }
+}
+
+/// A verified public-client discovery result has a separate, password-free
+/// setup path. The source is the exact nonsecret metadata approval snapshot.
+fn public_candidate<'a>(f: &AccountForm, s: &'a Session) -> Option<(&'a AccountConfig, &'a str)> {
+    let email = f.email.trim().to_ascii_lowercase();
+    let Some(Some((Some(candidate), approval))) = s.discovered.get(&email) else { return None };
+    (!s.jmap_only && candidate.oauth.as_deref() == Some("public-client") && approval.starts_with("PACC OAuth: "))
+        .then_some((candidate, approval.as_str()))
+}
+
+fn public_account(
+    ui: &mut Ui,
+    f: &mut AccountForm,
+    s: &Session,
+    t: &Tokens,
+    acts: &mut Vec<Action>,
+    candidate: &AccountConfig,
+    approval: &str,
+) -> bool {
+    ui.add_space(8.0);
+    about(ui, t, tl!("Your provider offers OAuth sign-in in your browser. No password is stored."));
+    about(ui, t, tl!("Review the authorization server and selected service addresses before continuing."));
+    about(ui, t, approval);
+    if let Some(url) = &candidate.jmap {
+        about(ui, t, &format!("JMAP: {url} (TLS 1.3)"));
+    } else if !candidate.is_local() {
+        let (name, server) = candidate.pop.as_ref().map_or(("IMAP", &candidate.imap), |pop| ("POP3", pop));
+        about(ui, t, &format!("{name}: {}:{} (TLS 1.3)", server.host, server.port));
+        about(ui, t, &format!("SMTP: {}:{} (TLS 1.3)", candidate.smtp.host, candidate.smtp.port));
+    }
+    if let Some(dav) = &candidate.dav {
+        if !dav.caldav.is_empty() {
+            widgets::checkbox_wrapped(ui, &mut f.public_calendars, tl!("Sync calendars and tasks"));
+            about(ui, t, &format!("CalDAV: {}", dav.caldav));
+        } else {
+            f.public_calendars = false;
+        }
+        if !dav.carddav.is_empty() {
+            widgets::checkbox_wrapped(ui, &mut f.public_contacts, tl!("Sync contacts"));
+            about(ui, t, &format!("CardDAV: {}", dav.carddav));
+        } else {
+            f.public_contacts = false;
+        }
+    } else {
+        f.public_calendars = false;
+        f.public_contacts = false;
+    }
+    ui.add_space(6.0);
+    field_label(ui, "User name");
+    ui.add_sized([ui.available_width(), crate::sizes::CONTROL_H], crate::widgets::line_edit(&mut f.username).hint_text(f.email.as_str()));
+    about(ui, t, tl!("The sign-in must return this exact user name."));
+    if candidate.can_be_online_only() {
+        let mut on = f.online_only.unwrap_or(s.portable);
+        online_only(ui, t, &mut on);
+        f.online_only = Some(on);
+    }
+    if let Some(e) = &f.error {
+        crate::dialogs::field_error(ui, t, e);
+    }
+    let username = if f.username.trim().is_empty() { f.email.trim() } else { f.username.trim() };
+    let ready = s.oauth_available.iter().any(|p| p == "public-client")
+        && (!candidate.is_local() || f.public_calendars || f.public_contacts)
+        && !username.is_empty()
+        && username.len() < 320
+        && username.bytes().all(|b| b.is_ascii_graphic());
+    let (ok, cancel) = buttons(ui, t, "Approve and sign in", ready);
+    if ok {
+        acts.push(Action::Submit(
+            "account.addPublic",
+            json!({
+                "email": f.email.trim(), "name": f.name.trim(), "username": username, "approval": approval,
+                "calendars": f.public_calendars, "contacts": f.public_contacts, "onlineOnly": f.online_only.unwrap_or(false)
+            }),
+        ));
+    }
+    !cancel
 }
 
 /// Update the independent JMAP candidate once per address, even when traditional server

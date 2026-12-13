@@ -167,6 +167,8 @@ pub enum Job {
     CheckAccount { check: u64, account: AccountConfig, password: Option<Secret>, smtp_password: Option<Secret> },
     /// Sign an OAuth account in through the browser; it starts once signed in.
     SignIn { account: AccountConfig },
+    /// Start native OAuth after explicit approval of the fresh discovery candidate.
+    SignInPublic { account: AccountConfig, rules: crate::DiscoverRules, approval: String },
     /// Work offline (every account's connection closed, changes and mail kept to send later), or
     /// connect again.
     WorkOffline { on: bool },
@@ -454,6 +456,7 @@ impl Job {
             | Job::CheckRevocation { .. }
             | Job::FindHeldKeys { .. } => "",
             Job::SignIn { account }
+            | Job::SignInPublic { account, .. }
             | Job::AllowDirectory { account }
             | Job::ImportIdentity { account, .. }
             | Job::ForgetIdentity { account }

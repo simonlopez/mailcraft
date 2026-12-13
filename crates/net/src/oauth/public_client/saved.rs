@@ -146,7 +146,7 @@ impl SavedGrant {
 /// Hash only the security-relevant local account selection, not the mail,
 /// display settings, signatures or polling intervals. The version tag is
 /// independent of the refresh-record serialization version.
-fn account_binding(account: &AccountConfig) -> Result<String> {
+pub(super) fn account_binding(account: &AccountConfig) -> Result<String> {
     let selection = (
         "mailcraft-public-client-approval-v1",
         (&account.id, &account.email, &account.username, &account.oauth, &account.oauth_user),

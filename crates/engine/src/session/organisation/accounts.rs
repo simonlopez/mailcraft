@@ -127,6 +127,7 @@ impl Session {
             | Job::SmtpPassword { account, .. }
             | Job::DavPassword { account, .. }
             | Job::SignIn { account }
+            | Job::SignInPublic { account, .. }
             | Job::AllowDirectory { account } => Some(account),
             _ => None,
         };
@@ -143,6 +144,7 @@ impl Session {
             return None;
         }
         match job {
+            Job::SignInPublic { account, approval, .. } => Some(Job::SignInPublic { account, rules: self.discover_rules(), approval }),
             Job::Start { account, .. } if account.oauth.as_deref() == Some("public-client") => {
                 Some(Job::StartPublic { account, rules: self.discover_rules() })
             }

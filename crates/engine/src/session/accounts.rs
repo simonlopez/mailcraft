@@ -128,7 +128,23 @@ impl Session {
     }
 
     /// Add an account (the password goes to the keychain through the `Start` job).
-    pub fn add_account(&mut self, mut config: AccountConfig, password: Option<String>) -> Result<String, CmdError> {
+    pub fn add_account(&mut self, config: AccountConfig, password: Option<String>) -> Result<String, CmdError> {
+        if config.oauth.as_deref() == Some("public-client") {
+            return Err(CmdError::Params("public-client OAuth requires explicit discovery approval".into()));
+        }
+        self.add_account_inner(config, password, None)
+    }
+
+    pub(crate) fn add_public_account(&mut self, config: AccountConfig, approval: String) -> Result<String, CmdError> {
+        self.add_account_inner(config, None, Some(approval))
+    }
+
+    fn add_account_inner(
+        &mut self,
+        mut config: AccountConfig,
+        password: Option<String>,
+        public_approval: Option<String>,
+    ) -> Result<String, CmdError> {
         config.email = config.email.trim().to_string();
         config.migrate_signature();
         if !addr::is_valid_email(&config.email) {
@@ -177,7 +193,10 @@ impl Session {
         self.move_to_sending_account();
         // Its domain may bring its organisation's profile in (several institutions in one).
         self.refresh_organisation();
-        if config.oauth.is_some() {
+        if let Some(approval) = public_approval {
+            let rules = self.discover_rules();
+            self.jobs.push(Job::SignInPublic { account: config, rules, approval });
+        } else if config.oauth.is_some() {
             self.jobs.push(Job::SignIn { account: config });
         } else if config.has_server() {
             self.jobs.push(Job::Start { account: config, password: password.map(Secret) });
