@@ -685,10 +685,8 @@ impl Session {
     /// Jobs for the network layer, oldest first.
     pub fn take_jobs(&mut self) -> Vec<Job> {
         let jobs = std::mem::take(&mut self.jobs);
-        // As the organisation allows them (issue #245); without its rules, as they are.
-        if !self.org.require_encryption && !self.org.no_certificate_exceptions {
-            return jobs;
-        }
+        // Apply current policy and route public-client starts even without an
+        // organisation profile: they must never leave as password-style jobs.
         jobs.into_iter().filter_map(|j| self.org_job(j)).collect()
     }
 

@@ -145,7 +145,7 @@ impl Session {
         }
         match job {
             Job::SignInPublic { account, approval, .. } => Some(Job::SignInPublic { account, rules: self.discover_rules(), approval }),
-            Job::Start { account, .. } if account.oauth.as_deref() == Some("public-client") => {
+            Job::Start { account, .. } | Job::StartPublic { account, .. } if account.oauth.as_deref() == Some("public-client") => {
                 Some(Job::StartPublic { account, rules: self.discover_rules() })
             }
             job => Some(job),

@@ -140,11 +140,15 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     assert!(config.dav.as_ref().unwrap().carddav.is_empty());
     assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, approval: text, .. } if account.id == id && text == approval)));
 
-    s.apply(Event::SignedIn { account: id.clone(), user: Some("wrong@example.org".into()) });
-    assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { .. })));
+    for wrong in [None, Some("wrong@example.org"), Some("Alice@example.org"), Some(" alice@example.org ")] {
+        s.apply(Event::SignedIn { account: id.clone(), user: wrong.map(str::to_string) });
+        assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::Start { .. } | Job::StartPublic { .. })));
+    }
     s.apply(Event::SignedIn { account: id.clone(), user: Some(email.into()) });
     assert_eq!(s.account(&id).unwrap().config.oauth_user.as_deref(), Some(email));
-    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { account, .. } if account.id == id)));
+    let jobs = s.take_jobs();
+    assert!(!jobs.iter().any(|j| matches!(j, Job::Start { .. })));
+    assert!(jobs.iter().any(|j| matches!(j, Job::StartPublic { account, rules } if account.id == id && rules == &s.discover_rules())));
 
     // Reauthorization requires refreshed discovery and explicit approval;
     // it cannot change the user name or selected services via command params.
@@ -157,4 +161,22 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(saved.clone())), source: approval.into() });
     s.run("account.signIn", &json!({"account": id, "approval": approval, "username": "wrong"})).unwrap();
     assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, .. } if account == &saved)));
+}
+
+#[test]
+fn public_client_start_always_uses_current_discovery_rules() {
+    let mut s = sample_session("public-client-start-policy");
+    let account = AccountConfig { id: "public-test".into(), oauth: Some("public-client".into()), ..Default::default() };
+    let rules = s.discover_rules();
+    s.org.lookups.dns = !rules.dns;
+    s.push_job(Job::Start { account: account.clone(), password: None });
+    s.push_job(Job::StartPublic { account: account.clone(), rules });
+    s.push_job(Job::SignInPublic { account: account.clone(), rules: Default::default(), approval: "reviewed".into() });
+    let current = s.discover_rules();
+    let jobs = s.take_jobs();
+    assert_eq!(jobs.len(), 3);
+    for job in &jobs[..2] {
+        assert!(matches!(job, Job::StartPublic { account: a, rules } if a == &account && rules == &current));
+    }
+    assert!(matches!(&jobs[2], Job::SignInPublic { account: a, rules, approval } if a == &account && rules == &current && approval == "reviewed"));
 }
