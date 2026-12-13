@@ -110,6 +110,111 @@ enum Auth {
     Bearer(bearer::Bearer),
 }
 
+/// PACC discovery uses the same initial property as DAV bootstrapping, but without
+/// credentials, cookies or a user-specific resource. The final path is still a
+/// candidate; authenticated discovery checks the actual principal and home.
+pub(crate) fn probe_pacc(address: &str) -> Result<(String, &'static str)> {
+    probe_pacc_with(address, http::send_pacc)
+}
+
+fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Response>) -> Result<(String, &'static str)> {
+    let mut url = Url::parse(address)?;
+    if !url.https || url.port != 443 {
+        return Err(NetError::Tls("PACC DAV requires HTTPS on port 443".into()));
+    }
+    let origin = url.origin();
+    for _ in 0..=http::MAX_REDIRECTS {
+        let address = format!("{}{}", url.origin(), url.path);
+        let req = Request {
+            method: "PROPFIND".into(),
+            url: address.clone(),
+            headers: vec![
+                ("Depth".into(), "0".into()),
+                ("Content-Type".into(), "application/xml; charset=utf-8".into()),
+                ("Accept".into(), "application/xml, text/xml".into()),
+            ],
+            body: b"<?xml version=\"1.0\"?><propfind xmlns=\"DAV:\"><prop><current-user-principal/></prop></propfind>".to_vec(),
+            max: 1 << 20,
+        };
+        let response = send(&req)?;
+        if let Some(next) = http::next_hop(&url, &response)? {
+            if next.origin() != origin || !next.https {
+                return Err(NetError::Refused("PACC DAV redirect requires a new origin to be approved".into()));
+            }
+            url = next;
+            continue;
+        }
+        let status = match response.status {
+            401 => {
+                let basic = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate")).any(|(_, v)| {
+                    crate::http::auth::challenges(v).iter().any(|(scheme, _)| scheme == "basic")
+                });
+                if basic || digest::challenge(&response.headers).is_some() { "password available" } else { "no compatible password" }
+            }
+            207 => "anonymous DAV response",
+            _ => return Err(NetError::No(format!("DAV probe answered HTTP {}", response.status))),
+        };
+        return Ok((address, status));
+    }
+    Err(NetError::Protocol("too many DAV discovery redirects".into()))
+}
+
+#[cfg(test)]
+mod pacc_probe_tests {
+    use super::*;
+
+    fn redirect(location: &str) -> Response {
+        Response { status: 307, headers: vec![("Location".into(), location.into())], ..Default::default() }
+    }
+
+    #[test]
+    fn anonymous_probe_retains_method_and_final_same_origin_path() {
+        let mut asked = Vec::new();
+        let result = probe_pacc_with("https://mail.example.org/.well-known/caldav", |req| {
+            assert_eq!(req.method, "PROPFIND");
+            assert!(req.headers.iter().any(|(k, v)| k == "Depth" && v == "0"));
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Authorization") || k.eq_ignore_ascii_case("Cookie")));
+            assert!(String::from_utf8_lossy(&req.body).contains("current-user-principal"));
+            asked.push(req.url.clone());
+            Ok(if asked.len() == 1 {
+                redirect("/dav/cal/")
+            } else {
+                Response { status: 401, headers: vec![("WWW-Authenticate".into(), "Basic realm=\"mail\"".into())], ..Default::default() }
+            })
+        })
+        .unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(result, ("https://mail.example.org/dav/cal/".into(), "password available"));
+    }
+
+    #[test]
+    fn rejects_other_origins_and_bounds_redirects() {
+        for target in ["https://other.example.org/dav/", "https://mail.example.org:8443/dav/", "http://mail.example.org/dav/"] {
+            let mut asked = 0;
+            assert!(probe_pacc_with("https://mail.example.org/dav/", |_| {
+                asked += 1;
+                Ok(redirect(target))
+            })
+            .is_err());
+            assert_eq!(asked, 1);
+        }
+        assert!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(redirect("/loop"))).is_err());
+    }
+
+    #[test]
+    fn only_compatible_challenges_are_reported_as_password_support() {
+        for (challenge, expected) in [
+            ("Bearer realm=\"Basic\"", "no compatible password"),
+            ("Bearer realm=\"mail\", Basic realm=\"mail\"", "password available"),
+            ("Digest realm=\"mail\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"", "password available"),
+            ("Digest realm=\"mail\", nonce=\"n\", qop=\"auth-int\"", "no compatible password"),
+        ] {
+            let response = Response { status: 401, headers: vec![("WWW-Authenticate".into(), challenge.into())], ..Default::default() };
+            assert_eq!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(response.clone())).unwrap().1, expected);
+        }
+    }
+}
+
 /// A signed-in DAV session: Basic sign-in, or Digest once the server asks for it, or Bearer token.
 pub struct Dav {
     auth: Auth,
