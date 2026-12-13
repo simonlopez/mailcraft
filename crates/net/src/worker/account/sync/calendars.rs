@@ -244,12 +244,7 @@ impl Worker {
 
     /// One shared JMAP collaboration pass, for both legacy and approved
     /// public-client sessions. Returns whether the access token was refused.
-    fn jmap_pim_pass(
-        &self,
-        pim: &mailcraft_model::pim::Pim,
-        prefer: (bool, bool),
-        sync: &mut mailcraft_model::pim::DavSync,
-    ) -> bool {
+    fn jmap_pim_pass(&self, pim: &mailcraft_model::pim::Pim, prefer: (bool, bool), sync: &mut mailcraft_model::pim::DavSync) -> bool {
         // A failed JMAP read does not trigger a DAV fallback. Keep each backend's
         // data separate; a DAV error on one service need not prevent the other's preview.
         let mut refused = false;
@@ -319,9 +314,8 @@ impl Worker {
             return Ok(());
         }
         let pim = self.pim_taken_in();
-        let (generation, (calendars, contacts)) = self.public_use(|grant| {
-            Ok((self.public_dav_client(Kind::Calendars, grant)?, self.public_dav_client(Kind::Contacts, grant)?))
-        })?;
+        let (generation, (calendars, contacts)) =
+            self.public_use(|grant| Ok((self.public_dav_client(Kind::Calendars, grant)?, self.public_dav_client(Kind::Contacts, grant)?)))?;
         let at = crate::dav::Where {
             email: &self.acc.email,
             username: &self.acc.username,

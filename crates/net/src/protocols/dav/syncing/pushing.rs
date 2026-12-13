@@ -55,9 +55,7 @@ impl Run<'_> {
         if let Some(kind) = self.dav.public_kind() {
             // Unknown or ambiguous tombstones are not sent using either
             // service's bearer, even when both services share one origin.
-            let under = |id: &str| {
-                !id.is_empty() && href.strip_prefix(id.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'))
-            };
+            let under = |id: &str| !id.is_empty() && href.strip_prefix(id.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'));
             let contact = self.pim.books.iter().any(|b| under(&b.id));
             let calendar = self.pim.calendars.iter().any(|c| under(&c.id)) || self.pim.task_lists.iter().any(|l| under(&l.id));
             return match kind {

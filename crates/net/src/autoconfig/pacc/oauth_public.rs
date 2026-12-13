@@ -390,7 +390,6 @@ pub(super) fn probe_advertisement(body: &[u8], fetch: &mut impl FnMut(&str) -> O
     Some(if issuer.is_some_and(|issuer| metadata_available(issuer, fetch)) { "metadata validated" } else { "metadata unavailable or invalid" })
 }
 
-
 /// A digest-checked OAuth-only or mixed PACC advertisement, with validated
 /// authorization metadata and resolved username endpoint. Still a candidate:
 /// its services must be explicitly selected before registration or resume.
@@ -411,13 +410,7 @@ pub struct Selection {
 impl Discovery {
     /// Fresh discovery does not register a client or send any credentials.
     pub fn discover(email: &str, rules: &mailcraft_model::DiscoverRules) -> crate::Result<Self> {
-        Self::discover_with(
-            email,
-            rules,
-            &mut crate::dns::lookup,
-            &mut |url| super::super::fetch_json(url, true),
-            http::send_pacc_once,
-        )
+        Self::discover_with(email, rules, &mut crate::dns::lookup, &mut |url| super::super::fetch_json(url, true), http::send_pacc_once)
     }
 
     fn discover_with(
@@ -666,11 +659,8 @@ mod tests {
             Ok(http::Response { status: 401, ..Default::default() })
         })
         .unwrap();
-        let mut account = mailcraft_model::AccountConfig {
-            jmap: Some("https://mail.example.org/jmap/session".into()),
-            jmap_tls13: true,
-            ..Default::default()
-        };
+        let mut account =
+            mailcraft_model::AccountConfig { jmap: Some("https://mail.example.org/jmap/session".into()), jmap_tls13: true, ..Default::default() };
         let candidate = discovered.candidate("alice@example.org").unwrap();
         assert_eq!(candidate.config.oauth.as_deref(), Some("public-client"));
         assert_eq!(candidate.config.jmap, account.jmap);

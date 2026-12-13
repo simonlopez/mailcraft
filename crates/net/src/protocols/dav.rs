@@ -1006,9 +1006,9 @@ pub use multistatus::multistatus;
 mod rooms;
 mod syncing;
 pub use syncing::sync;
-pub(crate) use syncing::{sync_public, sync_selected};
 #[cfg(test)]
 use syncing::{NAME_KEEP, resource_name};
+pub(crate) use syncing::{sync_public, sync_selected};
 
 #[cfg(test)]
 mod tests;

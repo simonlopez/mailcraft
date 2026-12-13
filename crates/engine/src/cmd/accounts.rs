@@ -315,9 +315,7 @@ pub(super) fn add_account(s: &mut Session, v: &Value) -> CmdResult {
 /// check/add or provider OAuth path, including a direct command invocation.
 fn refuse_public_password_path(s: &Session, v: &Value) -> Result<(), CmdError> {
     let candidate = p::str(v, "email").and_then(|email| s.discovered.get(&email.trim().to_ascii_lowercase()));
-    if p::str(v, "oauth") == Some("public-client")
-        || matches!(candidate, Some(Some((Some(c), _))) if c.oauth.as_deref() == Some("public-client"))
-    {
+    if p::str(v, "oauth") == Some("public-client") || matches!(candidate, Some(Some((Some(c), _))) if c.oauth.as_deref() == Some("public-client")) {
         return Err(CmdError::Params("use the explicit public-client OAuth approval command for this account".into()));
     }
     Ok(())

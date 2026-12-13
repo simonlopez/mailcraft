@@ -151,24 +151,13 @@ pub(super) fn account_binding(account: &AccountConfig) -> Result<String> {
         "mailcraft-public-client-approval-v1",
         (&account.id, &account.email, &account.username, &account.oauth, &account.oauth_user),
         (&account.jmap, account.jmap_tls13, &account.graph, &account.ews),
-        (
-            &account.imap,
-            &account.pop,
-            &account.smtp,
-            &account.pacc_mail_tls13,
-            account.sign_in,
-            account.smtp_sign_in,
-            &account.smtp_username,
-        ),
+        (&account.imap, &account.pop, &account.smtp, &account.pacc_mail_tls13, account.sign_in, account.smtp_sign_in, &account.smtp_username),
         (&account.dav, &account.pacc_dav_tls13, &account.jmap_dav_fallback),
     );
     // Preserve the v1 approval hash of existing mail/DAV-only accounts.
-    let bytes = if let Some(pim) = account.public_jmap_pim {
-        serde_json::to_vec(&(selection, "jmap-pim", pim))
-    } else {
-        serde_json::to_vec(&selection)
-    }
-    .map_err(|_| NetError::Protocol("cannot encode OAuth account approval".into()))?;
+    let bytes =
+        if let Some(pim) = account.public_jmap_pim { serde_json::to_vec(&(selection, "jmap-pim", pim)) } else { serde_json::to_vec(&selection) }
+            .map_err(|_| NetError::Protocol("cannot encode OAuth account approval".into()))?;
     Ok(mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
 

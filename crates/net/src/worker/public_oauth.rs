@@ -131,12 +131,10 @@ impl PublicAccount {
             return Err(missing());
         }
         *state = PublicState::Retired;
-        let result = code
-            .exchange_for_account(&self.account, |saved| creds.save_public_grant(&self.account, saved))
-            .and_then(|grant| {
-                Self::validate(&self.account, &grant, creds)?;
-                Ok(grant)
-            });
+        let result = code.exchange_for_account(&self.account, |saved| creds.save_public_grant(&self.account, saved)).and_then(|grant| {
+            Self::validate(&self.account, &grant, creds)?;
+            Ok(grant)
+        });
         match result {
             Ok(grant) => {
                 *state = PublicState::Active(SharedGrant::new(grant));
@@ -410,9 +408,7 @@ impl Worker {
 
     pub(super) fn public_connection_current(&self) -> bool {
         !is_public(&self.acc)
-            || self.public_generation.is_some_and(|generation| {
-                self.approved_public().is_ok_and(|(approved, _)| approved.is_current(generation))
-            })
+            || self.public_generation.is_some_and(|generation| self.approved_public().is_ok_and(|(approved, _)| approved.is_current(generation)))
     }
 
     pub(super) fn fresh_public(&mut self) {

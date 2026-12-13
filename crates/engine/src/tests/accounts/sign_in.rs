@@ -100,7 +100,6 @@ fn a_portable_copy_keeps_a_password_on_this_computer_when_asked() {
     assert!(s.remembered.is_empty());
 }
 
-
 #[test]
 fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     let mut s = sample_session("public-client-add");
@@ -126,9 +125,7 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     s.discovered.insert(email.into(), Some((Some(candidate), approval.into())));
     assert!(s.run("account.add", &json!({"email": email, "password": "do-not-send"})).is_err());
     assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": "old"})).is_err());
-    assert!(
-        s.run("account.addPublic", &json!({"email": email, "username": email, "approval": approval, "mailProtocol": "imap"})).is_err()
-    );
+    assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": approval, "mailProtocol": "imap"})).is_err());
     let mut params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false, "mailProtocol": "jmap"});
     params["jmapCalendars"] = json!(true);
     assert!(s.run("account.addPublic", &params).is_err());
@@ -141,9 +138,7 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     assert_eq!(config.public_jmap_pim, Some((false, true)));
     assert_eq!(config.dav.as_ref(), config.pacc_dav_tls13.as_ref());
     assert!(config.dav.as_ref().unwrap().carddav.is_empty());
-    assert!(
-        s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, approval: text, .. } if account.id == id && text == approval))
-    );
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, approval: text, .. } if account.id == id && text == approval)));
 
     s.apply(Event::SignedIn { account: id.clone(), user: Some("wrong@example.org".into()) });
     assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { .. })));
@@ -161,7 +156,5 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     assert!(s.run("account.signIn", &json!({"account": id, "approval": approval})).is_err());
     s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(saved.clone())), source: approval.into() });
     s.run("account.signIn", &json!({"account": id, "approval": approval, "username": "wrong"})).unwrap();
-    assert!(
-        s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, .. } if account == &saved))
-    );
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, .. } if account == &saved)));
 }

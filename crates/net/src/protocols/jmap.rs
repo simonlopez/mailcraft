@@ -62,8 +62,7 @@ fn check_pim_request(req: &http::Request, allowed: (bool, bool)) -> Result<()> {
     if req.method != "POST" || !req.headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("Content-Type") && value == "application/json") {
         return Ok(());
     }
-    let body: serde_json::Value =
-        serde_json::from_slice(&req.body).map_err(|_| NetError::Protocol("invalid JMAP method request".into()))?;
+    let body: serde_json::Value = serde_json::from_slice(&req.body).map_err(|_| NetError::Protocol("invalid JMAP method request".into()))?;
     let denied = || NetError::Refused("JMAP collaboration scope has not been approved".into());
     let using = body.get("using").and_then(serde_json::Value::as_array).ok_or_else(denied)?;
     let calls = body.get("methodCalls").and_then(serde_json::Value::as_array).ok_or_else(denied)?;
@@ -78,9 +77,7 @@ fn check_pim_request(req: &http::Request, allowed: (bool, bool)) -> Result<()> {
     for call in calls {
         let method = call.get(0).and_then(serde_json::Value::as_str).ok_or_else(denied)?;
         let object = method.split_once('/').map_or(method, |(object, _)| object);
-        if (!allowed.0 && matches!(object, "Calendar" | "CalendarEvent"))
-            || (!allowed.1 && matches!(object, "AddressBook" | "ContactCard"))
-        {
+        if (!allowed.0 && matches!(object, "Calendar" | "CalendarEvent")) || (!allowed.1 && matches!(object, "AddressBook" | "ContactCard")) {
             return Err(denied());
         }
     }
@@ -454,7 +451,6 @@ pub fn append(c: &Client, st: &State, folder: &str, raw: &[u8], keywords: &[&str
 pub fn send(c: &Client, st: &State, sent: Option<&str>, raw: &[u8], from: &str, recipients: &[String]) -> Result<()> {
     Ok(block_on(mailcraft_jmap::send(&c.0, st, sent, raw, from, recipients))?)
 }
-
 
 #[cfg(test)]
 mod public_pim_tests {

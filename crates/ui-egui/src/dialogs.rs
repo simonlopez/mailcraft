@@ -69,7 +69,9 @@ pub enum Dialog {
         remember: bool,
     },
     /// Review fresh public-client OAuth discovery for the existing account.
-    PublicSignIn { account: String },
+    PublicSignIn {
+        account: String,
+    },
     /// Deleting for good, asked first: `count` messages, the selection's, or (`one`) a row's own
     /// Delete button's message alone.
     ConfirmDelete {
