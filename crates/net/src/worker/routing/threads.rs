@@ -93,10 +93,12 @@ fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&s
             .any(|(before, after)| !before.is_empty() && origin(before) != origin(after));
         if changed_origin {
             let incoming = if c.imap.host.is_empty() { c.pop.as_ref().unwrap_or(&c.imap) } else { &c.imap };
-            let mut origins = [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()).map(|a| origin(a));
-            let common = origins.next().flatten();
-            let valid = common.is_some()
-                && origins.all(|o| o == common)
+            let same_origin = {
+                let mut origins = [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()).map(|a| origin(a));
+                let common = origins.next().flatten();
+                common.is_some() && origins.all(|o| o == common)
+            };
+            let valid = same_origin
                 && c.pacc_mail_tls13.contains(incoming)
                 && settings.username.is_none()
                 && c.dav.as_ref() == Some(&original);
