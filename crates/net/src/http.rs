@@ -191,6 +191,11 @@ pub(crate) fn send_jmap(req: &Request) -> Result<Response> {
 
 /// A PACC request scoped to an approved origin; even an unsigned request cannot
 /// cross that boundary. TLS 1.3 and certificate validation apply on every hop.
+pub(crate) fn send_pacc_once(req: &Request) -> Result<Response> {
+    let url = Url::parse(&req.url)?;
+    exchange(&mut connect_tls13(&url)?, req, &url)
+}
+
 pub(crate) fn send_pacc(req: &Request) -> Result<Response> {
     let origin = Url::parse(&req.url)?.origin();
     follow(req, |req, url| {

@@ -128,6 +128,33 @@ impl Metadata {
         self.resource_indicators(&[endpoint]).is_ok()
     }
 
+    /// Resolve the username endpoint without a credential, before approval.
+    /// The caller supplies the URL from the digest-verified advertisement.
+    pub fn username_endpoint(&self, address: &str) -> Result<UsernameEndpoint> {
+        self.username_endpoint_with(address, http::send_pacc_once)
+    }
+
+    fn username_endpoint_with(&self, address: &str, mut send: impl FnMut(&http::Request) -> Result<http::Response>) -> Result<UsernameEndpoint> {
+        let invalid = || NetError::Refused("invalid or unlisted OAuth username endpoint".into());
+        let mut url = https(address, false).ok_or_else(invalid)?;
+        for _ in 0..=http::MAX_REDIRECTS {
+            let address = format!("{}{}", url.origin(), url.path);
+            if !self.permits_resource(&address) {
+                return Err(invalid());
+            }
+            let response = send(&http::Request::get(&address, MAX_XML).header("Accept", "application/json"))?;
+            if let Some(next) = http::next_hop(&url, &response)? {
+                url = https(&format!("{}{}", next.origin(), next.path), false).ok_or_else(invalid)?;
+                continue;
+            }
+            if !matches!(response.status, 200 | 401) {
+                return Err(NetError::Refused("OAuth username endpoint is unavailable".into()));
+            }
+            return Ok(UsernameEndpoint { issuer: self.issuer.clone(), address });
+        }
+        Err(NetError::Protocol("too many OAuth username endpoint redirects".into()))
+    }
+
     /// The caller must explicitly choose and approve this server and services
     /// before invoking registration. No registration is done during discovery.
     pub fn register(&self, scopes: &[&str]) -> Result<Registration> {
@@ -169,6 +196,55 @@ impl Metadata {
             selected.push("offline_access".into());
         }
         Ok(selected)
+    }
+}
+
+/// A credential-free, resolved identity endpoint belonging to a validated issuer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsernameEndpoint {
+    issuer: String,
+    address: String,
+}
+
+impl UsernameEndpoint {
+    #[cfg(test)]
+    pub(crate) fn test_endpoint() -> Self {
+        Self { issuer: "https://auth.example.org".into(), address: "https://mail.example.org/jmap".into() }
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// No authenticated redirects: a different final URL requires rediscovery.
+    pub fn verify(&self, token: &str) -> Result<String> {
+        self.verify_with(token, http::send_pacc_once)
+    }
+
+    fn verify_with(&self, token: &str, send: impl FnOnce(&http::Request) -> Result<http::Response>) -> Result<String> {
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(NetError::Protocol("invalid OAuth access token".into()));
+        }
+        let req = http::Request::get(&self.address, MAX_XML)
+            .header("Accept", "application/json")
+            .header("Authorization", &format!("Bearer {token}"));
+        let response = send(&req)?;
+        let invalid = || NetError::Auth("could not determine the authorized account identity".into());
+        if response.status != 200 || !is_json(&response) || response.body.len() > MAX_XML {
+            return Err(invalid());
+        }
+        let doc: Value = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
+        // Until full NFC validation is available, accept the ASCII subset only.
+        // Never normalize a server's username or compare it case-insensitively.
+        doc.get("username")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_string)
+            .ok_or_else(invalid)
     }
 }
 
@@ -343,6 +419,45 @@ mod tests {
 
     fn registered(value: &Value) -> http::Response {
         http::Response { status: 201, ..response(value) }
+    }
+
+    #[test]
+    fn username_probe_is_anonymous_and_checks_each_redirect_before_sending() {
+        let issuer = "https://auth.example.org";
+        let m = metadata_with(issuer, &mut |_| Some(response(&metadata(issuer)))).unwrap();
+        let mut asked = Vec::new();
+        let endpoint = m.username_endpoint_with("https://mail.example.org/jmap", |req| {
+            assert!(req.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("Authorization")));
+            asked.push(req.url.clone());
+            Ok(if asked.len() == 1 {
+                http::Response { status: 307, headers: vec![("Location".into(), "/jmap/session".into())], ..Default::default() }
+            } else {
+                http::Response { status: 401, ..Default::default() }
+            })
+        }).unwrap();
+        assert_eq!(endpoint.address(), "https://mail.example.org/jmap/session");
+        assert_eq!(endpoint.issuer(), issuer);
+        let mut asked = 0;
+        assert!(m.username_endpoint_with("https://mail.example.org/jmap", |_| {
+            asked += 1;
+            Ok(http::Response { status: 307, headers: vec![("Location".into(), "/unlisted".into())], ..Default::default() })
+        }).is_err());
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn username_verification_requires_exact_final_json_identity() {
+        let endpoint = UsernameEndpoint { issuer: "https://auth.example.org".into(), address: "https://mail.example.org/jmap".into() };
+        let username = endpoint.verify_with("test-token", |req| {
+            assert_eq!(req.url, endpoint.address());
+            assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer test-token"));
+            Ok(response(&json!({"username":"Alice@example.org","other":true})))
+        }).unwrap();
+        assert_eq!(username, "Alice@example.org");
+        for bad in [json!({}), json!({"username":""}), json!({"username":"a b"}), json!({"username":"a\n"}), json!({"username":"é"})] {
+            assert!(endpoint.verify_with("test-token", |_| Ok(response(&bad))).is_err());
+        }
+        assert!(endpoint.verify_with("test-token", |_| Ok(http::Response { status: 302, ..Default::default() })).is_err());
     }
 
     #[test]

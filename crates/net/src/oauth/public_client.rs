@@ -2,7 +2,7 @@
 //! Only explicit callers may start this flow. Account setup does not invoke it yet.
 
 use super::{REQUEST_LINE_WAIT, Tokens, b64url, now_unix, pkce, query_params, random, request_line};
-use crate::autoconfig::oauth_public::{Metadata, Registration};
+use crate::autoconfig::oauth_public::{Metadata, Registration, UsernameEndpoint};
 use crate::http::{self, Request, Response, form, pct};
 use crate::{NetError, Result};
 use serde_json::Value;
@@ -19,6 +19,8 @@ pub struct AuthorizationCode {
     code: String,
     verifier: String,
     scope: String,
+    identity: UsernameEndpoint,
+    expected_user: Option<String>,
 }
 
 /// A renewable grant bound to the exact client and token endpoint used for
@@ -28,6 +30,7 @@ pub struct Grant {
     client_id: String,
     scope: String,
     tokens: Tokens,
+    identity: UsernameEndpoint,
 }
 
 impl Grant {
@@ -40,14 +43,22 @@ impl Grant {
     /// The caller persists the new refresh token to the account's secret store.
     /// No new access token escapes this method until that operation succeeds.
     pub fn refresh(&mut self, persist: impl FnOnce(&str) -> Result<()>) -> Result<()> {
-        self.refresh_with(http::send_pacc, persist)
+        self.refresh_with(http::send_pacc, UsernameEndpoint::verify, persist)
     }
 
-    fn refresh_with(&mut self, send: impl FnOnce(&Request) -> Result<Response>, persist: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    fn refresh_with(
+        &mut self,
+        send: impl FnOnce(&Request) -> Result<Response>,
+        verify: impl FnOnce(&UsernameEndpoint, &str) -> Result<String>,
+        persist: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
         let previous = self.tokens.refresh.as_deref().ok_or_else(|| NetError::Auth("OAuth authorization has no refresh token".into()))?;
         let fields = [("grant_type", "refresh_token"), ("client_id", self.client_id.as_str()), ("refresh_token", previous)];
         let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20).header("Accept", "application/json");
-        let next = tokens(&send(&req)?, &self.scope)?;
+        let mut next = tokens(&send(&req)?, &self.scope)?;
+        let user = verify(&self.identity, &next.access)?;
+        check_user(&user, self.tokens.user.as_deref())?;
+        next.user = Some(user);
         let rotated = next.refresh.as_deref().ok_or_else(|| NetError::Protocol("missing rotated refresh token".into()))?;
         if rotated == previous {
             return Err(NetError::Protocol("OAuth Bearer refresh did not rotate its refresh token".into()));
@@ -64,10 +75,15 @@ impl AuthorizationCode {
     /// Exchange once, directly at the approved token endpoint over TLS 1.3.
     /// No client secret, redirects, or automatic retry.
     pub fn exchange(self, persist: impl FnOnce(&str) -> Result<()>) -> Result<Grant> {
-        self.exchange_with(http::send_pacc, persist)
+        self.exchange_with(http::send_pacc, UsernameEndpoint::verify, persist)
     }
 
-    fn exchange_with(self, send: impl FnOnce(&Request) -> Result<Response>, persist: impl FnOnce(&str) -> Result<()>) -> Result<Grant> {
+    fn exchange_with(
+        self,
+        send: impl FnOnce(&Request) -> Result<Response>,
+        verify: impl FnOnce(&UsernameEndpoint, &str) -> Result<String>,
+        persist: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Grant> {
         let fields = [
             ("grant_type", "authorization_code"),
             ("client_id", self.client_id.as_str()),
@@ -76,11 +92,21 @@ impl AuthorizationCode {
             ("code_verifier", self.verifier.as_str()),
         ];
         let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20).header("Accept", "application/json");
-        let tokens = tokens(&send(&req)?, &self.scope)?;
+        let mut tokens = tokens(&send(&req)?, &self.scope)?;
+        let user = verify(&self.identity, &tokens.access)?;
+        check_user(&user, self.expected_user.as_deref())?;
+        tokens.user = Some(user);
         let refresh = tokens.refresh.as_deref().ok_or_else(|| NetError::Protocol("missing initial refresh token".into()))?;
         persist(refresh).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
-        Ok(Grant { token_url: self.token_url, client_id: self.client_id, scope: self.scope, tokens })
+        Ok(Grant { token_url: self.token_url, client_id: self.client_id, scope: self.scope, tokens, identity: self.identity })
     }
+}
+
+fn check_user(user: &str, expected: Option<&str>) -> Result<()> {
+    if expected.is_some_and(|expected| expected != user) {
+        return Err(NetError::Auth("OAuth authorization belongs to a different account".into()));
+    }
+    Ok(())
 }
 
 /// A strict response parser: never include server-supplied descriptions or
@@ -210,15 +236,22 @@ pub fn authorize(
     metadata: &Metadata,
     registration: &Registration,
     endpoints: &[&str],
+    identity: &UsernameEndpoint,
+    expected_user: Option<&str>,
     login_hint: &str,
     open: &mut dyn FnMut(&str) -> std::result::Result<(), String>,
     timeout: Duration,
 ) -> Result<AuthorizationCode> {
+    if identity.issuer() != metadata.issuer() || !metadata.permits_resource(identity.address()) {
+        return Err(NetError::Refused("OAuth username endpoint does not belong to this issuer".into()));
+    }
+    let mut endpoints = endpoints.to_vec();
+    endpoints.push(identity.address());
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect = format!("http://127.0.0.1:{}/", listener.local_addr()?.port());
     let state = b64url(&random(32)?);
     let (verifier, challenge) = pkce()?;
-    let url = authorization_url(metadata, registration, endpoints, &redirect, &state, &challenge, login_hint)?;
+    let url = authorization_url(metadata, registration, &endpoints, &redirect, &state, &challenge, login_hint)?;
     open(&url).map_err(|_| NetError::Protocol("the system browser could not be opened".into()))?;
     listener.set_nonblocking(true)?;
     let deadline = Instant::now().checked_add(timeout).ok_or_else(|| NetError::Protocol("invalid OAuth timeout".into()))?;
@@ -264,6 +297,8 @@ pub fn authorize(
         code,
         verifier,
         scope: registration.scope().into(),
+        identity: identity.clone(),
+        expected_user: expected_user.map(str::to_string),
     })
 }
 
@@ -307,6 +342,8 @@ mod tests {
             code: "code".into(),
             verifier: "verifier".into(),
             scope: "mail".into(),
+            identity: UsernameEndpoint::test_endpoint(),
+            expected_user: Some("Alice@example.org".into()),
         };
         let mut stored = String::new();
         let t = grant
@@ -319,6 +356,7 @@ mod tests {
                     assert!(!body.contains("client_secret"));
                     Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
                 },
+                |_, _| Ok("Alice@example.org".into()),
                 |refresh| {
                     stored = refresh.into();
                     Ok(())
@@ -327,6 +365,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored, "refresh");
         assert_eq!(t.tokens().access, "access");
+        assert_eq!(t.tokens().user.as_deref(), Some("Alice@example.org"));
         assert_eq!(t.tokens().refresh.as_deref(), Some("refresh"));
     }
 
@@ -335,13 +374,17 @@ mod tests {
             token_url: "https://auth.example.org/token".into(),
             client_id: "client".into(),
             scope: "mail".into(),
-            tokens: tokens(
+            identity: UsernameEndpoint::test_endpoint(),
+            tokens: Tokens {
+                user: Some("Alice@example.org".into()),
+                ..tokens(
                 &response(json!({
                     "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
                 })),
                 "mail",
             )
-            .unwrap(),
+            .unwrap()
+            },
         }
     }
 
@@ -362,14 +405,14 @@ mod tests {
             assert!(!body.contains("client_secret") && !body.contains("scope="));
             Ok(rotated("new-refresh"))
         };
-        let result = grant.refresh_with(send, |_| Err(NetError::Refused("storage failed".into())));
+        let result = grant.refresh_with(send, |_, _| Ok("Alice@example.org".into()), |_| Err(NetError::Refused("storage failed".into())));
         assert!(result.is_err());
         assert_eq!(grant.tokens().access, "old-access");
         assert_eq!(grant.tokens().refresh.as_deref(), Some("old-refresh"));
 
         let mut saved = None;
         grant
-            .refresh_with(send, |refresh| {
+            .refresh_with(send, |_, _| Ok("Alice@example.org".into()), |refresh| {
                 saved = Some(refresh.to_string());
                 Ok(())
             })
@@ -383,10 +426,29 @@ mod tests {
                     assert!(String::from_utf8_lossy(&req.body).contains("refresh_token=new-refresh"));
                     Ok(rotated("newer-refresh"))
                 },
+                |_, _| Ok("Alice@example.org".into()),
                 |_| Ok(()),
             )
             .unwrap();
         assert_eq!(grant.tokens().refresh.as_deref(), Some("newer-refresh"));
+    }
+
+    #[test]
+    fn changed_account_identity_never_reaches_secret_store() {
+        let mut grant = renewable();
+        let mut persisted = false;
+        let result = grant.refresh_with(
+            |_| Ok(rotated("new-refresh")),
+            |_, _| Ok("alice@example.org".into()),
+            |_| {
+                persisted = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!persisted);
+        assert_eq!(grant.tokens().user.as_deref(), Some("Alice@example.org"));
+        assert_eq!(grant.tokens().access, "old-access");
     }
 
     #[test]
@@ -397,6 +459,7 @@ mod tests {
             grant
                 .refresh_with(
                     |_| Ok(rotated("old-refresh")),
+                    |_, _| Ok("Alice@example.org".into()),
                     |_| {
                         persisted = true;
                         Ok(())
