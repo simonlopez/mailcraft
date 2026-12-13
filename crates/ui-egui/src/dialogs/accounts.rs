@@ -22,6 +22,54 @@ pub(super) fn draw(ui: &mut Ui, d: &mut Dialog, s: &Session, t: &Tokens, acts: &
     match d {
         Dialog::AddAccount(f) if f.calendar_only => super::dav::add_calendar_only(ui, f, t, acts),
         Dialog::AddAccount(f) => add_account(ui, f, s, t, acts),
+        Dialog::PublicSignIn { account } => {
+            ui.set_width(crate::sizes::DIALOG_M);
+            title(ui, t, "Sign in again");
+            let Some(config) = s.account(account).map(|a| &a.config) else { return false };
+            about(ui, t, &config.email);
+            about(ui, t, &format!("User name: {}", config.oauth_user.as_deref().unwrap_or_default()));
+            about(ui, t, tl!("Review the authorization server again. Your existing service selection and user name will not change."));
+            if let Some(url) = &config.jmap {
+                about(ui, t, &format!("JMAP: {url}"));
+            } else if !config.is_local() {
+                let (name, server) = config.pop.as_ref().map_or(("IMAP", &config.imap), |pop| ("POP3", pop));
+                about(ui, t, &format!("{name}: {}:{}", server.host, server.port));
+                about(ui, t, &format!("SMTP: {}:{}", config.smtp.host, config.smtp.port));
+            }
+            if let Some(dav) = &config.dav {
+                for (name, url) in [("CalDAV", &dav.caldav), ("CardDAV", &dav.carddav)] {
+                    if !url.is_empty() {
+                        about(ui, t, &format!("{name}: {url}"));
+                    }
+                }
+            }
+            let email = config.email.trim().to_ascii_lowercase();
+            let approval = match s.discovered.get(&email) {
+                Some(Some((Some(candidate), source)))
+                    if candidate.oauth.as_deref() == Some("public-client") && source.starts_with("PACC OAuth: ") =>
+                {
+                    about(ui, t, source);
+                    Some(source)
+                }
+                Some(None) => {
+                    ui.spinner();
+                    about(ui, t, tl!("Looking for the authorization server…"));
+                    None
+                }
+                _ => {
+                    about(ui, t, tl!("No validated OAuth discovery was found."));
+                    if ui.button(tl!("Try again")).clicked() {
+                        acts.push(Action::Run("account.discoverPublicAgain", json!({"account": account})));
+                    }
+                    None
+                }
+            };
+            let (ok, cancel) = buttons(ui, t, "Approve and sign in", approval.is_some() && config.oauth_user.is_some());
+            if ok && let Some(approval) = approval {
+                acts.push(Action::Submit("account.signIn", json!({"account": account, "approval": approval})));
+            }
+            !cancel
+        }
         Dialog::Password { account, email, user, password, remember } => {
             ui.set_width(crate::sizes::DIALOG_S);
             title(ui, t, "Sign in again");

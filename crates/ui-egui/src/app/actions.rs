@@ -590,7 +590,7 @@ impl MailApp {
                 {
                     self.run("rules.run", json!({"index": at, "inbox": true}));
                 }
-                if id == "account.add"
+                if matches!(id, "account.add" | "account.addPublic")
                     && let Some(account) = v.get("account").and_then(Value::as_str)
                 {
                     self.account_added(account);
@@ -704,6 +704,11 @@ impl MailApp {
                 return;
             }
             _ => {}
+        }
+        if config.oauth.as_deref() == Some("public-client") {
+            self.run("account.discoverPublicAgain", json!({"account": id}));
+            self.ui.dialog = Some(Dialog::PublicSignIn { account: id.to_string() });
+            return;
         }
         // A Microsoft account with a password, which Microsoft refuses: Sign in with Microsoft.
         if config.oauth.is_some()

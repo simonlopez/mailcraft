@@ -68,6 +68,8 @@ pub enum Dialog {
         /// A portable copy's box: keep it in this computer's keychain (issue #260).
         remember: bool,
     },
+    /// Review fresh public-client OAuth discovery for the existing account.
+    PublicSignIn { account: String },
     /// Deleting for good, asked first: `count` messages, the selection's, or (`one`) a row's own
     /// Delete button's message alone.
     ConfirmDelete {
@@ -390,6 +392,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, s: &Session, pics: &mut crate::reading::Pic
         Dialog::OpenDataFile { .. } | Dialog::StopImport { .. } | Dialog::ImportDone { .. } => importing::draw(ui, d, s, t, acts),
         Dialog::AddAccount(..)
         | Dialog::Password { .. }
+        | Dialog::PublicSignIn { .. }
         | Dialog::RemoveAccount { .. }
         | Dialog::MailboxClosed { .. }
         | Dialog::GraphCalendar { .. }

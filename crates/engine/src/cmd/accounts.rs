@@ -77,9 +77,41 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         })
         .params(r#"{"account": string}"#)
         .asks(),
+        CommandSpec::new("account.discoverPublicAgain", "Refresh OAuth account discovery", "File › Accounts", |s, v| {
+            let config = s.config_of(p::req_str(v, "account")?)?;
+            if config.oauth.as_deref() != Some("public-client") || s.jmap_only {
+                return Err(CmdError::Params("this is not a native public-client OAuth account".into()));
+            }
+            let email = config.email.trim().to_ascii_lowercase();
+            let rules = s.discover_rules();
+            s.discovered.insert(email.clone(), None);
+            s.push_job(mailcraft_model::Job::Discover { email, rules });
+            Ok(json!({"pending": true}))
+        })
+        .params(r#"{"account": string}"#),
         CommandSpec::new("account.signIn", "Sign in with the browser", "File › Accounts", |s, v| {
             let id = p::req_str(v, "account")?;
             let config = s.config_of(id)?;
+            if config.oauth.as_deref() == Some("public-client") {
+                if s.jmap_only || !s.oauth_available.iter().any(|p| p == "public-client") || config.oauth_user.is_none() {
+                    return Err(CmdError::Params("native OAuth requires a desktop account with an approved user name".into()));
+                }
+                let approval = p::req_str(v, "approval")?;
+                let email = config.email.trim().to_ascii_lowercase();
+                let valid = matches!(
+                    s.discovered.get(&email),
+                    Some(Some((Some(candidate), source))) if candidate.oauth.as_deref() == Some("public-client")
+                        && source == approval && source.starts_with("PACC OAuth: ")
+                );
+                if !valid {
+                    return Err(CmdError::Params("refresh discovery and approve the OAuth authorization server again".into()));
+                }
+                // Keep the existing identity and service selection. The network
+                // worker must revalidate them before registration or exchange.
+                let rules = s.discover_rules();
+                s.push_job(mailcraft_model::Job::SignInPublic { account: config, rules, approval: approval.into() });
+                return Ok(json!({"signingIn": id}));
+            }
             if config.oauth.is_none() {
                 // A Microsoft account signing in with a password (refused there) switches over.
                 if mailcraft_model::microsoft_password_account(&config) {
@@ -578,6 +610,9 @@ pub(super) fn set_password(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`password` is empty".into()));
     }
     let config = s.config_of(id)?;
+    if config.oauth.as_deref() == Some("public-client") {
+        return Err(CmdError::Params("public-client OAuth accounts must sign in through the browser".into()));
+    }
     let before = s.jobs.len();
     let done = s.update_account(config.clone(), Some(pw.to_string()))?;
     // A portable copy keeps passwords in memory unless asked to keep one on this computer

@@ -141,4 +141,18 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     s.apply(Event::SignedIn { account: id.clone(), user: Some(email.into()) });
     assert_eq!(s.account(&id).unwrap().config.oauth_user.as_deref(), Some(email));
     assert!(s.take_jobs().iter().any(|j| matches!(j, Job::StartPublic { account, .. } if account.id == id)));
+
+    // Reauthorization requires refreshed discovery and explicit approval;
+    // it cannot change the user name or selected services via command params.
+    assert!(s.run("account.signIn", &json!({"account": id})).is_err());
+    assert!(s.run("account.setPassword", &json!({"account": id, "password": "do-not-store"})).is_err());
+    let saved = s.account(&id).unwrap().config.clone();
+    s.run("account.discoverPublicAgain", &json!({"account": id})).unwrap();
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::Discover { email: asked, .. } if asked == email)));
+    assert!(s.run("account.signIn", &json!({"account": id, "approval": approval})).is_err());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(saved.clone())), source: approval.into() });
+    s.run("account.signIn", &json!({"account": id, "approval": approval, "username": "wrong"})).unwrap();
+    assert!(
+        s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, .. } if account == &saved))
+    );
 }
