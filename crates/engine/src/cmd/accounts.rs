@@ -316,15 +316,12 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         None
     };
     let plain = local || jmap.is_some() || graph.is_some() || ews.is_some();
-    if !plain
-        && matches!(s.discovered.get(&email.trim().to_ascii_lowercase()), Some(Some((Some(_), source))) if source.starts_with("PACC (partial)"))
+    if !plain && matches!(s.discovered.get(&email.trim().to_ascii_lowercase()), Some(Some((Some(_), source))) if source.starts_with("PACC (partial)"))
     {
         // A partial discovery cannot be completed by the usual implicit guesses in
         // account.check/add. Require the caller to choose both endpoints explicitly.
         let (host, port) = if pop.is_some() { ("popHost", "popPort") } else { ("imapHost", "imapPort") };
-        let named = |host, port| {
-            p::str(v, host).is_some_and(|h| !h.trim().is_empty()) && p::u64(v, port).is_some_and(|p| (1..=65535).contains(&p))
-        };
+        let named = |host, port| p::str(v, host).is_some_and(|h| !h.trim().is_empty()) && p::u64(v, port).is_some_and(|p| (1..=65535).contains(&p));
         if !named(host, port) || !named("smtpHost", "smtpPort") {
             return Err(CmdError::Params("partial PACC discovery: choose both incoming and outgoing server names and ports".into()));
         }

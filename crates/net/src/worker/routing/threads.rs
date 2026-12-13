@@ -46,10 +46,7 @@ fn probe_password(protocol: &str, server: &mailcraft_model::ServerConfig) -> cra
 /// Record the result of anonymous probes in the discovery source, without copying
 /// untrusted server replies into the UI/log. Retain the advertised candidates so
 /// a temporary outage cannot be mistaken for an instruction to guess another host.
-fn probe_pacc_mail(
-    found: &mut crate::autoconfig::Found,
-    mut probe: impl FnMut(&str, &mailcraft_model::ServerConfig) -> crate::Result<bool>,
-) {
+fn probe_pacc_mail(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&str, &mailcraft_model::ServerConfig) -> crate::Result<bool>) {
     let c = &found.config;
     let endpoints = [("IMAP", Some(&c.imap)), ("POP3", c.pop.as_ref()), ("SMTP", Some(&c.smtp))];
     for (protocol, endpoint) in endpoints {
@@ -64,10 +61,7 @@ fn probe_pacc_mail(
 }
 
 /// Probe the actual PACC DAV candidates, not guessed/manual addresses.
-fn probe_pacc_dav(
-    found: &mut crate::autoconfig::Found,
-    mut probe: impl FnMut(&str) -> crate::Result<(String, &'static str)>,
-) {
+fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&str) -> crate::Result<(String, &'static str)>) {
     let c = &mut found.config;
     let mut results = std::collections::HashMap::<String, (Option<String>, &'static str)>::new();
     for settings in [&mut c.pacc_dav_tls13, &mut c.jmap_dav_fallback].into_iter().flatten() {

@@ -57,7 +57,9 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     // Outlook.com, Hotmail and Live take no passwords from mail apps any more.
     let consumer = !matches!(f.kind, AccountKind::Jmap | AccountKind::Ews) && mailcraft_engine::model::microsoft_consumer(&f.email);
     let provider = browser_sign_in(f, s);
-    if pacc_ready(f, s) && let Some(p) = browser_note(ui, f, t, consumer, provider) {
+    if pacc_ready(f, s)
+        && let Some(p) = browser_note(ui, f, t, consumer, provider)
+    {
         submit_signed_in(f, p, acts);
     }
     // A Google address signing in with a password: an app password, before it's refused.
@@ -325,7 +327,9 @@ fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
         }
         // These alternatives already share the approved Session origin, and
         // are used only if the corresponding authenticated JMAP service is absent.
-        if config.jmap.as_ref() == Some(url) && let Some(dav) = &config.jmap_dav_fallback {
+        if config.jmap.as_ref() == Some(url)
+            && let Some(dav) = &config.jmap_dav_fallback
+        {
             for (name, address) in [("CalDAV", &dav.caldav), ("CardDAV", &dav.carddav)] {
                 if !address.is_empty() {
                     about(ui, t, &format!("{name}: {address}"));
@@ -350,9 +354,8 @@ fn pacc_selected(f: &AccountForm, s: &Session) -> Vec<(&'static str, ServerConfi
     }
     let email = f.email.trim().to_ascii_lowercase();
     let Some(Some((Some(config), _))) = s.discovered.get(&email) else { return Vec::new() };
-    let endpoint = |host: &str, port: &str, security| {
-        ServerConfig { host: host.trim().to_string(), port: port.trim().parse().unwrap_or_default(), security }
-    };
+    let endpoint =
+        |host: &str, port: &str, security| ServerConfig { host: host.trim().to_string(), port: port.trim().parse().unwrap_or_default(), security };
     let incoming = if f.kind == AccountKind::Pop {
         ("POP3", endpoint(&f.pop_host, &f.pop_port, f.pop_security))
     } else {
@@ -440,10 +443,7 @@ fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, sa
         if chosen != f.kind {
             f.kind_chosen = true;
             f.select_kind(chosen);
-            if chosen == AccountKind::Pop
-                && f.pop_host.is_empty()
-                && !f.found_source.as_deref().is_some_and(|s| s.starts_with("PACC (partial)"))
-            {
+            if chosen == AccountKind::Pop && f.pop_host.is_empty() && !f.found_source.as_deref().is_some_and(|s| s.starts_with("PACC (partial)")) {
                 f.guess_pop();
             }
         }

@@ -199,8 +199,11 @@ fn jmap_preview_is_read_only_and_dav_takes_precedence() {
 fn unavailable_dav_does_not_block_independent_jmap_contacts() {
     use mailcraft_model::pim::{BookInfo, JmapPreview};
     let mut s = Session::blank();
-    let id = s.run("account.add", &json!({"email": "ana@example.org", "password": "pw", "jmap": "https://mail.example.org/session"}))
-        .unwrap()["account"].as_str().unwrap().to_string();
+    let id =
+        s.run("account.add", &json!({"email": "ana@example.org", "password": "pw", "jmap": "https://mail.example.org/session"})).unwrap()["account"]
+            .as_str()
+            .unwrap()
+            .to_string();
     s.apply(Event::DavSynced { account: id.clone(), sync: Box::new(sync(served(1), Vec::new())) });
     let home = s.pim[&id].caldav_home.clone();
     let checked = s.pim[&id].dav_checked;

@@ -146,9 +146,11 @@ fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Respo
         }
         let status = match response.status {
             401 => {
-                let basic = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate")).any(|(_, v)| {
-                    crate::http::auth::challenges(v).iter().any(|(scheme, _)| scheme == "basic")
-                });
+                let basic = response
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate"))
+                    .any(|(_, v)| crate::http::auth::challenges(v).iter().any(|(scheme, _)| scheme == "basic"));
                 if basic || digest::challenge(&response.headers).is_some() { "password available" } else { "no compatible password" }
             }
             207 => "anonymous DAV response",
@@ -191,11 +193,13 @@ mod pacc_probe_tests {
     fn rejects_other_origins_and_bounds_redirects() {
         for target in ["https://other.example.org/dav/", "https://mail.example.org:8443/dav/", "http://mail.example.org/dav/"] {
             let mut asked = 0;
-            assert!(probe_pacc_with("https://mail.example.org/dav/", |_| {
-                asked += 1;
-                Ok(redirect(target))
-            })
-            .is_err());
+            assert!(
+                probe_pacc_with("https://mail.example.org/dav/", |_| {
+                    asked += 1;
+                    Ok(redirect(target))
+                })
+                .is_err()
+            );
             assert_eq!(asked, 1);
         }
         assert!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(redirect("/loop"))).is_err());

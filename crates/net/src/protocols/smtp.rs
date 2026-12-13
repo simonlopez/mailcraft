@@ -268,10 +268,7 @@ fn pacc_compatible(offers: &Offers, method: SignInMethod, oauth: bool) -> bool {
 /// Unlike manual SMTP accounts, a missing AUTH extension is not an implicit relay.
 fn pacc_sign_in(offers: &Offers, sign_in: &SignIn<'_>) -> Result<()> {
     if sign_in.user.is_empty() || !pacc_compatible(offers, sign_in.method, sign_in.oauth) {
-        return Err(NetError::Auth(format!(
-            "the PACC submission server offers no compatible sign-in; it offers: {}",
-            names(&offers.sign_ins())
-        )));
+        return Err(NetError::Auth(format!("the PACC submission server offers no compatible sign-in; it offers: {}", names(&offers.sign_ins()))));
     }
     Ok(())
 }
