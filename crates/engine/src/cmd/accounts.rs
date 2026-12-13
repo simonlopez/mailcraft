@@ -325,13 +325,15 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         .or_else(|| (graph.is_some() && password.as_deref().is_none_or(str::is_empty)).then(|| "microsoft".to_string()));
     // Only the discovery result for this address and the selected Session URL can
     // supply automatic DAV alternatives. Manual URLs and the browser remain separate.
-    let jmap_dav_fallback = jmap.as_ref().and_then(|endpoint| {
+    let discovered_jmap = jmap.as_ref().and_then(|endpoint| {
         if s.jmap_only {
             return None;
         }
         let Some(Some((Some(discovered), _))) = s.discovered.get(&email.trim().to_ascii_lowercase()) else { return None };
-        if discovered.jmap.as_ref() == Some(endpoint) { discovered.jmap_dav_fallback.clone() } else { None }
+        (discovered.jmap.as_ref() == Some(endpoint)).then_some(discovered)
     });
+    let jmap_tls13 = discovered_jmap.is_some_and(|c| c.jmap_tls13);
+    let jmap_dav_fallback = discovered_jmap.and_then(|c| c.jmap_dav_fallback.clone());
     let config = AccountConfig {
         id: String::new(),
         name: p::str(v, "name").map(str::to_string).unwrap_or(guess.name.clone()),
@@ -351,6 +353,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         color: 0,
         oauth,
         jmap,
+        jmap_tls13,
         graph,
         ews,
         pop,
@@ -572,6 +575,7 @@ pub(super) fn updated_account(s: &Session, v: &Value) -> Result<(AccountConfig, 
     }
     if c.jmap != previous_jmap {
         c.jmap_dav_fallback = None;
+        c.jmap_tls13 = false;
     }
     if let Some(u) = p::str(v, "ews").map(str::trim).filter(|u| !u.is_empty())
         && c.ews.is_some()

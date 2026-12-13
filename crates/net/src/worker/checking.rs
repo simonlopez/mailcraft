@@ -69,7 +69,7 @@ fn incoming(acc: &AccountConfig, secret: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(url) = &acc.jmap {
-        jmap::Client::connect(url, user, secret, false)?;
+        jmap::Client::connect_with_tls(url, user, secret, false, acc.jmap_tls13)?;
         return Ok(());
     }
     let mut c = Client::connect_trusting(&acc.imap, crate::stream::Trusted::of(acc))?;

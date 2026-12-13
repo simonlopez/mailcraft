@@ -288,7 +288,8 @@ impl Worker {
             return Ok(());
         }
         if let Some(url) = &self.acc.jmap {
-            self.conn = Some(Conn::Jmap(jmap::Client::connect(url, &user, &secret, self.acc.oauth.is_some())?));
+            let client = jmap::Client::connect_with_tls(url, &user, &secret, self.acc.oauth.is_some(), self.acc.jmap_tls13)?;
+            self.conn = Some(Conn::Jmap(client));
             self.signed_in();
             return Ok(());
         }

@@ -52,15 +52,22 @@ fn discovered_jmap_dav_fallback_is_saved_separately_and_not_used_for_manual_sess
     };
     let mut found = mailcraft_model::AccountConfig::guess(email);
     found.jmap = Some(endpoint.into());
+    found.jmap_tls13 = true;
     found.jmap_dav_fallback = Some(fallback.clone());
     s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
     let id = s.run("account.add", &json!({"email": email, "password": "pw", "jmap": endpoint})).unwrap()["account"].as_str().unwrap().to_string();
     let config = &s.account(&id).unwrap().config;
     assert_eq!(config.jmap_dav_fallback.as_ref(), Some(&fallback));
+    assert!(config.jmap_tls13);
     assert!(config.dav.is_none());
     let root = s.store.as_ref().unwrap().root().to_path_buf();
     let again = Session::open(Some(Store::open(&root).unwrap()), mailcraft_model::dates::Clock::new(NOW, 0));
     assert_eq!(again.account(&id).unwrap().config.jmap_dav_fallback.as_ref(), Some(&fallback));
+    assert!(again.account(&id).unwrap().config.jmap_tls13);
+    s.run("account.update", &json!({"account": id, "jmap": "https://manual.example.org/session"})).unwrap();
+    let changed = &s.account(&id).unwrap().config;
+    assert!(!changed.jmap_tls13);
+    assert!(changed.jmap_dav_fallback.is_none());
 
     let mut manual = Session::blank();
     manual.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found)), source: "PACC".into() });
@@ -69,6 +76,7 @@ fn discovered_jmap_dav_fallback_is_saved_separately_and_not_used_for_manual_sess
         .unwrap()
         .to_string();
     assert!(manual.account(&id).unwrap().config.jmap_dav_fallback.is_none());
+    assert!(!manual.account(&id).unwrap().config.jmap_tls13);
 }
 
 #[test]

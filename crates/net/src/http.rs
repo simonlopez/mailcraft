@@ -527,8 +527,16 @@ pub struct EventStream<S> {
 
 /// Open an event stream: a GET that must answer 200 with `text/event-stream`.
 pub fn open_events(url: &str, headers: &[(&str, &str)]) -> Result<EventStream<Stream>> {
+    open_events_with_tls(url, headers, false)
+}
+
+pub(crate) fn open_events_tls13(url: &str, headers: &[(&str, &str)]) -> Result<EventStream<Stream>> {
+    open_events_with_tls(url, headers, true)
+}
+
+fn open_events_with_tls(url: &str, headers: &[(&str, &str)], tls13: bool) -> Result<EventStream<Stream>> {
     let u = Url::parse(url)?;
-    let mut s = connect(&u, false)?;
+    let mut s = if tls13 { connect_tls13(&u)? } else { connect(&u, false)? };
     let mut req = Request::get(url, MAX_EVENT).header("Accept", "text/event-stream").header("Cache-Control", "no-cache");
     for (k, v) in headers {
         req = req.header(k, v);

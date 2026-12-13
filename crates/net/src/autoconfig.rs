@@ -280,6 +280,7 @@ pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
 fn with_jmap_candidate(email: &str, traditional: Option<Found>, jmap: Option<JmapCandidate>) -> Option<Found> {
     let Some(candidate) = jmap else { return traditional };
     let mut found = traditional.unwrap_or_else(|| Found { config: AccountConfig::guess(email), source: "guessed IMAP/SMTP settings".into() });
+    found.config.jmap_tls13 = candidate.source == "JMAP PACC";
     found.config.jmap = Some(candidate.session_url);
     found.source = format!("{}; {}", found.source, candidate.source);
     Some(found)
@@ -513,6 +514,9 @@ mod jmap_discovery_tests {
         assert_eq!(merged.config.imap, traditional.imap);
         assert_eq!(merged.config.smtp, traditional.smtp);
         assert_eq!(merged.config.jmap.as_deref(), Some(candidate.session_url.as_str()));
+        assert!(!merged.config.jmap_tls13);
+        let pacc = JmapCandidate { source: "JMAP PACC", ..candidate.clone() };
+        assert!(with_jmap_candidate(email, None, Some(pacc)).unwrap().config.jmap_tls13);
         let only = with_jmap_candidate(email, None, Some(candidate)).unwrap();
         assert_eq!(only.config.imap, AccountConfig::guess(email).imap);
         assert!(only.source.contains("guessed IMAP/SMTP"));
