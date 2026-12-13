@@ -42,10 +42,16 @@ fn browser_discovery_requires_approval_and_authenticated_check() {
     assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
     let l = look(&s, &mut d, Some("Use this JMAP server › Connect"));
     assert!(l.acts.iter().any(|a| a.starts_with("submit account.check") && a.contains(URL)), "{}", l.dump());
+
+    // A different address invalidates an approved candidate before a check starts.
+    let mut d = add("zoe@example.org", false, |_| {});
+    let _ = look(&s, &mut d, Some("Use this JMAP server"));
     if let Dialog::AddAccount(f) = &mut d {
         f.email = "kim@example.net".into();
     }
-    assert_eq!(look(&s, &mut d, None).params["jmap"], "");
+    let l = look(&s, &mut d, None);
+    assert_eq!(l.params["jmap"], "");
+    assert!(l.params.get("imapHost").is_none());
 }
 
 #[test]

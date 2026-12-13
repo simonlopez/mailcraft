@@ -105,7 +105,7 @@ pub async fn probe_jmap(url: &str) -> Result<bool> {
 
 async fn read_response(resp: web_sys::Response, max: usize) -> Result<Response> {
     let status = resp.status();
-    let too_big = || Error::Protocol(format!("the answer is larger than {} bytes", max));
+    let too_big = || Error::Protocol(format!("the answer is larger than {max} bytes"));
     // Refused before reading when the server says how big it is; otherwise counted as it
     // comes, so a body past the cap is never held whole.
     let said = resp.headers().get("Content-Length").ok().flatten().and_then(|n| n.trim().parse::<u64>().ok());
