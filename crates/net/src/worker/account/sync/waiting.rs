@@ -286,6 +286,10 @@ impl Worker {
         let end = Instant::now() + IDLE_FOR;
         let mut changed = false;
         while Instant::now() < end && !changed {
+            if !self.public_connection_current() {
+                self.conn = None;
+                return true;
+            }
             self.drain(rx);
             if self.closed || !self.queue.is_empty() || self.kept.aside.ended(&self.filing) {
                 return true;

@@ -19,6 +19,11 @@ impl Worker {
     /// accounts, and Google's signed in with OAuth). An Exchange account's are read a step at a
     /// time, its mail looked at between ([`Worker::between_pim_steps`]; jobs too, from `rx`).
     pub(in crate::worker) fn sync_dav(&mut self, rx: Option<&Receiver<Job>>) {
+        // Public-client PIM permissions and separate DAV resources must be
+        // wired explicitly; do not enter a password or legacy-provider path.
+        if crate::worker::public_oauth::is_public(&self.acc) {
+            return;
+        }
         // Exchange Online: its calendars, contacts and tasks through Graph.
         if matches!(self.conn, Some(Conn::Graph(_))) {
             let pim = self.pim_taken_in();
@@ -171,6 +176,9 @@ impl Worker {
     /// A client for the account's calendar server, signed in as its settings say: as the mail
     /// server is, with the calendar server's own user name and password, or with an OAuth Bearer token.
     pub(in crate::worker) fn dav_client(&mut self) -> Result<crate::dav::Dav> {
+        if crate::worker::public_oauth::is_public(&self.acc) {
+            return Err(NetError::Refused("public-client OAuth DAV worker integration is not available yet".into()));
+        }
         // Google: the mail's access token (refreshed as for mail), to Google's servers alone.
         if self.acc.oauth.as_deref() == Some("google") && self.acc.dav.as_ref().and_then(|d| d.username.as_ref()).is_none() {
             let token = self.secret()?;

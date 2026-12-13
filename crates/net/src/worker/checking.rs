@@ -18,6 +18,14 @@ impl Pool {
             let failed = || Checked::Failed { error: why.into(), at: CheckedAt::Other, certificate: None };
             return self.sink.emit(Event::AccountChecked { check, incoming: failed(), outgoing: failed() });
         }
+        if public_oauth::is_public(&account) {
+            let failed = || Checked::Failed {
+                error: "public-client OAuth settings require an explicitly approved authorization check".into(),
+                at: CheckedAt::Other,
+                certificate: None,
+            };
+            return self.sink.emit(Event::AccountChecked { check, incoming: failed(), outgoing: Checked::Skipped });
+        }
         let password = password.map(|p| p.0).or_else(|| self.creds.get(&account)).unwrap_or_default();
         let smtp_password = smtp_password.map(|p| p.0).or_else(|| self.creds.get_smtp(&account));
         let sink = self.sink.clone();

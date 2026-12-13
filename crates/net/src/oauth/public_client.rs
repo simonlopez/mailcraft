@@ -19,6 +19,9 @@ pub(crate) use sasl::bearer_refused;
 pub use saved::SavedGrant;
 pub use shared::SharedGrant;
 
+/// Account provider marker for the native PACC OAuth Public Client profile.
+pub const PROVIDER: &str = "public-client";
+
 /// A code accepted for this issuer and registration, consumed on exchange.
 /// Never expose it or the PKCE verifier in a debug representation.
 pub struct AuthorizationCode {
@@ -45,6 +48,30 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// A snapshot for checking the account's stored refresh-only credential.
+    pub(crate) fn saved(&self) -> Result<SavedGrant> {
+        SavedGrant::from_tokens(self, &self.tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mail_grant() -> Self {
+        use crate::autoconfig::oauth_public::MAIL;
+        Self {
+            token_url: "https://auth.example.org/token".into(),
+            client_id: "client".into(),
+            scope: MAIL.into(),
+            identity: UsernameEndpoint::test_endpoint(),
+            resources: vec!["https://mail.example.org/jmap".into()],
+            tokens: Tokens {
+                access: "access".into(),
+                refresh: Some("refresh".into()),
+                expires_at: i64::MAX,
+                granted: MAIL.into(),
+                user: Some("alice".into()),
+            },
+        }
+    }
+
     /// Current tokens, published only once the refresh token has been persisted.
     /// The caller still needs to enforce identity and authorized resource checks.
     pub fn tokens(&self) -> &Tokens {

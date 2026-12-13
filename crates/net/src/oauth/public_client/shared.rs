@@ -49,7 +49,12 @@ impl SharedGrant {
         }
     }
 
-    fn with<T>(
+    /// Check whether an established connection still carries the active, unexpired generation.
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        self.0.lock().is_ok_and(|state| state.generation == generation && state.grant.as_ref().is_some_and(|grant| !grant.tokens().expired()))
+    }
+
+    pub(crate) fn with<T>(
         &self,
         rejected: Option<u64>,
         refresh: impl FnOnce(&mut Grant) -> Result<()>,

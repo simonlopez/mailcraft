@@ -127,6 +127,19 @@ impl super::Worker {
     /// thread, which would stop drawing till it's answered. `false` when the keychain has no
     /// password: the account asks for one, and the pool forgets this thread.
     pub(super) fn settle_password(&mut self) -> bool {
+        if super::public_oauth::is_public(&self.acc) {
+            // The grant is supplied by its explicit authorization flow, never
+            // by the password slot (not even on a restart).
+            self.keychain.take();
+            if self.public_grant.is_none() {
+                self.public_needs_authorization();
+                return false;
+            }
+            if let Some(start) = self.quick_start.take() {
+                start();
+            }
+            return true;
+        }
         let Some(given) = self.keychain.take() else { return true };
         let Some(creds) = self.creds.clone() else { return true };
         let password = match given {

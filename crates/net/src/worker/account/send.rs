@@ -290,6 +290,12 @@ impl Worker {
     /// refresh token and the message tried once more.
     pub(crate) fn deliver(&mut self, raw: &[u8], from: &str, recipients: &[String], sent_folder: Option<&str>) -> Result<()> {
         match self.deliver_once(raw, from, recipients, sent_folder) {
+            Err(NetError::Auth(m)) if super::super::public_oauth::is_public(&self.acc) => {
+                // Renew for the next job, but do not immediately replay a public-client
+                // JMAP submission that might already have made a server-side change.
+                self.failed(NetError::Auth(m.clone()));
+                Err(NetError::Auth(m))
+            }
             Err(NetError::Auth(m)) if self.acc.oauth.is_some() => {
                 log::info!("{}: sending: token refused ({m}); refreshing it", self.acc.id);
                 self.renew_token()?;

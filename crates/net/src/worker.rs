@@ -166,6 +166,8 @@ pub struct Pool {
     rx: Receiver<Event>,
     workers: HashMap<String, Handle>,
     configs: HashMap<String, AccountConfig>,
+    /// Explicitly approved public-client grants, retained across worker restarts this run.
+    public_grants: HashMap<String, Arc<public_oauth::PublicAccount>>,
     pub opts: SyncOptions,
     /// Where ManageSieve listens on IMAP hosts (automatic replies); tests change it.
     pub sieve_port: u16,
@@ -237,6 +239,7 @@ impl Pool {
             rx,
             workers: HashMap::new(),
             configs: HashMap::new(),
+            public_grants: HashMap::new(),
             opts: SyncOptions::default(),
             sieve_port: crate::sieve::PORT,
             fetcher: None,
@@ -317,6 +320,7 @@ impl Pool {
         // (`credentials.rs`): the keychain may ask the user first (macOS, after an update), and
         // the window keeps drawing meanwhile.
         let mut w = Worker::main_connection(account.clone(), self.shared(), password.map(|p| p.0));
+        w.public_grant = self.public_for(&account);
         // No mail server (issue #61): its calendars and contacts are all its thread does.
         let calendars_only = account.is_calendar_only();
         if !calendars_only {
@@ -380,6 +384,7 @@ mod data_files;
 mod edits;
 mod indexing;
 mod keys;
+mod public_oauth;
 mod routing;
 
 /// The keychain entry of an account's calendar and contacts server's own password.
@@ -439,6 +444,8 @@ const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 struct Worker {
     acc: AccountConfig,
     auth: Arc<Mutex<Auth>>,
+    public_grant: Option<Arc<public_oauth::PublicAccount>>,
+    public_generation: Option<u64>,
     /// Set on an account's second connection: the main one's queue, for what this one leaves to
     /// it (a message that can't go yet, Sent Items to look at).
     main: Option<Sender<Job>>,
@@ -606,6 +613,7 @@ impl Worker {
     fn second_connection(&self, main: Sender<Job>, shared: Shared) -> Worker {
         let mut q = Worker::with(self.acc.clone(), self.auth.clone(), shared);
         q.main = Some(main);
+        q.public_grant = self.public_grant.clone();
         q.given_back = self.given_back.clone();
         q.whole_only = self.whole_only.clone();
         q.sieve_lock = self.sieve_lock.clone();
@@ -640,6 +648,8 @@ impl Worker {
         Worker {
             acc,
             auth,
+            public_grant: None,
+            public_generation: None,
             main: None,
             store,
             sink,

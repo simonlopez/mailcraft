@@ -1,0 +1,247 @@
+//! Native public-client account grants: explicit installation, worker ownership,
+//! and retirement. The account wizard must approve the actual endpoint and
+//! confirmed identity before installing a grant. No legacy password fallback.
+
+use super::*;
+use crate::autoconfig::oauth_public::MAIL;
+use crate::oauth::public_client::{Grant, PROVIDER, SharedGrant};
+
+pub(super) fn is_public(account: &AccountConfig) -> bool {
+    account.oauth.as_deref() == Some(PROVIDER)
+}
+
+fn missing() -> NetError {
+    NetError::Auth("the public-client OAuth account needs an approved authorization".into())
+}
+
+/// Retain the exact connection configuration approved with the grant. For this
+/// first worker integration only native JMAP is supported.
+pub(super) struct PublicAccount {
+    account: AccountConfig,
+    grant: SharedGrant,
+}
+
+impl PublicAccount {
+    fn new(account: &AccountConfig, grant: Grant, creds: &dyn Credentials) -> Result<Self> {
+        if account.id.is_empty()
+            || !is_public(account)
+            || !account.jmap_tls13
+            || account.pop.is_some()
+            || account.graph.is_some()
+            || account.ews.is_some()
+            || account.oauth_user.is_none()
+            || account.oauth_user != grant.tokens().user
+        {
+            return Err(missing());
+        }
+        let url = account.jmap.as_deref().ok_or_else(missing)?;
+        grant.http_bearer(&jmap::session_url(url), MAIL)?;
+        // Exchange/resume must already have saved this exact verified grant.
+        let stored = creds.load_public_grant(account)?.ok_or_else(missing)?;
+        if stored.encode()? != grant.saved()?.encode()? {
+            return Err(missing());
+        }
+        Ok(Self { account: account.clone(), grant: SharedGrant::new(grant) })
+    }
+
+    fn matches(&self, account: &AccountConfig) -> bool {
+        self.account.id == account.id && self.account.same_connection(account)
+    }
+}
+
+impl Pool {
+    /// Install a verified, already persisted grant for an explicitly approved
+    /// native JMAP account. The caller must complete authorization or freshly
+    /// revalidate and resume a saved grant first. The ordinary Start job then
+    /// attaches this same owner to both workers; no raw token is passed as a
+    /// password. Must not be called for a background replacement of a live grant.
+    pub fn install_public_grant(&mut self, account: &AccountConfig, grant: Grant) -> Result<()> {
+        if self.public_grants.contains_key(&account.id) {
+            return Err(NetError::Refused("retire the previous public-client OAuth authorization before replacing it".into()));
+        }
+        let approved = PublicAccount::new(account, grant, self.creds.as_ref())?;
+        self.stop(&account.id);
+        self.public_grants.insert(account.id.clone(), Arc::new(approved));
+        Ok(())
+    }
+
+    /// Retire the existing authorization before starting a new authorization
+    /// flow for this account. This may wait for an in-flight rotation to settle.
+    pub fn forget_public_authorization(&mut self, account: &AccountConfig) {
+        self.stop(&account.id);
+        self.retire_public(&account.id);
+        self.creds.delete_public_grant(account);
+    }
+
+    pub(super) fn public_for(&mut self, account: &AccountConfig) -> Option<Arc<PublicAccount>> {
+        let approved = self.public_grants.get(&account.id)?;
+        if approved.matches(account) {
+            return Some(approved.clone());
+        }
+        // A changed connection configuration cannot inherit the old approval.
+        self.retire_public(&account.id);
+        None
+    }
+
+    pub(super) fn retire_public(&mut self, id: &str) {
+        if let Some(approved) = self.public_grants.remove(id) {
+            approved.grant.retire();
+            self.creds.delete_public_grant(&approved.account);
+        }
+    }
+}
+
+impl Worker {
+    fn approved_public(&self) -> Result<(&PublicAccount, &dyn Credentials)> {
+        let approved = self.public_grant.as_deref().filter(|a| a.matches(&self.acc)).ok_or_else(missing)?;
+        let creds = self.creds.as_deref().ok_or_else(missing)?;
+        Ok((approved, creds))
+    }
+
+    pub(super) fn public_use<T>(&self, use_grant: impl FnOnce(&Grant) -> Result<T>) -> Result<(u64, T)> {
+        let (approved, creds) = self.approved_public()?;
+        approved.grant.with(None, |grant| self.rotate_public(creds, grant), use_grant)
+    }
+
+    pub(super) fn open_public(&mut self) -> Result<()> {
+        self.public_generation = None;
+        let url = self.acc.jmap.as_deref().ok_or_else(missing)?;
+        // Keep the generation even if the server refuses its access token.
+        let (generation, client) = self.public_use(|grant| Ok(jmap::Client::connect_oauthbearer(url, grant)))?;
+        self.public_generation = Some(generation);
+        self.conn = Some(Conn::Jmap(client?));
+        Ok(())
+    }
+
+    pub(super) fn renew_public(&self, generation: u64) -> Result<()> {
+        let (approved, creds) = self.approved_public()?;
+        approved.grant.with(Some(generation), |grant| self.rotate_public(creds, grant), |_| Ok(()))?;
+        Ok(())
+    }
+
+    fn rotate_public(&self, creds: &dyn Credentials, grant: &mut Grant) -> Result<()> {
+        grant.refresh(|saved| creds.save_public_grant(&self.acc, saved)).inspect_err(|_| {
+            // The refresh request may have consumed the old token. Forget its
+            // stored copy while still holding the shared grant's rotation lock.
+            creds.delete_public_grant(&self.acc);
+        })
+    }
+
+    pub(super) fn public_connection_current(&self) -> bool {
+        !is_public(&self.acc)
+            || self.public_generation.is_some_and(|generation| {
+                self.approved_public().is_ok_and(|(approved, _)| approved.grant.is_current(generation))
+            })
+    }
+
+    pub(super) fn fresh_public(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        match self.public_use(|_| Ok(())) {
+            Ok((generation, ())) if Some(generation) == self.public_generation => {}
+            Ok(_) => {
+                // A scoped JMAP transport cannot have its raw token replaced.
+                // Reopen it with the verified current grant on the next job.
+                self.conn = None;
+                self.public_generation = None;
+            }
+            Err(_) => self.public_needs_authorization(),
+        }
+    }
+
+    pub(super) fn public_needs_authorization(&mut self) {
+        self.conn = None;
+        self.public_generation = None;
+        self.auth_failed = true;
+        self.status(SyncStatus::NeedsPassword { error: "the public-client OAuth account needs authorization again".into() });
+    }
+
+    pub(super) fn public_refused(&mut self) {
+        self.conn = None;
+        if !self.token_retried
+            && let Some(generation) = self.public_generation.take()
+            && self.renew_public(generation).is_ok()
+        {
+            self.token_retried = true;
+            let now = Instant::now();
+            self.next_attempt = self.renewals.connect_at(now);
+            if self.next_attempt > now {
+                self.status(NetError::Refused("the OAuth resource keeps refusing renewed access tokens; trying again later".into()).status());
+            } else {
+                self.status(SyncStatus::Connecting);
+            }
+        } else {
+            self.public_needs_authorization();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> AccountConfig {
+        AccountConfig {
+            id: "a1".into(),
+            email: "alice@example.org".into(),
+            oauth: Some(PROVIDER.into()),
+            oauth_user: Some("alice".into()),
+            jmap: Some("https://mail.example.org/jmap".into()),
+            jmap_tls13: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn public_worker_grant_requires_persistence_identity_and_approved_endpoint() {
+        let account = account();
+        let creds = MemoryCredentials::default();
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        creds.save_public_grant(&account, &Grant::test_mail_grant().saved().unwrap()).unwrap();
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+        let mut changed = account.clone();
+        changed.oauth_user = Some("other".into());
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        changed = account.clone();
+        changed.jmap = Some("https://other.example.org/jmap".into());
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        changed = account;
+        changed.jmap_tls13 = false;
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+    }
+
+    #[test]
+    fn public_worker_missing_grant_does_not_read_or_store_password() {
+        let account = account();
+        let creds = Arc::new(MemoryCredentials::default());
+        let pool = Pool::new(Store::memory(), creds.clone());
+        creds.set(&account, "legacy-password").unwrap();
+        let mut w = Worker::main_connection(account.clone(), pool.shared(), Some("given-password".into()));
+        assert!(!w.settle_password());
+        assert!(w.secret().is_err());
+        assert!(w.connect().is_err());
+        assert_eq!(creds.get(&account).as_deref(), Some("legacy-password"));
+    }
+
+    #[test]
+    fn public_worker_pair_shares_owner_and_configuration_changes_retire_it() {
+        let account = account();
+        let creds = Arc::new(MemoryCredentials::default());
+        let mut pool = Pool::new(Store::memory(), creds.clone());
+        let grant = Grant::test_mail_grant();
+        creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
+        pool.install_public_grant(&account, grant).unwrap();
+        let mut main = Worker::main_connection(account.clone(), pool.shared(), None);
+        main.public_grant = pool.public_for(&account);
+        let (tx, _) = mpsc::channel();
+        let quick = main.second_connection(tx, pool.shared());
+        assert!(Arc::ptr_eq(main.public_grant.as_ref().unwrap(), quick.public_grant.as_ref().unwrap()));
+        assert_eq!(main.public_use(|_| Ok(())).unwrap().0, quick.public_use(|_| Ok(())).unwrap().0);
+        let mut changed = account.clone();
+        changed.jmap = Some("https://mail.example.org/jmap/changed".into());
+        assert!(pool.public_for(&changed).is_none());
+        assert!(main.public_use(|_| Ok(())).is_err());
+        assert!(creds.load_public_grant(&account).unwrap().is_none());
+    }
+}

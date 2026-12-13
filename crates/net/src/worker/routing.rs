@@ -332,7 +332,9 @@ impl Pool {
     /// An account started while working offline: remembered (and its password kept) for when
     /// that's turned off.
     fn start_when_online(&mut self, account: AccountConfig, password: Option<Secret>) {
-        if let Some(p) = &password
+        let _ = self.public_for(&account);
+        if !public_oauth::is_public(&account)
+            && let Some(p) = &password
             && let Err(e) = self.creds.set(&account, &p.0)
         {
             self.sink.not_kept(&account.id, "the password", &e);
@@ -370,6 +372,7 @@ impl Pool {
     fn remove_account(&mut self, account: &str) {
         self.forget_saves(account);
         self.stop(account);
+        self.retire_public(account);
         self.indexer.stop(account);
         // An import into it is thrown away, its data file with it.
         self.stop_import(account, mailcraft_model::job::StopHow::Discard);

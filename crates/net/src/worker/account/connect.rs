@@ -25,7 +25,7 @@ const RENEWALS_WITHIN: Duration = Duration::from_secs(10 * 60);
 
 impl Renewals {
     /// A token was renewed at `now`: when its connection is made (`now`, or later).
-    fn connect_at(&mut self, now: Instant) -> Instant {
+    pub(in crate::worker) fn connect_at(&mut self, now: Instant) -> Instant {
         while self.0.front().is_some_and(|t| now.saturating_duration_since(*t) >= RENEWALS_WITHIN) {
             self.0.pop_front();
         }
@@ -87,6 +87,9 @@ impl Worker {
     /// What to sign in with: the password, or for OAuth accounts a current access token
     /// (refreshed from the stored refresh token when needed).
     pub(crate) fn secret(&mut self) -> Result<String> {
+        if super::super::public_oauth::is_public(&self.acc) {
+            return Err(NetError::Refused("public-client OAuth credentials require a scoped protocol connection".into()));
+        }
         // Held while refreshing: the account's other connection waits for the new token rather
         // than refreshing with the same old one.
         let mut auth = Auth::held(&self.auth);
@@ -122,6 +125,10 @@ impl Worker {
     /// Before each job: an OAuth account's Graph or JMAP connection carries the current access
     /// token, refreshed when it ran out by the wall clock (or by the account's other connection).
     pub(crate) fn fresh_token(&mut self) {
+        if super::super::public_oauth::is_public(&self.acc) {
+            self.fresh_public();
+            return;
+        }
         if self.acc.oauth.is_none() || !matches!(self.conn, Some(Conn::Graph(_) | Conn::Jmap(_))) {
             return;
         }
@@ -133,6 +140,9 @@ impl Worker {
 
     /// Drop the access token the server refused and fetch a new one with the refresh token.
     pub(crate) fn renew_token(&mut self) -> Result<String> {
+        if super::super::public_oauth::is_public(&self.acc) {
+            return Err(NetError::Refused("public-client OAuth renewal requires a connection generation".into()));
+        }
         Auth::held(&self.auth).access = None;
         let t = self.secret()?;
         self.use_token(&t);
@@ -156,6 +166,7 @@ impl Worker {
     pub(crate) fn failed(&mut self, e: NetError) {
         log::warn!("{}: {e}", self.acc.id);
         match e {
+            NetError::Auth(_) if super::super::public_oauth::is_public(&self.acc) => self.public_refused(),
             // Microsoft took the token but won't open the mailbox: nothing to retry until changed.
             NetError::Auth(m) | NetError::Bad(m) | NetError::No(m)
                 if self.acc.oauth.as_deref() == Some("microsoft") && microsoft_not_connected(&m) =>
@@ -235,6 +246,11 @@ impl Worker {
 
     fn open(&mut self) -> Result<()> {
         self.status(SyncStatus::Connecting);
+        if super::super::public_oauth::is_public(&self.acc) {
+            self.open_public()?;
+            self.signed_in();
+            return Ok(());
+        }
         let secret = self.secret()?;
         let user = self.acc.login_name().to_string();
         if let Some(url) = &self.acc.graph {
