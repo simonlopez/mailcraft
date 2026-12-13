@@ -57,7 +57,9 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     // Outlook.com, Hotmail and Live take no passwords from mail apps any more.
     let consumer = !matches!(f.kind, AccountKind::Jmap | AccountKind::Ews) && mailcraft_engine::model::microsoft_consumer(&f.email);
     let provider = browser_sign_in(f, s);
-    if let Some(p) = browser_note(ui, f, t, consumer, provider) {
+    if pacc_pending(f, s).is_empty()
+        && let Some(p) = browser_note(ui, f, t, consumer, provider)
+    {
         submit_signed_in(f, p, acts);
     }
     // A Google address signing in with a password: an app password, before it's refused.
@@ -77,6 +79,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
             checking::under(ui, t, &said, field);
         }
     }
+    offer_pacc_mail(ui, f, s, t);
     if f.kind != AccountKind::Pop {
         let mut on = f.online_only.unwrap_or(s.portable);
         online_only(ui, t, &mut on);
@@ -113,7 +116,9 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
                     ],
                     &shown.host,
                 );
-                f.check.ask(s, f.params(), acts);
+                if pacc_pending(f, s).is_empty() {
+                    f.check.ask(s, f.params(), acts);
+                }
             }
             checking::Chosen::Nothing => {}
         }
@@ -131,7 +136,8 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     let browser_only = f.kind == AccountKind::Graph || (consumer && provider.is_some());
     if browser_only {
         let label = tf!("Sign in with {provider}", provider = "Microsoft");
-        let (ok, cancel) = buttons(ui, t, &label, provider.is_some() && !f.email.trim().is_empty());
+        let ready = provider.is_some() && !f.email.trim().is_empty() && pacc_pending(f, s).is_empty();
+        let (ok, cancel) = buttons(ui, t, &label, ready);
         if ok && let Some(p) = provider {
             submit_signed_in(f, p, acts);
         }
@@ -147,6 +153,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         true
     };
     let ready = !running
+        && pacc_pending(f, s).is_empty()
         && complete
         && !consumer
         && !f.email.trim().is_empty()
@@ -194,6 +201,7 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
         }
         // Look the settings up once the address is typed (when the box is left).
         let email = f.email.trim().to_ascii_lowercase();
+        f.pacc_approved.retain(|(address, _)| address == &email);
         if (r.lost_focus() || (f.advanced && !s.jmap_only))
             && mailcraft_engine::model::addr::is_valid_email(&email)
             && !s.discovered.contains_key(&email)
@@ -323,6 +331,50 @@ fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
         f.kind_chosen = true;
         f.select_kind(AccountKind::Jmap);
         f.advanced = true;
+    }
+}
+
+/// Only the exact currently selected endpoints that the verified PACC document named.
+fn pacc_selected(f: &AccountForm, s: &Session) -> Vec<(&'static str, ServerConfig)> {
+    if !f.kind.imap_or_pop() {
+        return Vec::new();
+    }
+    let email = f.email.trim().to_ascii_lowercase();
+    let Some(Some((Some(config), _))) = s.discovered.get(&email) else { return Vec::new() };
+    let endpoint = |host: &str, port: &str, security| {
+        ServerConfig { host: host.trim().to_string(), port: port.trim().parse().unwrap_or_default(), security }
+    };
+    let incoming = if f.kind == AccountKind::Pop {
+        ("POP3", endpoint(&f.pop_host, &f.pop_port, f.pop_security))
+    } else {
+        ("IMAP", endpoint(&f.imap_host, &f.imap_port, f.imap_security))
+    };
+    let outgoing = ("SMTP", endpoint(&f.smtp_host, &f.smtp_port, f.smtp_security));
+    [incoming, outgoing].into_iter().filter(|(_, server)| config.pacc_mail_tls13.contains(server)).collect()
+}
+
+fn pacc_pending(f: &AccountForm, s: &Session) -> Vec<(&'static str, ServerConfig)> {
+    let email = f.email.trim().to_ascii_lowercase();
+    pacc_selected(f, s).into_iter().filter(|(_, server)| !f.pacc_approved.contains(&(email.clone(), server.clone()))).collect()
+}
+
+/// Approval is per service, address, host, port and security, never per provider.
+fn offer_pacc_mail(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
+    let email = f.email.trim().to_ascii_lowercase();
+    let selected = pacc_selected(f, s);
+    f.pacc_approved.retain(|(address, server)| address == &email && selected.iter().any(|(_, current)| current == server));
+    let pending = pacc_pending(f, s);
+    if pending.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    about(ui, t, tl!("Use your mail service's server?"));
+    about(ui, t, tl!("Only use this server if you trust it with your password."));
+    for (protocol, server) in pending {
+        let label = format!("{protocol}: {}:{} (TLS 1.3)", server.host, server.port);
+        if ui.add_enabled(!f.check.running(s), egui::Button::new(label)).clicked() {
+            f.pacc_approved.push((email.clone(), server));
+        }
     }
 }
 

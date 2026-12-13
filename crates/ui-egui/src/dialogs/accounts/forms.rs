@@ -31,6 +31,8 @@ pub struct AccountForm {
     /// The email and endpoint last discovered; approval belongs to this exact pair.
     pub jmap_candidate: Option<(String, String)>,
     pub jmap_approved: bool,
+    /// Explicit approval of individual discovered PACC mail endpoints for this address.
+    pub pacc_approved: Vec<(String, mailcraft_engine::model::ServerConfig)>,
     /// Keep the other protocol's user name when switching to or from JMAP.
     pub other_username: String,
     /// EWS: the Exchange server's address or name (empty: Autodiscover finds it).

@@ -153,6 +153,29 @@ fn partial_pacc_keeps_missing_servers_empty_until_entered_manually() {
 }
 
 #[test]
+fn pacc_mail_endpoints_need_independent_approval_before_checking() {
+    let mut s = session();
+    let mut config = AccountConfig::guess("zoe@example.org");
+    config.imap = ServerConfig { host: "mail.provider.example".into(), port: 993, security: Security::Tls };
+    config.smtp = ServerConfig { host: "submit.provider.example".into(), port: 465, security: Security::Tls };
+    config.pop = Some(ServerConfig { host: "mail.provider.example".into(), port: 995, security: Security::Tls });
+    config.pacc_mail_tls13 = vec![config.imap.clone(), config.smtp.clone(), config.pop.clone().unwrap()];
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config), "PACC".into())));
+    let mut d = add("zoe@example.org", true, |_| {});
+    let l = look(&s, &mut d, Some("Connect"));
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    let l = look(&s, &mut d, Some("IMAP: mail.provider.example:993 (TLS 1.3) › Connect"));
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    let l = look(&s, &mut d, Some("SMTP: submit.provider.example:465 (TLS 1.3)"));
+    assert!(!l.has("IMAP: mail.provider.example:993 (TLS 1.3)"));
+    let l = look(&s, &mut d, Some("IMAP and SMTP › POP and SMTP › Connect"));
+    assert!(l.has("POP3: mail.provider.example:995 (TLS 1.3)"));
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    let l = look(&s, &mut d, Some("POP3: mail.provider.example:995 (TLS 1.3) › Connect"));
+    assert!(l.acts.iter().any(|a| a.starts_with("submit account.check")));
+}
+
+#[test]
 fn discovered_dav_is_not_forwarded_after_manual_server_or_address_changes() {
     let mut s = session();
     let mut config = AccountConfig::guess("zoe@example.org");
