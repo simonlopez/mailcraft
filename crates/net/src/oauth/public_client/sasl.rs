@@ -77,6 +77,7 @@ mod tests {
             scope: MAIL.into(),
             identity: UsernameEndpoint::test_endpoint(),
             resources: vec!["mail.example.org".into()],
+            account_binding: None,
             tokens: Tokens {
                 access: "access".into(),
                 refresh: Some("refresh".into()),

@@ -171,6 +171,7 @@ pub(super) async fn job(sh: &Rcs, id: &str, j: Job) {
             Event::Identity { account: id.to_string(), chain: Vec::new(), older: Vec::new(), for_reading: false, error: Some(BROWSER_SMIME.into()) },
         ),
         Job::Start { .. }
+        | Job::StartPublic { .. }
         | Job::SmtpPassword { .. }
         | Job::DavPassword { .. }
         | Job::Remember { .. }

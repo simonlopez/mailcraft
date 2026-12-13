@@ -77,6 +77,15 @@ impl Pool {
             Job::SetSync { messages, offline } => self.set_sync(messages, offline),
             Job::WorkOffline { on } => self.work_offline(on),
             Job::CancelTransfers { account } => self.cancel_transfers(&account),
+            Job::StartPublic { account, rules } => {
+                self.public_rules.insert(account.id.clone(), rules);
+                if self.offline || account.check_by_hand {
+                    self.stop(&account.id);
+                    self.start_when_online(account, None);
+                } else {
+                    self.start(account, None);
+                }
+            }
             Job::Start { account, password } if self.offline => self.start_when_online(account, password),
             // Looking only when asked (issue #104): not signed in until something is (one set so
             // while it ran stops looking now).
@@ -373,6 +382,7 @@ impl Pool {
         self.forget_saves(account);
         self.stop(account);
         self.retire_public(account);
+        self.public_rules.remove(account);
         self.indexer.stop(account);
         // An import into it is thrown away, its data file with it.
         self.stop_import(account, mailcraft_model::job::StopHow::Discard);

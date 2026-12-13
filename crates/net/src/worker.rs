@@ -168,6 +168,7 @@ pub struct Pool {
     configs: HashMap<String, AccountConfig>,
     /// Explicitly approved public-client grants, retained across worker restarts this run.
     public_grants: HashMap<String, Arc<public_oauth::PublicAccount>>,
+    public_rules: HashMap<String, mailcraft_model::DiscoverRules>,
     pub opts: SyncOptions,
     /// Where ManageSieve listens on IMAP hosts (automatic replies); tests change it.
     pub sieve_port: u16,
@@ -240,6 +241,7 @@ impl Pool {
             workers: HashMap::new(),
             configs: HashMap::new(),
             public_grants: HashMap::new(),
+            public_rules: HashMap::new(),
             opts: SyncOptions::default(),
             sieve_port: crate::sieve::PORT,
             fetcher: None,

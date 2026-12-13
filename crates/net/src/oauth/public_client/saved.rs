@@ -3,6 +3,7 @@
 
 use super::{Grant, Metadata, Result, Tokens, UsernameEndpoint};
 use crate::NetError;
+use mailcraft_model::AccountConfig;
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
@@ -22,6 +23,9 @@ pub struct SavedGrant {
     resources: Vec<String>,
     username: String,
     refresh: String,
+    // Older unbound records can be decoded, but cannot resume automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_binding: Option<String>,
 }
 
 impl std::fmt::Debug for SavedGrant {
@@ -43,7 +47,16 @@ impl SavedGrant {
             resources: grant.resources.clone(),
             username: tokens.user.clone().ok_or_else(invalid)?,
             refresh: tokens.refresh.clone().ok_or_else(invalid)?,
+            account_binding: grant.account_binding.clone(),
         })
+    }
+
+    /// Verify the local account approval before any automatic refresh request.
+    pub(crate) fn matches_account(&self, account: &AccountConfig) -> Result<()> {
+        if self.account_binding.as_deref() != Some(account_binding(account)?.as_str()) {
+            return Err(NetError::Auth("stored OAuth account approval is missing or changed; sign in again".into()));
+        }
+        Ok(())
     }
 
     /// Only for an account-specific secret store.
@@ -91,7 +104,14 @@ impl SavedGrant {
         Ok(grant)
     }
 
-    fn restore(self, metadata: &Metadata, identity: &UsernameEndpoint, endpoints: &[&str], scopes: &[&str], username: &str) -> Result<Grant> {
+    pub(crate) fn restore(
+        self,
+        metadata: &Metadata,
+        identity: &UsernameEndpoint,
+        endpoints: &[&str],
+        scopes: &[&str],
+        username: &str,
+    ) -> Result<Grant> {
         let mut endpoints = endpoints.to_vec();
         endpoints.push(identity.address());
         let resources = metadata.resource_indicators(&endpoints)?;
@@ -111,6 +131,7 @@ impl SavedGrant {
             client_id: self.client_id,
             scope,
             resources,
+            account_binding: self.account_binding,
             identity: identity.clone(),
             tokens: Tokens { access: String::new(), refresh: Some(self.refresh), expires_at: 0, granted: String::new(), user: Some(self.username) },
         })
@@ -119,6 +140,42 @@ impl SavedGrant {
     #[cfg(test)]
     pub(crate) fn refresh_token(&self) -> &str {
         &self.refresh
+    }
+}
+
+/// Hash only the security-relevant local account selection, not the mail,
+/// display settings, signatures or polling intervals. The version tag is
+/// independent of the refresh-record serialization version.
+fn account_binding(account: &AccountConfig) -> Result<String> {
+    let selection = (
+        "mailcraft-public-client-approval-v1",
+        (&account.id, &account.email, &account.username, &account.oauth, &account.oauth_user),
+        (&account.jmap, account.jmap_tls13, &account.graph, &account.ews),
+        (
+            &account.imap,
+            &account.pop,
+            &account.smtp,
+            &account.pacc_mail_tls13,
+            account.sign_in,
+            account.smtp_sign_in,
+            &account.smtp_username,
+        ),
+        (&account.dav, &account.pacc_dav_tls13, &account.jmap_dav_fallback),
+    );
+    let bytes = serde_json::to_vec(&selection).map_err(|_| NetError::Protocol("cannot encode OAuth account approval".into()))?;
+    Ok(mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
+}
+
+impl Grant {
+    /// Called only when the exact account selection has been explicitly
+    /// approved. A previously bound grant cannot be moved to another account.
+    pub(crate) fn bind_account(&mut self, account: &AccountConfig) -> Result<()> {
+        let binding = account_binding(account)?;
+        if self.account_binding.as_ref().is_some_and(|approved| approved != &binding) {
+            return Err(NetError::Auth("OAuth account approval changed; sign in again".into()));
+        }
+        self.account_binding = Some(binding);
+        Ok(())
     }
 }
 
@@ -138,7 +195,30 @@ mod tests {
             resources: vec!["https://mail.example.org/jmap".into()],
             username: "Alice@example.org".into(),
             refresh: "refresh-secret".into(),
+            account_binding: None,
         }
+    }
+
+    #[test]
+    fn stored_account_approval_survives_rotation_and_rejects_changed_selection() {
+        let mut account = AccountConfig {
+            id: "a1".into(),
+            email: "Alice@example.org".into(),
+            oauth_user: Some("Alice@example.org".into()),
+            jmap: Some("https://mail.example.org/jmap/session".into()),
+            jmap_tls13: true,
+            ..Default::default()
+        };
+        let mut grant = Grant::test_mail_grant();
+        assert!(grant.saved().unwrap().matches_account(&account).is_err());
+        grant.bind_account(&account).unwrap();
+        let saved = SavedGrant::decode(&grant.saved().unwrap().encode().unwrap()).unwrap();
+        assert!(saved.matches_account(&account).is_ok());
+        account.name = "Display name".into();
+        assert!(saved.matches_account(&account).is_ok());
+        account.jmap = Some("https://mail.example.org/jmap/other".into());
+        assert!(saved.matches_account(&account).is_err());
+        assert!(grant.bind_account(&account).is_err());
     }
 
     #[test]

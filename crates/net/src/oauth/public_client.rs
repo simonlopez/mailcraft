@@ -45,6 +45,8 @@ pub struct Grant {
     tokens: Tokens,
     identity: UsernameEndpoint,
     resources: Vec<String>,
+    /// Local approval binding, stored atomically with each rotated refresh token.
+    account_binding: Option<String>,
 }
 
 impl Grant {
@@ -62,6 +64,7 @@ impl Grant {
             scope: MAIL.into(),
             identity: UsernameEndpoint::test_endpoint(),
             resources: vec!["https://mail.example.org/jmap".into(), "mail.example.org".into(), "smtp.example.org".into()],
+            account_binding: None,
             tokens: Tokens {
                 access: "access".into(),
                 refresh: Some("refresh".into()),
@@ -158,6 +161,7 @@ impl AuthorizationCode {
             tokens,
             identity: self.identity,
             resources: self.resources,
+            account_binding: None,
         };
         let saved = SavedGrant::from_tokens(&grant, &grant.tokens)?;
         persist(&saved).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
@@ -444,6 +448,7 @@ mod tests {
             scope: "mail".into(),
             identity: UsernameEndpoint::test_endpoint(),
             resources: vec!["https://mail.example.org/jmap".into()],
+            account_binding: None,
             tokens: Tokens {
                 user: Some("Alice@example.org".into()),
                 ..tokens(

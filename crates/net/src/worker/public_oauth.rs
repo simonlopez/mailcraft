@@ -3,7 +3,7 @@
 //! confirmed identity before installing a grant. No legacy password fallback.
 
 use super::*;
-use crate::autoconfig::oauth_public::MAIL;
+use crate::autoconfig::oauth_public::{Discovery, MAIL};
 use crate::dav::{Dav, Kind};
 use crate::oauth::public_client::{Grant, PROVIDER, SharedGrant};
 use mailcraft_model::SignInMethod;
@@ -19,11 +19,17 @@ fn missing() -> NetError {
 /// Retain the exact connection configuration approved with the grant.
 pub(super) struct PublicAccount {
     account: AccountConfig,
-    grant: SharedGrant,
+    state: Mutex<PublicState>,
+}
+
+enum PublicState {
+    Pending(mailcraft_model::DiscoverRules),
+    Active(SharedGrant),
+    Retired,
 }
 
 impl PublicAccount {
-    fn new(account: &AccountConfig, grant: Grant, creds: &dyn Credentials) -> Result<Self> {
+    fn validate(account: &AccountConfig, grant: &Grant, creds: &dyn Credentials) -> Result<()> {
         if account.id.is_empty()
             || !is_public(account)
             || account.graph.is_some()
@@ -63,7 +69,7 @@ impl PublicAccount {
             }
             for (kind, address) in [(Kind::Calendars, &settings.caldav), (Kind::Contacts, &settings.carddav)] {
                 if !address.is_empty() {
-                    Dav::oauthbearer(kind, address, &grant)?;
+                    Dav::oauthbearer(kind, address, grant)?;
                 }
             }
         }
@@ -72,7 +78,62 @@ impl PublicAccount {
         if stored.encode()? != grant.saved()?.encode()? {
             return Err(missing());
         }
-        Ok(Self { account: account.clone(), grant: SharedGrant::new(grant) })
+        Ok(())
+    }
+
+    fn active(account: &AccountConfig, grant: Grant) -> Self {
+        Self { account: account.clone(), state: Mutex::new(PublicState::Active(SharedGrant::new(grant))) }
+    }
+
+    fn pending(account: &AccountConfig, rules: mailcraft_model::DiscoverRules) -> Self {
+        Self { account: account.clone(), state: Mutex::new(PublicState::Pending(rules)) }
+    }
+
+    fn update_rules(&self, rules: &mailcraft_model::DiscoverRules) {
+        if let Ok(mut state) = self.state.lock()
+            && let PublicState::Pending(current) = &mut *state
+        {
+            current.clone_from(rules);
+        }
+    }
+
+    /// The account thread resolves fresh discovery before contacting the token
+    /// endpoint. Both account workers share this one pending/active owner.
+    fn with<T>(&self, creds: &dyn Credentials, rejected: Option<u64>, use_grant: impl FnOnce(&Grant) -> Result<T>) -> Result<(u64, T)> {
+        let mut state = self.state.lock().map_err(|_| missing())?;
+        if let PublicState::Pending(rules) = &*state {
+            let saved = creds.load_public_grant(&self.account)?.ok_or_else(missing)?;
+            saved.matches_account(&self.account)?;
+            let discovery = Discovery::discover(&self.account.email, rules)?;
+            let selection = discovery.selection(&self.account)?;
+            let endpoints: Vec<&str> = selection.endpoints.iter().map(String::as_str).collect();
+            let username = self.account.oauth_user.as_deref().ok_or_else(missing)?;
+            let mut grant = saved.restore(discovery.metadata(), discovery.identity(), &endpoints, &selection.scopes, username)?;
+            // From this point a failed or uncertain refresh must never reuse
+            // the stored refresh token in this process, even if deletion fails.
+            *state = PublicState::Retired;
+            self.rotate(creds, &mut grant)?;
+            Self::validate(&self.account, &grant, creds)?;
+            *state = PublicState::Active(SharedGrant::new(grant));
+        }
+        let PublicState::Active(grant) = &*state else { return Err(missing()) };
+        grant.with(rejected, |grant| self.rotate(creds, grant), use_grant)
+    }
+
+    fn rotate(&self, creds: &dyn Credentials, grant: &mut Grant) -> Result<()> {
+        grant.refresh(|saved| creds.save_public_grant(&self.account, saved)).inspect_err(|_| {
+            // The refresh request may have consumed the old token.
+            creds.delete_public_grant(&self.account);
+        })
+    }
+
+    fn retire(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if let PublicState::Active(grant) = &*state {
+                grant.retire();
+            }
+            *state = PublicState::Retired;
+        }
     }
 
     fn matches(&self, account: &AccountConfig) -> bool {
@@ -80,7 +141,7 @@ impl PublicAccount {
     }
 
     pub(super) fn is_current(&self, generation: u64) -> bool {
-        self.grant.is_current(generation)
+        self.state.lock().is_ok_and(|state| matches!(&*state, PublicState::Active(grant) if grant.is_current(generation)))
     }
 }
 
@@ -90,11 +151,14 @@ impl Pool {
     /// revalidate and resume a saved grant first. The ordinary Start job then
     /// attaches this same owner to both workers; no raw token is passed as a
     /// password. Must not be called for a background replacement of a live grant.
-    pub fn install_public_grant(&mut self, account: &AccountConfig, grant: Grant) -> Result<()> {
+    pub fn install_public_grant(&mut self, account: &AccountConfig, mut grant: Grant) -> Result<()> {
         if self.public_grants.contains_key(&account.id) {
             return Err(NetError::Refused("retire the previous public-client OAuth authorization before replacing it".into()));
         }
-        let approved = PublicAccount::new(account, grant, self.creds.as_ref())?;
+        PublicAccount::validate(account, &grant, self.creds.as_ref())?;
+        grant.bind_account(account)?;
+        self.creds.save_public_grant(account, &grant.saved()?)?;
+        let approved = PublicAccount::active(account, grant);
         self.stop(&account.id);
         self.public_grants.insert(account.id.clone(), Arc::new(approved));
         Ok(())
@@ -109,18 +173,29 @@ impl Pool {
     }
 
     pub(super) fn public_for(&mut self, account: &AccountConfig) -> Option<Arc<PublicAccount>> {
-        let approved = self.public_grants.get(&account.id)?;
-        if approved.matches(account) {
-            return Some(approved.clone());
+        if let Some(approved) = self.public_grants.get(&account.id) {
+            if approved.matches(account) {
+                if let Some(rules) = self.public_rules.get(&account.id) {
+                    approved.update_rules(rules);
+                }
+                return Some(approved.clone());
+            }
+            // A changed connection configuration cannot inherit the old approval.
+            self.retire_public(&account.id);
+            return None;
         }
-        // A changed connection configuration cannot inherit the old approval.
-        self.retire_public(&account.id);
-        None
+        if !is_public(account) {
+            return None;
+        }
+        let rules = self.public_rules.get(&account.id)?.clone();
+        let approved = Arc::new(PublicAccount::pending(account, rules));
+        self.public_grants.insert(account.id.clone(), approved.clone());
+        Some(approved)
     }
 
     pub(super) fn retire_public(&mut self, id: &str) {
         if let Some(approved) = self.public_grants.remove(id) {
-            approved.grant.retire();
+            approved.retire();
             self.creds.delete_public_grant(&approved.account);
         }
     }
@@ -135,7 +210,7 @@ impl Worker {
 
     pub(super) fn public_use<T>(&self, use_grant: impl FnOnce(&Grant) -> Result<T>) -> Result<(u64, T)> {
         let (approved, creds) = self.approved_public()?;
-        approved.grant.with(None, |grant| self.rotate_public(creds, grant), use_grant)
+        approved.with(creds, None, use_grant)
     }
 
     /// One client per explicitly selected DAV service, from the same
@@ -199,16 +274,8 @@ impl Worker {
 
     pub(super) fn renew_public(&self, generation: u64) -> Result<()> {
         let (approved, creds) = self.approved_public()?;
-        approved.grant.with(Some(generation), |grant| self.rotate_public(creds, grant), |_| Ok(()))?;
+        approved.with(creds, Some(generation), |_| Ok(()))?;
         Ok(())
-    }
-
-    fn rotate_public(&self, creds: &dyn Credentials, grant: &mut Grant) -> Result<()> {
-        grant.refresh(|saved| creds.save_public_grant(&self.acc, saved)).inspect_err(|_| {
-            // The refresh request may have consumed the old token. Forget its
-            // stored copy while still holding the shared grant's rotation lock.
-            creds.delete_public_grant(&self.acc);
-        })
     }
 
     pub(super) fn public_connection_current(&self) -> bool {
@@ -281,18 +348,18 @@ mod tests {
     fn public_worker_grant_requires_persistence_identity_and_approved_endpoint() {
         let account = account();
         let creds = MemoryCredentials::default();
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_err());
         creds.save_public_grant(&account, &Grant::test_mail_grant().saved().unwrap()).unwrap();
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_ok());
         let mut changed = account.clone();
         changed.oauth_user = Some("other".into());
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
         changed = account.clone();
         changed.jmap = Some("https://other.example.org/jmap".into());
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
         changed = account;
         changed.jmap_tls13 = false;
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
     }
 
     #[test]
@@ -306,27 +373,27 @@ mod tests {
         account.smtp = ServerConfig { host: "smtp.example.org".into(), port: 465, security: Security::Tls };
         let creds = MemoryCredentials::default();
         creds.save_public_grant(&account, &Grant::test_mail_grant().saved().unwrap()).unwrap();
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_err());
         account.pacc_mail_tls13 = vec![account.imap.clone(), account.smtp.clone()];
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_ok());
 
         let mut changed = account.clone();
         changed.smtp.port = 587;
         changed.pacc_mail_tls13.push(changed.smtp.clone());
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
 
         let mut changed = account.clone();
         changed.smtp_username = Some("other".into());
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
         changed.smtp_username = None;
         changed.smtp_sign_in = SignInMethod::None;
-        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&changed, &Grant::test_mail_grant(), &creds).is_err());
 
         let pop = ServerConfig { port: 995, ..account.imap.clone() };
         account.pop = Some(pop.clone());
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_err());
         account.pacc_mail_tls13.push(pop);
-        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &Grant::test_mail_grant(), &creds).is_ok());
     }
 
     #[test]
@@ -341,23 +408,23 @@ mod tests {
         let grant = Grant::test_dav_grant(true);
         creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
         account.dav = Some(settings.clone());
-        assert!(PublicAccount::new(&account, Grant::test_dav_grant(true), &creds).is_err());
+        assert!(PublicAccount::validate(&account, &Grant::test_dav_grant(true), &creds).is_err());
         account.pacc_dav_tls13 = Some(settings.clone());
-        assert!(PublicAccount::new(&account, grant, &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &grant, &creds).is_ok());
 
         let grant = Grant::test_dav_grant(false);
         creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
-        assert!(PublicAccount::new(&account, grant, &creds).is_err());
+        assert!(PublicAccount::validate(&account, &grant, &creds).is_err());
         settings.carddav.clear();
         account.dav = Some(settings.clone());
         account.pacc_dav_tls13 = Some(settings);
-        assert!(PublicAccount::new(&account, Grant::test_dav_grant(false), &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &Grant::test_dav_grant(false), &creds).is_ok());
 
         // The same calendar-only grant can be used without a mail server.
         account.jmap = None;
         account.jmap_tls13 = false;
         assert!(account.is_calendar_only());
-        assert!(PublicAccount::new(&account, Grant::test_dav_grant(false), &creds).is_ok());
+        assert!(PublicAccount::validate(&account, &Grant::test_dav_grant(false), &creds).is_ok());
     }
 
     #[test]
@@ -374,6 +441,31 @@ mod tests {
     }
 
     #[test]
+    fn public_worker_restart_requires_durable_approval_and_current_discovery_policy() {
+        let account = account();
+        let creds = Arc::new(MemoryCredentials::default());
+        let mut pool = Pool::new(Store::memory(), creds.clone());
+        let rules = mailcraft_model::DiscoverRules { dns: false, ..Default::default() };
+        pool.public_rules.insert(account.id.clone(), rules);
+        let owner = pool.public_for(&account).unwrap();
+        let second = pool.public_for(&account).unwrap();
+        assert!(Arc::ptr_eq(&owner, &second));
+
+        let mut grant = Grant::test_mail_grant();
+        creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
+        assert!(owner.with(creds.as_ref(), None, |_| -> Result<()> { panic!("unbound grant published") }).is_err());
+        grant.bind_account(&account).unwrap();
+        creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
+        assert!(owner.with(creds.as_ref(), None, |_| -> Result<()> { panic!("disabled discovery bypassed") }).is_err());
+        // Discovery failed before any refresh request; the stored grant is
+        // still intact and can be revalidated when the policy permits it.
+        assert_eq!(creds.load_public_grant(&account).unwrap().unwrap().encode().unwrap(), grant.saved().unwrap().encode().unwrap());
+        pool.retire_public(&account.id);
+        assert!(owner.with(creds.as_ref(), None, |_| Ok(())).is_err());
+        assert!(creds.load_public_grant(&account).unwrap().is_none());
+    }
+
+    #[test]
     fn public_worker_pair_shares_owner_and_configuration_changes_retire_it() {
         let account = account();
         let creds = Arc::new(MemoryCredentials::default());
@@ -381,6 +473,7 @@ mod tests {
         let grant = Grant::test_mail_grant();
         creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
         pool.install_public_grant(&account, grant).unwrap();
+        assert!(creds.load_public_grant(&account).unwrap().unwrap().matches_account(&account).is_ok());
         let mut main = Worker::main_connection(account.clone(), pool.shared(), None);
         main.public_grant = pool.public_for(&account);
         let (tx, _) = mpsc::channel();

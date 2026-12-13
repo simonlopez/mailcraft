@@ -123,6 +123,7 @@ impl Session {
         }
         let config = match &mut job {
             Job::Start { account, .. }
+            | Job::StartPublic { account, .. }
             | Job::SmtpPassword { account, .. }
             | Job::DavPassword { account, .. }
             | Job::SignIn { account }
@@ -141,6 +142,11 @@ impl Session {
             }
             return None;
         }
-        Some(job)
+        match job {
+            Job::Start { account, .. } if account.oauth.as_deref() == Some("public-client") => {
+                Some(Job::StartPublic { account, rules: self.discover_rules() })
+            }
+            job => Some(job),
+        }
     }
 }

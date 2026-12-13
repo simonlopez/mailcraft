@@ -98,6 +98,7 @@ mod tests {
             scope: MAIL.into(),
             identity: UsernameEndpoint::test_endpoint(),
             resources: vec!["https://mail.example.org/jmap".into()],
+            account_binding: None,
             tokens: Tokens {
                 access: "old-access".into(),
                 refresh: Some("old-refresh".into()),

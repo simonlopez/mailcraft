@@ -94,6 +94,8 @@ pub enum Job {
     /// Start (or restart) the worker for an account. `password` is set when the user just typed
     /// it (the app stores it in the system keychain); otherwise the keychain is asked.
     Start { account: AccountConfig, password: Option<Secret> },
+    /// Resume a previously approved native OAuth account under current discovery policy.
+    StartPublic { account: AccountConfig, rules: crate::DiscoverRules },
     /// Keep the outgoing server's own password (an account whose SMTP sign-in isn't the incoming
     /// server's: `smtp_username`), in the system keychain apart from the account's password.
     SmtpPassword { account: AccountConfig, password: Secret },
@@ -392,9 +394,11 @@ pub enum PgpSignature {
 impl Job {
     pub fn account(&self) -> &str {
         match self {
-            Job::Start { account, .. } | Job::SmtpPassword { account, .. } | Job::DavPassword { account, .. } | Job::Remember { account, .. } => {
-                &account.id
-            }
+            Job::Start { account, .. }
+            | Job::StartPublic { account, .. }
+            | Job::SmtpPassword { account, .. }
+            | Job::DavPassword { account, .. }
+            | Job::Remember { account, .. } => &account.id,
             Job::FetchBody { key } => &key.account,
             Job::Remove { account }
             | Job::SyncAll { account }

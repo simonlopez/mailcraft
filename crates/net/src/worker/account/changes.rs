@@ -209,6 +209,7 @@ impl Worker {
             | Job::CheckUpdates
             | Job::StopSearch => {}
             Job::Start { .. }
+            | Job::StartPublic { .. }
             | Job::SmtpPassword { .. }
             | Job::DavPassword { .. }
             | Job::Remember { .. }

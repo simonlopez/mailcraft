@@ -741,6 +741,11 @@ impl Backend for WebBackend {
                     error: Some("writing Outlook data files needs the desktop app".into()),
                 },
             ),
+            Job::StartPublic { account, .. } => {
+                let id = account.id;
+                sh.borrow_mut().accounts.remove(&id);
+                emit(sh, Event::Status { account: id, status: SyncStatus::error("public-client OAuth authorization requires the desktop app") });
+            }
             Job::Start { account, password } => {
                 let id = account.id.clone();
                 let generation = {
