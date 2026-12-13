@@ -87,6 +87,7 @@ fn pacc_submission_cannot_silently_become_an_unauthenticated_relay() {
         let reply = Reply { code: 250, lines: vec!["hello".into(), format!("AUTH {mechanisms}")] };
         let offers = Offers::of(&reply);
         let sign_in = SignIn { user: "u", password: "p", oauth: false, method: SignInMethod::Automatic };
+        assert_eq!(pacc_compatible(&offers, SignInMethod::Automatic, false), ok);
         assert_eq!(pacc_sign_in(&offers, &sign_in).is_ok(), ok);
         let unsigned = SignIn { method: SignInMethod::None, ..sign_in };
         assert!(pacc_sign_in(&offers, &unsigned).is_err());

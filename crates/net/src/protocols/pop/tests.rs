@@ -371,6 +371,16 @@ impl Write for Talk {
 }
 
 #[test]
+fn pacc_pop_capability_probe_does_not_send_credentials() {
+    for (caps, available) in [("SASL PLAIN OAUTHBEARER", true), ("SASL OAUTHBEARER", false), ("USER", true)] {
+        let response = format!("+OK ready\r\n+OK caps\r\n{caps}\r\n.\r\n");
+        let mut c = Client::greet(Talk { input: std::io::Cursor::new(response.into_bytes()), written: Vec::new() }).unwrap();
+        assert_eq!(c.pacc_password_available().unwrap(), available);
+        assert_eq!(c.r.into_inner().written, b"CAPA\r\n");
+    }
+}
+
+#[test]
 fn pacc_pop_uses_advertised_password_mechanisms_only() {
     use mailcraft_model::SignInMethod;
     for (response, expected, ok) in [

@@ -21,6 +21,70 @@ thread_local! {
     pub(in crate::worker) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Probe here rather than from autoconfig: protocol clients already depend on
+/// discovery, and the worker must not introduce a reverse module dependency.
+fn probe_password(protocol: &str, server: &mailcraft_model::ServerConfig) -> crate::Result<bool> {
+    let trust = crate::stream::Trusted { tls13: true, ..Default::default() };
+    match protocol {
+        "IMAP" => {
+            let mut client = crate::imap::Client::connect_trusting(server, trust)?;
+            let available = client.pacc_password_available(mailcraft_model::SignInMethod::Automatic);
+            client.logout();
+            available
+        }
+        "POP3" => {
+            let mut client = crate::pop::Client::connect_trusting(server, trust)?;
+            let available = client.pacc_password_available();
+            client.quit()?;
+            available
+        }
+        "SMTP" => crate::smtp::probe_pacc_password(server),
+        _ => Err(crate::NetError::Protocol("unknown PACC mail protocol".into())),
+    }
+}
+
+/// Record the result of anonymous probes in the discovery source, without copying
+/// untrusted server replies into the UI/log. Retain the advertised candidates so
+/// a temporary outage cannot be mistaken for an instruction to guess another host.
+fn probe_pacc_mail(
+    found: &mut crate::autoconfig::Found,
+    mut probe: impl FnMut(&str, &mailcraft_model::ServerConfig) -> crate::Result<bool>,
+) {
+    let c = &found.config;
+    let endpoints = [("IMAP", Some(&c.imap)), ("POP3", c.pop.as_ref()), ("SMTP", Some(&c.smtp))];
+    for (protocol, endpoint) in endpoints {
+        let Some(server) = endpoint.filter(|server| c.pacc_mail_tls13.contains(server)) else { continue };
+        let status = match probe(protocol, server) {
+            Ok(true) => "password available",
+            Ok(false) => "no compatible password",
+            Err(_) => "probe failed",
+        };
+        found.source.push_str(&format!("; {protocol}: {status}"));
+    }
+}
+
+#[cfg(test)]
+mod pacc_tests {
+    use super::*;
+
+    #[test]
+    fn only_verified_mail_endpoints_are_probed_and_failures_do_not_change_settings() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        config.pacc_mail_tls13 = vec![config.imap.clone()];
+        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
+        probe_pacc_mail(&mut found, |protocol, server| {
+            assert_eq!(protocol, "IMAP");
+            assert_eq!(server, &config.imap);
+            Ok(false)
+        });
+        assert_eq!(found.source, "PACC; IMAP: no compatible password");
+        assert_eq!(found.config, config);
+        probe_pacc_mail(&mut found, |_, _| Err(crate::NetError::Tls("certificate refused".into())));
+        assert!(found.source.ends_with("; IMAP: probe failed"));
+        assert_eq!(found.config, config);
+    }
+}
+
 impl Pool {
     /// Browser sign-in for an OAuth account, on its own thread: the page opens through the UI
     /// (`Event::OpenUrl`), the refresh token goes to the keychain, then the account starts.
@@ -290,7 +354,10 @@ impl Pool {
     pub(super) fn discover(&self, email: String, rules: mailcraft_model::DiscoverRules) {
         let (sink, asked) = (self.sink.clone(), email.clone());
         let spawned = spawn("mail-discover", move || {
-            let found = crate::autoconfig::discover_all(&email, &rules);
+            let mut found = crate::autoconfig::discover_all(&email, &rules);
+            if let Some(f) = &mut found {
+                probe_pacc_mail(f, probe_password);
+            }
             let (config, source) = match found {
                 Some(f) => (Some(Box::new(f.config)), f.source),
                 None => (None, String::new()),

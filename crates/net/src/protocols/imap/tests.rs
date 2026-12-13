@@ -75,6 +75,17 @@ fn a_literal_login_needs_its_continuation() {
 }
 
 #[test]
+fn pacc_imap_capability_probe_does_not_send_credentials() {
+    use mailcraft_model::SignInMethod;
+    for (caps, available) in [("AUTH=PLAIN LOGINDISABLED", true), ("AUTH=OAUTHBEARER LOGINDISABLED", false)] {
+        let input = format!("* OK ready\r\n* CAPABILITY IMAP4rev1 {caps}\r\nM1 OK done\r\n");
+        let mut c = Client::from_stream(Script::new(input.as_bytes())).unwrap();
+        assert_eq!(c.pacc_password_available(SignInMethod::Automatic).unwrap(), available);
+        assert_eq!(c.conn.into_inner().written, b"M1 CAPABILITY\r\n");
+    }
+}
+
+#[test]
 fn pacc_plain_negotiates_without_sasl_ir() {
     use mailcraft_model::SignInMethod;
     let input = b"* OK ready\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED\r\nM1 OK done\r\n\

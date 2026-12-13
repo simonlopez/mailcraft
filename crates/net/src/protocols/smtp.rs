@@ -240,23 +240,38 @@ fn sign_in_to<S: Read + Write + Timeouts>(conn: &mut Conn<S>, offers: &Offers, s
     }
 }
 
+/// Probe authenticated-submission support without sending AUTH or any mail.
+pub(crate) fn probe_pacc_password(server: &ServerConfig) -> Result<bool> {
+    let trusted = Trusted { tls13: true, ..Trusted::default() };
+    let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
+    let (mut conn, offers) = open(server, &[], &trust)?;
+    let compatible = pacc_compatible(&offers, SignInMethod::Automatic, false);
+    conn.quit();
+    Ok(compatible)
+}
+
+fn pacc_compatible(offers: &Offers, method: SignInMethod, oauth: bool) -> bool {
+    let offered = offers.sign_ins();
+    let has = |mechanism: &str| offered.iter().any(|name| name == mechanism);
+    if oauth {
+        return method != SignInMethod::None && has("XOAUTH2");
+    }
+    match method {
+        SignInMethod::Automatic => has("PLAIN") || has("LOGIN") || has("NTLM"),
+        SignInMethod::Password => has("PLAIN") || has("LOGIN"),
+        SignInMethod::Ntlm => has("NTLM"),
+        SignInMethod::None => false,
+    }
+}
+
 /// A discovered PACC submission server must actually offer authenticated submission.
 /// Unlike manual SMTP accounts, a missing AUTH extension is not an implicit relay.
 fn pacc_sign_in(offers: &Offers, sign_in: &SignIn<'_>) -> Result<()> {
-    let offered = offers.sign_ins();
-    let has = |mechanism: &str| offered.iter().any(|name| name == mechanism);
-    let compatible = if sign_in.oauth {
-        has("XOAUTH2")
-    } else {
-        match sign_in.method {
-            SignInMethod::Automatic => has("PLAIN") || has("LOGIN") || has("NTLM"),
-            SignInMethod::Password => has("PLAIN") || has("LOGIN"),
-            SignInMethod::Ntlm => has("NTLM"),
-            SignInMethod::None => false,
-        }
-    };
-    if sign_in.user.is_empty() || sign_in.method == SignInMethod::None || !compatible {
-        return Err(NetError::Auth(format!("the PACC submission server offers no compatible sign-in; it offers: {}", names(&offered))));
+    if sign_in.user.is_empty() || !pacc_compatible(offers, sign_in.method, sign_in.oauth) {
+        return Err(NetError::Auth(format!(
+            "the PACC submission server offers no compatible sign-in; it offers: {}",
+            names(&offers.sign_ins())
+        )));
     }
     Ok(())
 }

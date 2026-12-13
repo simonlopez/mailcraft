@@ -270,10 +270,8 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
-    /// Ask for capabilities over the secured PACC connection, then use an advertised
-    /// password mechanism. No fallback after an authentication attempt fails.
-    fn login_pacc(&mut self, user: &str, password: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
-        use mailcraft_model::SignInMethod;
+    /// The pre-authentication POP3 capability list, bounded like other multiline replies.
+    fn pacc_capabilities(&mut self) -> Result<(bool, Vec<String>)> {
         self.ok("CAPA").map_err(|e| auth(&e))?;
         let body = self.multi(64 << 10)?;
         let text = String::from_utf8_lossy(&body);
@@ -287,17 +285,34 @@ impl<S: Read + Write> Client<S> {
                 _ => {}
             }
         }
+        Ok((user_pass, sasl))
+    }
+
+    /// Discover supported password mechanisms without sending USER, PASS or AUTH.
+    pub(crate) fn pacc_password_available(&mut self) -> Result<bool> {
+        let (user_pass, sasl) = self.pacc_capabilities()?;
+        Ok(user_pass || sasl.iter().any(|name| name == "PLAIN" || name == "NTLM"))
+    }
+
+    /// Ask for capabilities over the secured PACC connection, then use an advertised
+    /// password mechanism. No fallback after an authentication attempt fails.
+    fn login_pacc(&mut self, user: &str, password: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
+        use mailcraft_model::SignInMethod;
+        let (user_pass, sasl) = self.pacc_capabilities()?;
         let has = |mechanism: &str| sasl.iter().any(|name| name == mechanism);
         if method == SignInMethod::Ntlm && has("NTLM") {
             return self.login_ntlm(user, password);
         }
-        if method != SignInMethod::Ntlm {
+        if matches!(method, SignInMethod::Automatic | SignInMethod::Password) {
             if has("PLAIN") {
                 let token = mailcraft_model::base64::encode(format!("\0{user}\0{password}").as_bytes());
                 return self.ok(&format!("AUTH PLAIN {token}")).map(drop).map_err(|e| auth(&e));
             }
             if user_pass {
                 return self.login(user, password);
+            }
+            if method == SignInMethod::Automatic && has("NTLM") {
+                return self.login_ntlm(user, password);
             }
         }
         Err(NetError::Auth("the PACC POP server does not advertise a compatible password sign-in".into()))

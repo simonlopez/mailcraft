@@ -35,12 +35,30 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
+    /// Discover password support without authenticating.
+    pub(crate) fn pacc_password_available(&mut self, method: mailcraft_model::SignInMethod) -> Result<bool> {
+        use mailcraft_model::SignInMethod;
+        if self.caps.is_empty() {
+            self.capability()?;
+        }
+        if self.caps.is_empty() {
+            return Err(NetError::Protocol("missing IMAP capabilities".into()));
+        }
+        let plain = self.has("AUTH=PLAIN") || !self.has("LOGINDISABLED");
+        Ok(match method {
+            SignInMethod::Automatic => plain || self.has("AUTH=NTLM"),
+            SignInMethod::Password => plain,
+            SignInMethod::Ntlm => self.has("AUTH=NTLM"),
+            SignInMethod::None => false,
+        })
+    }
+
     /// PACC password setup must negotiate an advertised mechanism before sending
     /// credentials. This also handles PLAIN when the server does not offer SASL-IR.
     pub(crate) fn login_pacc(&mut self, user: &str, pass: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
         use mailcraft_model::SignInMethod;
-        if self.caps.is_empty() {
-            self.capability()?;
+        if !self.pacc_password_available(method)? {
+            return Err(NetError::Auth("the PACC IMAP server does not advertise a compatible password sign-in".into()));
         }
         if method == SignInMethod::Ntlm {
             return self.login_ntlm(user, pass);
