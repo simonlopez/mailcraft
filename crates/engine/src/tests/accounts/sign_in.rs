@@ -118,6 +118,7 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
         oauth: Some("public-client".into()),
         jmap: Some("https://mail.example.org/jmap/session".into()),
         jmap_tls13: true,
+        public_jmap_pim: Some((true, true)),
         dav: Some(dav.clone()),
         pacc_dav_tls13: Some(dav),
         ..Default::default()
@@ -125,11 +126,16 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     s.discovered.insert(email.into(), Some((Some(candidate), approval.into())));
     assert!(s.run("account.add", &json!({"email": email, "password": "do-not-send"})).is_err());
     assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": "old"})).is_err());
-    let params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false});
+    let mut params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false});
+    params["jmapCalendars"] = json!(true);
+    assert!(s.run("account.addPublic", &params).is_err());
+    params["jmapCalendars"] = json!(false);
+    params["jmapContacts"] = json!(true);
     let id = s.run("account.addPublic", &params).unwrap()["account"].as_str().unwrap().to_string();
     let config = &s.account(&id).unwrap().config;
     assert_eq!(config.oauth_user.as_deref(), Some(email));
     assert!(config.jmap_tls13);
+    assert_eq!(config.public_jmap_pim, Some((false, true)));
     assert_eq!(config.dav.as_ref(), config.pacc_dav_tls13.as_ref());
     assert!(config.dav.as_ref().unwrap().carddav.is_empty());
     assert!(

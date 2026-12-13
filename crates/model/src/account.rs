@@ -173,6 +173,10 @@ pub struct AccountConfig {
     /// API, upload, download and push requests. Old/manual accounts keep their policy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub jmap_tls13: bool,
+    /// Explicit native public-client JMAP calendar/contact scope selection.
+    /// Absent on old accounts: no collaboration scope is implied by mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_jmap_pim: Option<(bool, bool)>,
     /// Syncs and sends through Microsoft Graph (Exchange Online) at this API address instead of
     /// IMAP and SMTP; signs in with the account's OAuth token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +327,7 @@ impl AccountConfig {
             oauth,
             jmap,
             jmap_tls13,
+            public_jmap_pim,
             graph,
             ews,
             pop,
@@ -343,7 +348,7 @@ impl AccountConfig {
         } = self;
         (
             (email, username, imap, smtp, pop, pacc_mail_tls13),
-            (jmap, jmap_tls13, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
+            (jmap, jmap_tls13, public_jmap_pim, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
             (pop_delete, pop_keep_days, pop_delete_with_trash, shared_mailboxes, online_only, (check_every, check_by_hand)),
             (dav, jmap_dav_fallback, pacc_dav_tls13, user_agent, trusted_certificates, trusted_authorities),
         )

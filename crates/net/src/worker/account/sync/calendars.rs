@@ -236,8 +236,23 @@ impl Worker {
                 Err(e) => return Err(e),
             }
         };
+        self.jmap_pim_pass(&pim, prefer, &mut sync);
+        self.stamp(&mut sync, &pim);
+        self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
+        Ok(())
+    }
+
+    /// One shared JMAP collaboration pass, for both legacy and approved
+    /// public-client sessions. Returns whether the access token was refused.
+    fn jmap_pim_pass(
+        &self,
+        pim: &mailcraft_model::pim::Pim,
+        prefer: (bool, bool),
+        sync: &mut mailcraft_model::pim::DavSync,
+    ) -> bool {
         // A failed JMAP read does not trigger a DAV fallback. Keep each backend's
         // data separate; a DAV error on one service need not prevent the other's preview.
+        let mut refused = false;
         if let Some(Conn::Jmap(client)) = &self.conn
             && let Some(endpoint) = self.acc.jmap.as_deref()
         {
@@ -261,7 +276,10 @@ impl Worker {
                         sync.jmap_edit_acks.push(ack);
                     }
                     Ok(None) => {}
-                    Err(_) => sync.errors.push("JMAP edit could not be confirmed; it remains pending for reconciliation".into()),
+                    Err(e) => {
+                        refused |= matches!(e, NetError::Auth(_));
+                        sync.errors.push("JMAP edit could not be confirmed; it remains pending for reconciliation".into());
+                    }
                 }
             }
             if calendar_allowed
@@ -274,30 +292,30 @@ impl Worker {
                     &mut sync.jmap_raw,
                 )
             {
+                refused |= matches!(e, NetError::Auth(_));
                 sync.errors.push(format!("JMAP calendar preview: {e}"));
             }
             if contact_allowed
                 && let Err(e) =
                     client.refresh_contact_preview(endpoint, &self.acc.username, pim.jmap_raw.contacts.as_ref(), &mut preview, &mut sync.jmap_raw)
             {
+                refused |= matches!(e, NetError::Auth(_));
                 sync.errors.push(format!("JMAP contacts preview: {e}"));
             }
             if preview.calendars.is_some() || preview.contacts.is_some() {
                 sync.jmap_preview = Some(Box::new(preview));
             }
         }
-        self.stamp(&mut sync, &pim);
-        self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
-        Ok(())
+        refused
     }
 
-    /// Public-client DAV uses only explicitly approved endpoints and distinct
-    /// service scopes. Native JMAP PIM is intentionally not selected here.
+    /// Public-client PIM uses only explicitly approved endpoints and scopes.
     fn public_dav_pass(&mut self) -> Result<()> {
         use crate::dav::Kind;
 
-        let Some(settings) = self.acc.dav.clone() else { return Ok(()) };
-        if settings.caldav.is_empty() && settings.carddav.is_empty() {
+        let settings = self.acc.dav.clone().unwrap_or_default();
+        let selected = self.acc.public_jmap_pim.unwrap_or_default();
+        if settings.caldav.is_empty() && settings.carddav.is_empty() && selected == (false, false) {
             return Ok(());
         }
         let pim = self.pim_taken_in();
@@ -314,18 +332,44 @@ impl Worker {
             mails: !self.acc.is_calendar_only(),
         };
         let clients = (calendars.as_ref().map(|dav| (dav, settings.caldav.as_str())), contacts.as_ref().map(|dav| (dav, settings.carddav.as_str())));
+        let prefer = match &self.conn {
+            Some(Conn::Jmap(client)) if self.public_generation == Some(generation) && self.public_connection_current() => {
+                let allowed = client.pim_permissions();
+                jmap_first(
+                    (
+                        selected.0 && allowed.0 && client.capabilities().primary("urn:ietf:params:jmap:calendars").is_some(),
+                        selected.1 && allowed.1 && client.capabilities().primary("urn:ietf:params:jmap:contacts").is_some(),
+                    ),
+                    &settings,
+                    &pim,
+                )
+            }
+            _ => (false, false),
+        };
+        let mut refused = false;
         let mut sync = match crate::dav::sync_public(clients, &at, &pim, now(), system_zone()) {
             Ok(sync) => sync,
-            Err(e @ NetError::Auth(_)) => {
-                // Renew for the next pass only: a write may already have been
-                // accepted. Do not retry this whole pass after a refusal.
-                self.renew_public(generation)?;
+            Err(e) if prefer.0 || prefer.1 => {
+                refused = matches!(e, NetError::Auth(_));
+                without_dav(now(), Some(e))
+            }
+            Err(e) => {
+                if matches!(e, NetError::Auth(_)) {
+                    self.renew_public(generation)?;
+                }
                 return Err(e);
             }
-            Err(e) => return Err(e),
         };
+        // Do not mark edits out of scope just because a connection was
+        // replaced or a DAV request was refused. Never replay a mutation.
+        if !refused && self.public_generation == Some(generation) && self.public_connection_current() {
+            refused = self.jmap_pim_pass(&pim, prefer, &mut sync);
+        }
         self.stamp(&mut sync, &pim);
         self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
+        if refused {
+            self.renew_public(generation)?;
+        }
         Ok(())
     }
 

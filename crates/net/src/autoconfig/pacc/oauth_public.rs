@@ -505,7 +505,15 @@ impl Discovery {
             config.dav = Some(dav.clone());
             config.pacc_dav_tls13 = Some(dav);
         }
-        self.selection(&config)?;
+        if config.jmap.is_some() {
+            let offered = (self.metadata.selected_scopes(&[CALENDARS]).is_ok(), self.metadata.selected_scopes(&[CONTACTS]).is_ok());
+            config.public_jmap_pim = (offered != (false, false)).then_some(offered);
+        }
+        // Validate the default mail and DAV candidate without treating the
+        // offered JMAP scopes as selected; the wizard selects them explicitly.
+        let mut selected = config.clone();
+        selected.public_jmap_pim = None;
+        self.selection(&selected)?;
         Ok(crate::autoconfig::Found { config, source: self.approval() })
     }
 
@@ -556,6 +564,19 @@ impl Discovery {
                 }
                 endpoints.push(address.clone());
                 scopes.push(scope);
+            }
+        }
+        if let Some((calendars, contacts)) = account.public_jmap_pim {
+            if account.jmap.is_none()
+                || account.dav.as_ref().is_some_and(|dav| (calendars && !dav.caldav.is_empty()) || (contacts && !dav.carddav.is_empty()))
+            {
+                return Err(denied());
+            }
+            if calendars {
+                scopes.push(CALENDARS);
+            }
+            if contacts {
+                scopes.push(CONTACTS);
             }
         }
         self.metadata.selected_scopes(&scopes)?;
@@ -650,6 +671,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn jmap_pim_scope_selection_does_not_infer_consent_or_dav_fallback() {
+        let mut metadata = Metadata::test_metadata();
+        metadata.scopes.push(CALENDARS.into());
+        let discovery = Discovery {
+            services: super::super::Settings { jmap: Some("https://mail.example.org/jmap/session".into()), ..Default::default() },
+            metadata,
+            identity: UsernameEndpoint::test_endpoint(),
+        };
+        let mut account = discovery.candidate("alice@example.org").unwrap().config;
+        assert_eq!(account.public_jmap_pim, Some((true, false)));
+        account.public_jmap_pim = None;
+        assert_eq!(discovery.selection(&account).unwrap().scopes, [MAIL]);
+        account.public_jmap_pim = Some((true, false));
+        let selected = discovery.selection(&account).unwrap();
+        assert_eq!(selected.scopes, [MAIL, CALENDARS]);
+        assert_eq!(selected.endpoints, ["https://mail.example.org/jmap/session"]);
+        account.public_jmap_pim = Some((true, true));
+        assert!(discovery.selection(&account).is_err());
     }
 
     #[test]

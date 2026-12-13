@@ -355,6 +355,18 @@ fn add_public_account(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     config.pacc_dav_tls13.clone_from(&config.dav);
+    let offered = candidate.public_jmap_pim.unwrap_or_default();
+    let selected = (p::bool(v, "jmapCalendars") == Some(true), p::bool(v, "jmapContacts") == Some(true));
+    if (selected.0 && !offered.0) || (selected.1 && !offered.1) {
+        return Err(CmdError::Params("the selected JMAP collaboration scope was not advertised".into()));
+    }
+    if selected != (false, false) && config.jmap.is_none() {
+        return Err(CmdError::Params("JMAP collaboration requires the approved JMAP session".into()));
+    }
+    if config.dav.as_ref().is_some_and(|dav| (selected.0 && !dav.caldav.is_empty()) || (selected.1 && !dav.carddav.is_empty())) {
+        return Err(CmdError::Params("choose either JMAP or DAV for each collaboration service".into()));
+    }
+    config.public_jmap_pim = (selected != (false, false)).then_some(selected);
     if !config.has_server() {
         return Err(CmdError::Params("choose at least one discovered OAuth service".into()));
     }
@@ -454,6 +466,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         oauth,
         jmap,
         jmap_tls13,
+        public_jmap_pim: None,
         graph,
         ews,
         pop,

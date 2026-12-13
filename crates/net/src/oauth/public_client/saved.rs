@@ -162,7 +162,13 @@ pub(super) fn account_binding(account: &AccountConfig) -> Result<String> {
         ),
         (&account.dav, &account.pacc_dav_tls13, &account.jmap_dav_fallback),
     );
-    let bytes = serde_json::to_vec(&selection).map_err(|_| NetError::Protocol("cannot encode OAuth account approval".into()))?;
+    // Preserve the v1 approval hash of existing mail/DAV-only accounts.
+    let bytes = if let Some(pim) = account.public_jmap_pim {
+        serde_json::to_vec(&(selection, "jmap-pim", pim))
+    } else {
+        serde_json::to_vec(&selection)
+    }
+    .map_err(|_| NetError::Protocol("cannot encode OAuth account approval".into()))?;
     Ok(mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
 
@@ -215,6 +221,11 @@ mod tests {
         let saved = SavedGrant::decode(&grant.saved().unwrap().encode().unwrap()).unwrap();
         assert!(saved.matches_account(&account).is_ok());
         account.name = "Display name".into();
+        assert!(saved.matches_account(&account).is_ok());
+        account.public_jmap_pim = Some((true, false));
+        assert!(saved.matches_account(&account).is_err());
+        assert!(grant.bind_account(&account).is_err());
+        account.public_jmap_pim = None;
         assert!(saved.matches_account(&account).is_ok());
         account.jmap = Some("https://mail.example.org/jmap/other".into());
         assert!(saved.matches_account(&account).is_err());

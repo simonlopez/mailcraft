@@ -3,7 +3,7 @@
 //! confirmed identity before installing a grant. No legacy password fallback.
 
 use super::*;
-use crate::autoconfig::oauth_public::{Discovery, MAIL};
+use crate::autoconfig::oauth_public::{CALENDARS, CONTACTS, Discovery, MAIL};
 use crate::dav::{Dav, Kind};
 use crate::oauth::public_client::{self, AuthorizationCode, Grant, PROVIDER, SharedGrant};
 use mailcraft_model::SignInMethod;
@@ -60,6 +60,17 @@ impl PublicAccount {
             }
             grant.mail_bearer(incoming, port)?;
             grant.mail_bearer(&account.smtp, 465)?;
+        }
+        if let Some((calendars, contacts)) = account.public_jmap_pim {
+            let url = account.jmap.as_deref().ok_or_else(missing)?;
+            if account.dav.as_ref().is_some_and(|dav| (calendars && !dav.caldav.is_empty()) || (contacts && !dav.carddav.is_empty())) {
+                return Err(missing());
+            }
+            for (selected, scope) in [(calendars, CALENDARS), (contacts, CONTACTS)] {
+                if selected {
+                    grant.http_bearer(&jmap::session_url(url), scope)?;
+                }
+            }
         }
         // Validate each explicit DAV service independently. No automatic
         // alternative, separate password or unapproved address is inherited.
@@ -362,7 +373,7 @@ impl Worker {
         }
         let (generation, client) = self.public_use(|grant| {
             Ok(if let Some(url) = &self.acc.jmap {
-                jmap::Client::connect_oauthbearer(url, grant).map(Conn::Jmap)
+                jmap::Client::connect_oauthbearer_pim(url, grant, self.acc.public_jmap_pim.unwrap_or_default()).map(Conn::Jmap)
             } else {
                 Client::connect_oauthbearer(&self.acc.imap, grant).map(Conn::Imap)
             })

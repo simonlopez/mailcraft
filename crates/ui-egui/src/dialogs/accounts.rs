@@ -31,6 +31,13 @@ pub(super) fn draw(ui: &mut Ui, d: &mut Dialog, s: &Session, t: &Tokens, acts: &
             about(ui, t, tl!("Review the authorization server again. Your existing service selection and user name will not change."));
             if let Some(url) = &config.jmap {
                 about(ui, t, &format!("JMAP: {url}"));
+                let (calendars, contacts) = config.public_jmap_pim.unwrap_or_default();
+                if calendars {
+                    about(ui, t, tl!("Sync calendars through JMAP"));
+                }
+                if contacts {
+                    about(ui, t, tl!("Sync contacts through JMAP"));
+                }
             } else if !config.is_local() {
                 let (name, server) = config.pop.as_ref().map_or(("IMAP", &config.imap), |pop| ("POP3", pop));
                 about(ui, t, &format!("{name}: {}:{}", server.host, server.port));

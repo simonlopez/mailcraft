@@ -209,6 +209,8 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
             f.public_for = Some(email.clone());
             f.public_calendars = false;
             f.public_contacts = false;
+            f.public_jmap_calendars = false;
+            f.public_jmap_contacts = false;
         }
         f.pacc_approved.retain(|(address, _)| address == &email);
         f.pacc_dav_approved.retain(|(address, _)| address == &email);
@@ -310,14 +312,31 @@ fn public_account(
         about(ui, t, &format!("{name}: {}:{} (TLS 1.3)", server.host, server.port));
         about(ui, t, &format!("SMTP: {}:{} (TLS 1.3)", candidate.smtp.host, candidate.smtp.port));
     }
+    let offered = candidate.public_jmap_pim.unwrap_or_default();
+    if offered.0 {
+        widgets::checkbox_wrapped(ui, &mut f.public_jmap_calendars, tl!("Sync calendars through JMAP"));
+        if f.public_jmap_calendars {
+            f.public_calendars = false;
+        }
+    } else {
+        f.public_jmap_calendars = false;
+    }
+    if offered.1 {
+        widgets::checkbox_wrapped(ui, &mut f.public_jmap_contacts, tl!("Sync contacts through JMAP"));
+        if f.public_jmap_contacts {
+            f.public_contacts = false;
+        }
+    } else {
+        f.public_jmap_contacts = false;
+    }
     if let Some(dav) = &candidate.dav {
-        if !dav.caldav.is_empty() {
+        if !dav.caldav.is_empty() && !f.public_jmap_calendars {
             widgets::checkbox_wrapped(ui, &mut f.public_calendars, tl!("Sync calendars and tasks"));
             about(ui, t, &format!("CalDAV: {}", dav.caldav));
         } else {
             f.public_calendars = false;
         }
-        if !dav.carddav.is_empty() {
+        if !dav.carddav.is_empty() && !f.public_jmap_contacts {
             widgets::checkbox_wrapped(ui, &mut f.public_contacts, tl!("Sync contacts"));
             about(ui, t, &format!("CardDAV: {}", dav.carddav));
         } else {
@@ -351,7 +370,8 @@ fn public_account(
             "account.addPublic",
             json!({
                 "email": f.email.trim(), "name": f.name.trim(), "username": username, "approval": approval,
-                "calendars": f.public_calendars, "contacts": f.public_contacts, "onlineOnly": f.online_only.unwrap_or(false)
+                "calendars": f.public_calendars, "contacts": f.public_contacts, "onlineOnly": f.online_only.unwrap_or(false),
+                "jmapCalendars": f.public_jmap_calendars, "jmapContacts": f.public_jmap_contacts
             }),
         ));
     }

@@ -38,6 +38,7 @@ impl Grant {
         if self.tokens.expired()
             || self.tokens.user.is_none()
             || !self.scope.split_ascii_whitespace().any(|s| s == required_scope)
+            || !self.tokens.granted.split_ascii_whitespace().any(|s| s == required_scope)
             || !valid_bearer(&self.tokens.access)
         {
             return Err(denied());

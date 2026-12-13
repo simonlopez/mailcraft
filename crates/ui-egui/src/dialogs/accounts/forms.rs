@@ -39,6 +39,8 @@ pub struct AccountForm {
     pub public_for: Option<String>,
     pub public_calendars: bool,
     pub public_contacts: bool,
+    pub public_jmap_calendars: bool,
+    pub public_jmap_contacts: bool,
     /// Keep the other protocol's user name when switching to or from JMAP.
     pub other_username: String,
     /// EWS: the Exchange server's address or name (empty: Autodiscover finds it).

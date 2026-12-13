@@ -7,7 +7,7 @@ use mailcraft_store::Store;
 
 pub use mailcraft_jmap::{FOUND_MAX, Mailbox, State, VALIDITY, block_on, folders, name_special, session_url, utc_date};
 
-use crate::autoconfig::oauth_public::MAIL;
+use crate::autoconfig::oauth_public::{CALENDARS, CONTACTS, MAIL};
 use crate::oauth::public_client::{Grant, HttpBearer};
 use crate::sync::{SyncOptions, SyncReport};
 use crate::{NetError, Result, http};
@@ -52,13 +52,49 @@ impl From<NetError> for mailcraft_jmap::Error {
 pub struct Blocking {
     tls13: bool,
     scope: Option<HttpBearer>,
+    pim: (bool, bool),
+}
+
+/// Every JSON method call made by the portable client includes its capability
+/// list. Check it as well as the method namespaces before a public-client
+/// request leaves the process. A server advertisement is not OAuth consent.
+fn check_pim_request(req: &http::Request, allowed: (bool, bool)) -> Result<()> {
+    if req.method != "POST" || !req.headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("Content-Type") && value == "application/json") {
+        return Ok(());
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&req.body).map_err(|_| NetError::Protocol("invalid JMAP method request".into()))?;
+    let denied = || NetError::Refused("JMAP collaboration scope has not been approved".into());
+    let using = body.get("using").and_then(serde_json::Value::as_array).ok_or_else(denied)?;
+    let calls = body.get("methodCalls").and_then(serde_json::Value::as_array).ok_or_else(denied)?;
+    for capability in using {
+        match capability.as_str() {
+            Some("urn:ietf:params:jmap:calendars") if !allowed.0 => return Err(denied()),
+            Some("urn:ietf:params:jmap:contacts") if !allowed.1 => return Err(denied()),
+            Some(_) => {}
+            None => return Err(denied()),
+        }
+    }
+    for call in calls {
+        let method = call.get(0).and_then(serde_json::Value::as_str).ok_or_else(denied)?;
+        let object = method.split_once('/').map_or(method, |(object, _)| object);
+        if (!allowed.0 && matches!(object, "Calendar" | "CalendarEvent"))
+            || (!allowed.1 && matches!(object, "AddressBook" | "ContactCard"))
+        {
+            return Err(denied());
+        }
+    }
+    Ok(())
 }
 
 impl mailcraft_jmap::Http for Blocking {
     async fn send(&self, req: mailcraft_jmap::Request) -> mailcraft_jmap::Result<mailcraft_jmap::Response> {
         let r = http::Request { method: req.method, url: req.url, headers: req.headers, body: req.body, max: req.max };
         let resp = match &self.scope {
-            Some(scope) => scope.send(&r),
+            Some(scope) => {
+                check_pim_request(&r, self.pim)?;
+                scope.send(&r)
+            }
             None if self.tls13 => http::send_pacc(&r),
             None => http::send_jmap(&r),
         }?;
@@ -77,20 +113,34 @@ impl Client {
 
     /// The authenticated transport must retain the TLS policy of discovery.
     pub fn connect_with_tls(url: &str, user: &str, secret: &str, bearer: bool, tls13: bool) -> Result<Client> {
-        Ok(Client(block_on(mailcraft_jmap::Client::connect(Blocking { tls13, scope: None }, url, user, secret, bearer))?, tls13))
+        let http = Blocking { tls13, scope: None, pim: (true, true) };
+        Ok(Client(block_on(mailcraft_jmap::Client::connect(http, url, user, secret, bearer))?, tls13))
     }
 
     /// Open an explicitly approved JMAP session with a verified public-client grant.
     /// All API and blob requests, and push, retain the selected resource boundary.
     pub fn connect_oauthbearer(url: &str, grant: &Grant) -> Result<Client> {
+        Self::connect_oauthbearer_pim(url, grant, (false, false))
+    }
+
+    pub(crate) fn connect_oauthbearer_pim(url: &str, grant: &Grant, pim: (bool, bool)) -> Result<Client> {
         let session = session_url(url);
         let scope = grant.http_bearer(&session, MAIL)?;
+        for (selected, required) in [(pim.0, CALENDARS), (pim.1, CONTACTS)] {
+            if selected {
+                grant.http_bearer(&session, required)?;
+            }
+        }
         let auth = scope.header_for(&session)?.to_owned();
-        let client = block_on(mailcraft_jmap::Client::connect_as(Blocking { tls13: true, scope: Some(scope) }, &session, auth))?;
+        let client = block_on(mailcraft_jmap::Client::connect_as(Blocking { tls13: true, scope: Some(scope), pim }, &session, auth))?;
         if !client.username().is_empty() && grant.tokens().user.as_deref() != Some(client.username()) {
             return Err(NetError::Auth("the JMAP session belongs to a different OAuth identity".into()));
         }
         Ok(Client(client, true))
+    }
+
+    pub(crate) fn pim_permissions(&self) -> (bool, bool) {
+        self.0.http().pim
     }
 
     /// Capabilities and account permissions advertised by the authenticated JMAP server.
@@ -403,4 +453,30 @@ pub fn append(c: &Client, st: &State, folder: &str, raw: &[u8], keywords: &[&str
 /// Send a message: stored in the Sent folder, then submitted.
 pub fn send(c: &Client, st: &State, sent: Option<&str>, raw: &[u8], from: &str, recipients: &[String]) -> Result<()> {
     Ok(block_on(mailcraft_jmap::send(&c.0, st, sent, raw, from, recipients))?)
+}
+
+
+#[cfg(test)]
+mod public_pim_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn public_jmap_method_calls_require_independent_pim_permissions() {
+        let request = |capability: &str, method: &str| {
+            let body = json!({"using": ["urn:ietf:params:jmap:core", capability], "methodCalls": [[method, {}, "c0"]]});
+            http::Request::post("https://mail.example.org/jmap/api", "application/json", serde_json::to_vec(&body).unwrap(), 1024)
+        };
+        let calendars = request("urn:ietf:params:jmap:calendars", "CalendarEvent/set");
+        let contacts = request("urn:ietf:params:jmap:contacts", "ContactCard/get");
+        let mail = request("urn:ietf:params:jmap:mail", "Email/get");
+        assert!(check_pim_request(&calendars, (true, false)).is_ok());
+        assert!(check_pim_request(&contacts, (true, false)).is_err());
+        assert!(check_pim_request(&calendars, (false, true)).is_err());
+        assert!(check_pim_request(&contacts, (false, true)).is_ok());
+        assert!(check_pim_request(&mail, (false, false)).is_ok());
+        assert!(check_pim_request(&request("urn:ietf:params:jmap:mail", "ContactCard/set"), (false, false)).is_err());
+        let grant = Grant::test_mail_grant();
+        assert!(Client::connect_oauthbearer_pim("https://mail.example.org/jmap/session", &grant, (true, false)).is_err());
+    }
 }
