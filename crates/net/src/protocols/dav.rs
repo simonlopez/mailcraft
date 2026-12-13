@@ -705,9 +705,9 @@ mod availability;
 mod bearer;
 pub(crate) mod digest;
 mod discovery;
+pub(crate) use discovery::probe_pacc;
 #[cfg(test)]
 use discovery::{mark_foreign, parent_of, srv_starts};
-pub(crate) use discovery::probe_pacc;
 mod free_busy;
 pub use free_busy::schedule_answers;
 pub(crate) mod guard;
