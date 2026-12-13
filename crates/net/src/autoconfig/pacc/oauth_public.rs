@@ -97,6 +97,37 @@ impl Metadata {
         self.protected_resources.as_deref()
     }
 
+    /// Select RFC 8707 resource indicators for the final discovered service URLs
+    /// and bare mail hostnames (OAuth-public §5.2). Refuse an incomplete set.
+    /// Without an explicit list, the registrable-domain rule needs a PSL;
+    /// until that is implemented, fail closed instead of guessing a domain.
+    pub fn resource_indicators(&self, endpoints: &[&str]) -> Result<Vec<String>> {
+        let missing = || NetError::Refused("an OAuth service is not listed as a protected resource".into());
+        let resources = self.protected_resources.as_deref().ok_or_else(missing)?;
+        if endpoints.is_empty() {
+            return Err(missing());
+        }
+        let mut selected = Vec::new();
+        for endpoint in endpoints {
+            let resource = resources
+                .iter()
+                .filter_map(|entry| resource_match(entry, endpoint).map(|length| (entry, length)))
+                .max_by_key(|(_, length)| *length)
+                .map(|(entry, _)| entry)
+                .ok_or_else(missing)?;
+            if !selected.contains(resource) {
+                selected.push(resource.clone());
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Check the actual destination of a future authenticated request against
+    /// the advertised resources, not just against the starting service URL.
+    pub fn permits_resource(&self, endpoint: &str) -> bool {
+        self.resource_indicators(&[endpoint]).is_ok()
+    }
+
     /// The caller must explicitly choose and approve this server and services
     /// before invoking registration. No registration is done during discovery.
     pub fn register(&self, scopes: &[&str]) -> Result<Registration> {
@@ -138,6 +169,31 @@ impl Metadata {
             selected.push("offline_access".into());
         }
         Ok(selected)
+    }
+}
+
+/// Match HTTP resource paths at segment boundaries and prefer the longest
+/// matching path. Bare DNS names are for non-HTTP protocols only.
+fn resource_match(entry: &str, endpoint: &str) -> Option<usize> {
+    if endpoint.starts_with("https://") {
+        let target = https(endpoint.split('#').next()?, false)?;
+        let resource = https(entry, true)?;
+        if !resource.host.eq_ignore_ascii_case(&target.host) || resource.port != target.port {
+            return None;
+        }
+        let prefix = resource.path.trim_end_matches('/');
+        let path = target.path.split('?').next()?;
+        (path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/'))).then_some(prefix.len())
+    } else {
+        let canonical = |host: &str| {
+            if host.contains(['/', ':', '@', '?', '#']) || host.parse::<std::net::IpAddr>().is_ok() {
+                return None;
+            }
+            jmap_host(host)
+        };
+        let resource = canonical(entry)?;
+        let target = canonical(endpoint)?;
+        resource.eq_ignore_ascii_case(&target).then_some(0)
     }
 }
 
@@ -272,6 +328,63 @@ mod tests {
 
     fn registered(value: &Value) -> http::Response {
         http::Response { status: 201, ..response(value) }
+    }
+
+    #[test]
+    fn selects_longest_resource_at_path_boundaries_and_deduplicates() {
+        let issuer = "https://auth.example.org";
+        let mut document = metadata(issuer);
+        document["protected_resources"] = json!([
+            "https://mail.example.org",
+            "https://MAIL.example.org:443/dav/",
+            "https://mail.example.org/dav/cal",
+            "mail.example.org",
+            "xn--bcher-kva.example"
+        ]);
+        let m = metadata_with(issuer, &mut |_| Some(response(&document))).unwrap();
+        let endpoints = [
+            "https://mail.example.org/dav/cal/one?x=1",
+            "https://mail.example.org/dav/card/#fragment",
+            "https://mail.example.org/dav/cal/two",
+            "https://mail.example.org/davenport",
+            "MAIL.example.org",
+            "bücher.example",
+        ];
+        assert_eq!(
+            m.resource_indicators(&endpoints).unwrap(),
+            [
+                "https://mail.example.org/dav/cal",
+                "https://MAIL.example.org:443/dav/",
+                "https://mail.example.org",
+                "mail.example.org",
+                "xn--bcher-kva.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_counterfeit_resources_and_missing_metadata_list() {
+        let issuer = "https://auth.example.org";
+        let m = metadata_with(issuer, &mut |_| Some(response(&metadata(issuer)))).unwrap();
+        for target in [
+            "https://mail.example.org.evil.example/jmap",
+            "https://mail.example.org@evil.example/jmap",
+            "https://mail.example.org:8443/jmap",
+            "https://mail.example.org/jmap-other",
+            "https://mail.example.org/jmap/../other",
+            "https://mail.example.org/jmap/%2e%2e/other",
+            "http://mail.example.org/jmap",
+            "mail.example.org:993",
+            "mail.example.org.evil.example",
+        ] {
+            assert!(!m.permits_resource(target), "{target}");
+        }
+        assert!(m.permits_resource("https://mail.example.org/jmap/session"));
+        assert!(m.resource_indicators(&["mail.example.org", "other.example.org"]).is_err());
+        let mut document = metadata(issuer);
+        document.as_object_mut().unwrap().remove("protected_resources");
+        let m = metadata_with(issuer, &mut |_| Some(response(&document))).unwrap();
+        assert!(!m.permits_resource("https://auth.example.org/jmap"));
     }
 
     #[test]
