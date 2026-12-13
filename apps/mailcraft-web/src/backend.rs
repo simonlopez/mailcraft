@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use mailcraft_engine::model::job::{CompactReport, DataFileFacts};
-use mailcraft_engine::model::{AccountConfig, Checked, Event, Folder, FolderRole, Job, MessageKey, Op, SyncStatus, sort_folders};
+use mailcraft_engine::model::{
+    AccountConfig, Checked, CheckedAt, DiscoverRules, Event, Folder, FolderRole, Job, MessageKey, Op, SyncStatus, sort_folders,
+};
 use mailcraft_engine::store::Store;
 use mailcraft_jmap::{Client, Error, State, SyncOptions};
 use mailcraft_ui_egui::Backend;
@@ -616,6 +618,43 @@ async fn fetch_calendar(sh: Rcs, account: String, calendar: String, url: String)
     emit(&sh, e);
 }
 
+/// The browser can probe the email domain's well-known HTTPS endpoint, but cannot
+/// query DNS SRV/TXT, validate PACC digests or choose a TLS version.
+async fn discover_jmap(sh: Rcs, email: String, rules: DiscoverRules) {
+    let mut config = None;
+    if rules.domain
+        && let Some(url) = mailcraft_jmap::discovery::well_known(&email)
+        && crate::fetch::probe_jmap(&url).await.is_ok_and(|found| found)
+    {
+        let mut found = AccountConfig::guess(&email);
+        found.jmap = Some(url);
+        config = Some(Box::new(found));
+    }
+    let source = if config.is_some() { "JMAP well-known".into() } else { String::new() };
+    emit(&sh, Event::Discovered { email, config, source });
+}
+
+/// Validate the authenticated Session before the account wizard saves a new
+/// account. The browser's in-memory password is used for existing accounts.
+async fn check_jmap(sh: Rcs, check: u64, account: AccountConfig, password: Option<String>) {
+    let result = match (account.jmap.as_deref(), password.as_deref()) {
+        (Some(url), Some(secret)) => Client::connect(Fetch::default(), url, account.login_name(), secret, false).await.map(drop),
+        _ => Err(Error::Auth("enter the JMAP Session URL and password".into())),
+    };
+    let incoming = match result {
+        Ok(()) => Checked::Ok,
+        Err(e) => {
+            let at = match &e {
+                Error::Auth(_) => CheckedAt::Password,
+                Error::Tls(_) => CheckedAt::Security,
+                _ => CheckedAt::Other,
+            };
+            Checked::Failed { error: e.to_string(), at, certificate: None }
+        }
+    };
+    emit(&sh, Event::AccountChecked { check, incoming, outgoing: Checked::Skipped });
+}
+
 /// Largest calendar read in the browser.
 const MAX_CALENDAR: usize = 20 << 20;
 /// Why an Outlook data file isn't opened here.
@@ -631,13 +670,18 @@ impl Backend for WebBackend {
             Job::FetchCalendar { account, calendar, url, .. } => {
                 wasm_bindgen_futures::spawn_local(fetch_calendar(sh.clone(), account, calendar, url))
             }
-            // No autoconfiguration in the browser: the user gives the JMAP address.
-            Job::Discover { email, .. } => emit(sh, Event::Discovered { email, config: None, source: String::new() }),
+            Job::Discover { email, rules } => wasm_bindgen_futures::spawn_local(discover_jmap(sh.clone(), email, rules)),
             // Nor a mail service's servers (a browser's accounts are JMAP, which trust nothing by
             // hand): none found.
             Job::FindProviderServers { account, host, .. } => emit(sh, Event::ProviderServers { account, host, imap: None, pop: None, smtp: None }),
-            // Nor a check before an account is added: it's added, and connecting says how it went.
-            Job::CheckAccount { check, .. } => emit(sh, Event::AccountChecked { check, incoming: Checked::Skipped, outgoing: Checked::Skipped }),
+            Job::CheckAccount { check, account, password, .. } => {
+                if site::sign_in_of(sh, &account).is_some() {
+                    emit(sh, Event::AccountChecked { check, incoming: Checked::Skipped, outgoing: Checked::Skipped });
+                } else {
+                    let password = password.map(|p| p.0).or_else(|| sh.borrow().accounts.get(&account.id).and_then(|a| a.password.clone()));
+                    wasm_bindgen_futures::spawn_local(check_jmap(sh.clone(), check, account, password));
+                }
+            }
             Job::SignIn { account } => {
                 status(sh, &account.id, SyncStatus::NeedsPassword { error: "signing in through Google or Microsoft needs the desktop app".into() })
             }

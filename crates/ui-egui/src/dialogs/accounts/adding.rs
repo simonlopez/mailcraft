@@ -49,9 +49,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         said.anyway = false;
     }
     basics(ui, f, s, &said, acts);
-    if !s.jmap_only {
-        offer_jmap(ui, f, s, t);
-    }
+    offer_jmap(ui, f, s, t);
     // What looking the servers up found: only IMAP and POP have servers to look up.
     if f.kind.imap_or_pop() {
         found_note(ui, f, s, t);
@@ -156,14 +154,8 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
             f.guess_pop();
         }
         f.error = None;
-        if s.jmap_only {
-            // The browser has no way to check first: its page reaches only the JMAP server, as
-            // the account does once added.
-            acts.push(Action::Submit("account.add", f.params()));
-        } else {
-            // Checked first: added once it passes (above).
-            f.check.ask(s, f.params(), acts);
-        }
+        // Checked first on both native and browser backends, added once it passes.
+        f.check.ask(s, f.params(), acts);
     }
     if add_anyway && let Some(p) = f.check.checked_params() {
         f.error = None;
@@ -193,14 +185,14 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
         }
         // Look the settings up once the address is typed (when the box is left).
         let email = f.email.trim().to_ascii_lowercase();
-        if !s.jmap_only
-            && (r.lost_focus() || f.advanced)
+        if (r.lost_focus() || (f.advanced && !s.jmap_only))
             && mailcraft_engine::model::addr::is_valid_email(&email)
             && !s.discovered.contains_key(&email)
         {
             acts.push(Action::Run("account.discover", json!({"email": email})));
         }
-        if !f.servers_edited
+        if !s.jmap_only
+            && !f.servers_edited
             && f.found_for.as_deref() != Some(email.as_str())
             && let Some(Some((Some(c), source))) = s.discovered.get(&email)
         {
@@ -233,7 +225,7 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
                 f.select_kind(AccountKind::Pop);
             }
         }
-        if !s.jmap_only && !f.check.running(s) {
+        if !f.check.running(s) {
             prefer_jmap(f, s, &email);
         }
         ui.add_space(6.0);
@@ -263,7 +255,7 @@ fn prefer_jmap(f: &mut AccountForm, s: &Session, email: &str) {
         }
         f.jmap_candidate = None;
         f.jmap_approved = false;
-        if !f.kind_chosen && f.kind == AccountKind::Jmap {
+        if !s.jmap_only && !f.kind_chosen && f.kind == AccountKind::Jmap {
             f.select_kind(AccountKind::Imap);
         }
     }

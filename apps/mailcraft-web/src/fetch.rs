@@ -36,12 +36,15 @@ fn request<'a>(
     url: &str,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     body: &[u8],
-    (cache, cookies): (Option<web_sys::RequestCache>, bool),
+    (cache, cookies, no_redirects): (Option<web_sys::RequestCache>, bool, bool),
 ) -> Result<web_sys::Request> {
     let init = web_sys::RequestInit::new();
     init.set_method(method);
     init.set_credentials(if cookies { web_sys::RequestCredentials::Include } else { web_sys::RequestCredentials::Omit });
     init.set_mode(web_sys::RequestMode::Cors);
+    if no_redirects {
+        init.set_redirect(web_sys::RequestRedirect::Error);
+    }
     if let Some(cache) = cache {
         init.set_cache(cache);
     }
@@ -59,43 +62,77 @@ fn request<'a>(
 impl mailcraft_jmap::Http for Fetch {
     async fn send(&self, req: Request) -> Result<Response> {
         let headers = req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        let request = request(&req.method, &req.url, headers, &req.body, (None, self.cookies_for(&req.url)))?;
-        let window = web_sys::window().ok_or_else(|| Error::Io("no window".into()))?;
-        let answer = JsFuture::from(window.fetch_with_request(&request)).await.map_err(|e| {
-            // The browser says no more than this when the server doesn't allow this page (CORS).
-            Error::Io(format!("{} (the server may not allow web pages to reach it)", js(&e)))
-        })?;
-        let resp: web_sys::Response = answer.dyn_into().map_err(|e| Error::Protocol(js(&e)))?;
-        let status = resp.status();
-        let too_big = || Error::Protocol(format!("the answer is larger than {} bytes", req.max));
-        // Refused before reading when the server says how big it is; otherwise counted as it
-        // comes, so a body past the cap is never held whole.
-        let said = resp.headers().get("Content-Length").ok().flatten().and_then(|n| n.trim().parse::<u64>().ok());
-        if said.is_some_and(|n| n > u64::try_from(req.max).unwrap_or(u64::MAX)) {
-            if let Some(body) = resp.body() {
-                let _ = body.cancel();
-            }
+        // A signed-in JMAP request must not be redirected to an unapproved origin.
+        let no_redirects = req.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("Authorization") && !value.is_empty());
+        let request = request(&req.method, &req.url, headers, &req.body, (None, self.cookies_for(&req.url), no_redirects))?;
+        read_response(fetch_response(&request).await?, req.max).await
+    }
+}
+
+async fn fetch_response(request: &web_sys::Request) -> Result<web_sys::Response> {
+    let window = web_sys::window().ok_or_else(|| Error::Io("no window".into()))?;
+    let answer = JsFuture::from(window.fetch_with_request(request)).await.map_err(|e| {
+        // The browser says no more than this when the server doesn't allow this page (CORS).
+        Error::Io(format!("{} (the server may not allow web pages to reach it)", js(&e)))
+    })?;
+    answer.dyn_into().map_err(|e| Error::Protocol(js(&e)))
+}
+
+/// Probe a well-known URL without cookies, authorization or redirects. A 401 is
+/// only a candidate when CORS exposes a compatible Basic challenge. If the browser
+/// hides the header or a redirect, the user can still type the final URL manually.
+pub async fn probe_jmap(url: &str) -> Result<bool> {
+    let req = request("GET", url, [("Accept", "application/json")], &[], (Some(web_sys::RequestCache::NoStore), false, true))?;
+    let resp = fetch_response(&req).await?;
+    if resp.status() == 401 {
+        let auth = resp.headers().get("WWW-Authenticate").ok().flatten().unwrap_or_default();
+        if let Some(body) = resp.body() {
+            let _ = body.cancel();
+        }
+        // Accept an unambiguous leading Basic challenge; never mistake a quoted
+        // parameter of another scheme for Basic.
+        return Ok(auth.split_ascii_whitespace().next().is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic")));
+    }
+    if resp.status() != 200 {
+        if let Some(body) = resp.body() {
+            let _ = body.cancel();
+        }
+        return Ok(false);
+    }
+    let answer = read_response(resp, 1 << 20).await?;
+    Ok(mailcraft_jmap::discovery::looks_like_mail_session(&answer.body))
+}
+
+async fn read_response(resp: web_sys::Response, max: usize) -> Result<Response> {
+    let status = resp.status();
+    let too_big = || Error::Protocol(format!("the answer is larger than {} bytes", max));
+    // Refused before reading when the server says how big it is; otherwise counted as it
+    // comes, so a body past the cap is never held whole.
+    let said = resp.headers().get("Content-Length").ok().flatten().and_then(|n| n.trim().parse::<u64>().ok());
+    if said.is_some_and(|n| n > u64::try_from(max).unwrap_or(u64::MAX)) {
+        if let Some(body) = resp.body() {
+            let _ = body.cancel();
+        }
+        return Err(too_big());
+    }
+    let Some(stream) = resp.body() else {
+        return Ok(Response { status, body: Vec::new() });
+    };
+    let reader = reader(&stream)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = next_chunk(&reader).await? {
+        let len = usize::try_from(chunk.length()).unwrap_or(usize::MAX);
+        let start = body.len();
+        if start.saturating_add(len) > max {
+            let _ = reader.cancel();
             return Err(too_big());
         }
-        let Some(stream) = resp.body() else {
-            return Ok(Response { status, body: Vec::new() });
-        };
-        let reader = reader(&stream)?;
-        let mut body = Vec::new();
-        while let Some(chunk) = next_chunk(&reader).await? {
-            let len = usize::try_from(chunk.length()).unwrap_or(usize::MAX);
-            let start = body.len();
-            if start.saturating_add(len) > req.max {
-                let _ = reader.cancel();
-                return Err(too_big());
-            }
-            body.resize(start + len, 0);
-            if let Some(dst) = body.get_mut(start..) {
-                chunk.copy_to(dst);
-            }
+        body.resize(start + len, 0);
+        if let Some(dst) = body.get_mut(start..) {
+            chunk.copy_to(dst);
         }
-        Ok(Response { status, body })
     }
+    Ok(Response { status, body })
 }
 
 fn reader(stream: &web_sys::ReadableStream) -> Result<web_sys::ReadableStreamDefaultReader> {
@@ -119,7 +156,7 @@ pub async fn events(url: &str, (auth, http): (&str, &Fetch), each: &mut dyn FnMu
     let accept = [("Accept", "text/event-stream")];
     let headers = accept.into_iter().chain((!auth.is_empty()).then_some(("Authorization", auth)));
     // Not a `Cache-Control` header: servers that allow pages often don't allow that one.
-    let request = request("GET", url, headers, &[], (Some(web_sys::RequestCache::NoStore), http.cookies_for(url)))?;
+    let request = request("GET", url, headers, &[], (Some(web_sys::RequestCache::NoStore), http.cookies_for(url), !auth.is_empty()))?;
     let window = web_sys::window().ok_or_else(|| Error::Io("no window".into()))?;
     let resp: web_sys::Response =
         JsFuture::from(window.fetch_with_request(&request)).await.map_err(|e| Error::Io(js(&e)))?.dyn_into().map_err(|e| Error::Protocol(js(&e)))?;

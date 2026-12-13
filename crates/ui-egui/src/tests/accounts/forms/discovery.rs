@@ -31,6 +31,24 @@ fn discovered_jmap_is_selected_and_filled_but_not_used_without_approval() {
 }
 
 #[test]
+fn browser_discovery_requires_approval_and_authenticated_check() {
+    let mut s = discovered();
+    s.jmap_only = true;
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, None);
+    assert_eq!(l.params["jmap"], URL);
+    assert!(l.has("Use this JMAP server"));
+    let l = look(&s, &mut d, Some("Connect"));
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    let l = look(&s, &mut d, Some("Use this JMAP server › Connect"));
+    assert!(l.acts.iter().any(|a| a.starts_with("submit account.check") && a.contains(URL)), "{}", l.dump());
+    if let Dialog::AddAccount(f) = &mut d {
+        f.email = "kim@example.net".into();
+    }
+    assert_eq!(look(&s, &mut d, None).params["jmap"], "");
+}
+
+#[test]
 fn alternative_protocols_keep_discovered_servers_and_selection() {
     let s = discovered();
     let mut d = add("zoe@example.org", false, |_| {});

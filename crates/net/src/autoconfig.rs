@@ -296,7 +296,9 @@ pub struct JmapCandidate {
 const JMAP_WELL_KNOWN: &str = "/.well-known/jmap";
 const MAX_JMAP_SESSION: usize = 1 << 20;
 const MAX_JMAP_TARGETS: usize = 4;
+#[cfg(test)]
 const JMAP_CORE: &str = "urn:ietf:params:jmap:core";
+#[cfg(test)]
 const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 
 /// Only DNS host names, never a URL, user info, path or port supplied by a DNS answer.
@@ -404,19 +406,7 @@ fn probe_jmap(
                     !value.trim().is_empty()
                 }
             });
-        let looks_like_session = response.ok()
-            && response.body.len() <= MAX_JMAP_SESSION
-            && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|session| {
-                let caps = session.get("capabilities");
-                caps.and_then(|c| c.get(JMAP_CORE)).is_some_and(serde_json::Value::is_object)
-                    && caps.and_then(|c| c.get(JMAP_MAIL)).is_some_and(serde_json::Value::is_object)
-                    && session.get("apiUrl").and_then(serde_json::Value::as_str).is_some_and(|u| !u.is_empty())
-                    && session
-                        .get("primaryAccounts")
-                        .and_then(|a| a.get(JMAP_MAIL))
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|id| !id.is_empty())
-            });
+        let looks_like_session = response.ok() && mailcraft_jmap::discovery::looks_like_mail_session(&response.body);
         return (requires_authentication || looks_like_session).then_some(JmapCandidate { session_url: address, source, requires_authentication });
     }
     None
