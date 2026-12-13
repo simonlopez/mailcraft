@@ -5,6 +5,7 @@
 use super::*;
 use crate::autoconfig::oauth_public::MAIL;
 use crate::oauth::public_client::{Grant, PROVIDER, SharedGrant};
+use mailcraft_model::SignInMethod;
 
 pub(super) fn is_public(account: &AccountConfig) -> bool {
     account.oauth.as_deref() == Some(PROVIDER)
@@ -14,8 +15,7 @@ fn missing() -> NetError {
     NetError::Auth("the public-client OAuth account needs an approved authorization".into())
 }
 
-/// Retain the exact connection configuration approved with the grant. For this
-/// first worker integration only native JMAP is supported.
+/// Retain the exact connection configuration approved with the grant.
 pub(super) struct PublicAccount {
     account: AccountConfig,
     grant: SharedGrant,
@@ -25,8 +25,6 @@ impl PublicAccount {
     fn new(account: &AccountConfig, grant: Grant, creds: &dyn Credentials) -> Result<Self> {
         if account.id.is_empty()
             || !is_public(account)
-            || !account.jmap_tls13
-            || account.pop.is_some()
             || account.graph.is_some()
             || account.ews.is_some()
             || account.oauth_user.is_none()
@@ -34,8 +32,26 @@ impl PublicAccount {
         {
             return Err(missing());
         }
-        let url = account.jmap.as_deref().ok_or_else(missing)?;
-        grant.http_bearer(&jmap::session_url(url), MAIL)?;
+        if let Some(url) = &account.jmap {
+            if !account.jmap_tls13 || account.pop.is_some() {
+                return Err(missing());
+            }
+            grant.http_bearer(&jmap::session_url(url), MAIL)?;
+        } else {
+            // No separately named SMTP login, manual port or legacy password
+            // sign-in may silently inherit an approved public-client grant.
+            let (incoming, port) = account.pop.as_ref().map_or((&account.imap, 993), |pop| (pop, 995));
+            if account.smtp_username.is_some()
+                || account.sign_in != SignInMethod::Automatic
+                || account.smtp_sign_in != SignInMethod::Automatic
+                || !account.pacc_mail_tls13.contains(incoming)
+                || !account.pacc_mail_tls13.contains(&account.smtp)
+            {
+                return Err(missing());
+            }
+            grant.mail_bearer(incoming, port)?;
+            grant.mail_bearer(&account.smtp, 465)?;
+        }
         // Exchange/resume must already have saved this exact verified grant.
         let stored = creds.load_public_grant(account)?.ok_or_else(missing)?;
         if stored.encode()? != grant.saved()?.encode()? {
@@ -47,11 +63,15 @@ impl PublicAccount {
     fn matches(&self, account: &AccountConfig) -> bool {
         self.account.id == account.id && self.account.same_connection(account)
     }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.grant.is_current(generation)
+    }
 }
 
 impl Pool {
     /// Install a verified, already persisted grant for an explicitly approved
-    /// native JMAP account. The caller must complete authorization or freshly
+    /// native mail account. The caller must complete authorization or freshly
     /// revalidate and resume a saved grant first. The ordinary Start job then
     /// attaches this same owner to both workers; no raw token is passed as a
     /// password. Must not be called for a background replacement of a live grant.
@@ -105,12 +125,41 @@ impl Worker {
 
     pub(super) fn open_public(&mut self) -> Result<()> {
         self.public_generation = None;
-        let url = self.acc.jmap.as_deref().ok_or_else(missing)?;
         // Keep the generation even if the server refuses its access token.
-        let (generation, client) = self.public_use(|grant| Ok(jmap::Client::connect_oauthbearer(url, grant)))?;
+        if self.acc.pop.is_some() {
+            self.open_public_pop()?.quit()?;
+            self.conn = Some(Conn::Pop);
+            return Ok(());
+        }
+        let (generation, client) = self.public_use(|grant| {
+            Ok(if let Some(url) = &self.acc.jmap {
+                jmap::Client::connect_oauthbearer(url, grant).map(Conn::Jmap)
+            } else {
+                Client::connect_oauthbearer(&self.acc.imap, grant).map(Conn::Imap)
+            })
+        })?;
         self.public_generation = Some(generation);
-        self.conn = Some(Conn::Jmap(client?));
+        self.conn = Some(client?);
         Ok(())
+    }
+
+    pub(super) fn open_public_pop(&mut self) -> Result<crate::pop::Client<Stream>> {
+        let server = self.acc.pop.as_ref().ok_or_else(missing)?;
+        let (generation, client) = self.public_use(|grant| Ok(crate::pop::Client::connect_oauthbearer(server, grant)))?;
+        self.public_generation = Some(generation);
+        client
+    }
+
+    pub(super) fn send_public_smtp(&mut self, from: &str, recipients: &[String], raw: &[u8]) -> Result<()> {
+        let (generation, submission) = self.public_use(|grant| Ok(smtp::authorized_submission(&self.acc.smtp, grant, from, recipients)))?;
+        if self.public_generation != Some(generation) {
+            // The incoming connection may still use the previous generation.
+            self.conn = None;
+        }
+        self.public_generation = Some(generation);
+        // SMTP AUTH was serialized, but the message transfer itself need not
+        // hold the refresh lock or prevent the other worker from connecting.
+        submission?.send(raw, recipients)
     }
 
     pub(super) fn renew_public(&self, generation: u64) -> Result<()> {
@@ -130,7 +179,7 @@ impl Worker {
     pub(super) fn public_connection_current(&self) -> bool {
         !is_public(&self.acc)
             || self.public_generation.is_some_and(|generation| {
-                self.approved_public().is_ok_and(|(approved, _)| approved.grant.is_current(generation))
+                self.approved_public().is_ok_and(|(approved, _)| approved.is_current(generation))
             })
     }
 
@@ -141,8 +190,8 @@ impl Worker {
         match self.public_use(|_| Ok(())) {
             Ok((generation, ())) if Some(generation) == self.public_generation => {}
             Ok(_) => {
-                // A scoped JMAP transport cannot have its raw token replaced.
-                // Reopen it with the verified current grant on the next job.
+                // Reopen the scoped transport with the verified current grant
+                // on the next job; never replace the raw token of a live client.
                 self.conn = None;
                 self.public_generation = None;
             }
@@ -209,6 +258,40 @@ mod tests {
         changed = account;
         changed.jmap_tls13 = false;
         assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+    }
+
+    #[test]
+    fn public_worker_traditional_endpoints_require_exact_implicit_tls_approval() {
+        use mailcraft_model::{Security, ServerConfig};
+
+        let mut account = account();
+        account.jmap = None;
+        account.jmap_tls13 = false;
+        account.imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
+        account.smtp = ServerConfig { host: "smtp.example.org".into(), port: 465, security: Security::Tls };
+        let creds = MemoryCredentials::default();
+        creds.save_public_grant(&account, &Grant::test_mail_grant().saved().unwrap()).unwrap();
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        account.pacc_mail_tls13 = vec![account.imap.clone(), account.smtp.clone()];
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+
+        let mut changed = account.clone();
+        changed.smtp.port = 587;
+        changed.pacc_mail_tls13.push(changed.smtp.clone());
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+
+        let mut changed = account.clone();
+        changed.smtp_username = Some("other".into());
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+        changed.smtp_username = None;
+        changed.smtp_sign_in = SignInMethod::None;
+        assert!(PublicAccount::new(&changed, Grant::test_mail_grant(), &creds).is_err());
+
+        let pop = ServerConfig { port: 995, ..account.imap.clone() };
+        account.pop = Some(pop.clone());
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
+        account.pacc_mail_tls13.push(pop);
+        assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
     }
 
     #[test]

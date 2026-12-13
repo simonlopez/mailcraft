@@ -292,7 +292,7 @@ impl Worker {
         match self.deliver_once(raw, from, recipients, sent_folder) {
             Err(NetError::Auth(m)) if super::super::public_oauth::is_public(&self.acc) => {
                 // Renew for the next job, but do not immediately replay a public-client
-                // JMAP submission that might already have made a server-side change.
+                // submission that might already have made a server-side change.
                 self.failed(NetError::Auth(m.clone()));
                 Err(NetError::Auth(m))
             }
@@ -327,6 +327,9 @@ impl Worker {
             let sent = sent_folder.map(str::to_string).or_else(|| self.folders.iter().find(|f| f.role == FolderRole::Sent).map(|f| f.path.clone()));
             let Some(Conn::Jmap(c)) = &self.conn else { return Err(NetError::Closed("not connected".into())) };
             return jmap::send(c, &self.jstate, sent.as_deref(), raw, from, recipients);
+        }
+        if super::super::public_oauth::is_public(&self.acc) {
+            return self.send_public_smtp(from, recipients, raw);
         }
         let (user, secret) = match self.acc.smtp_username.as_deref().map(str::trim).filter(|u| !u.is_empty() && self.acc.oauth.is_none()) {
             // The outgoing server's own sign-in (issue #3: its user name differs from the

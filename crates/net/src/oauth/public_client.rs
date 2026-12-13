@@ -61,7 +61,7 @@ impl Grant {
             client_id: "client".into(),
             scope: MAIL.into(),
             identity: UsernameEndpoint::test_endpoint(),
-            resources: vec!["https://mail.example.org/jmap".into()],
+            resources: vec!["https://mail.example.org/jmap".into(), "mail.example.org".into(), "smtp.example.org".into()],
             tokens: Tokens {
                 access: "access".into(),
                 refresh: Some("refresh".into()),

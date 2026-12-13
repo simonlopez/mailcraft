@@ -51,11 +51,29 @@ pub fn sign_in_oauthbearer(server: &ServerConfig, grant: &Grant) -> Result<()> {
 /// Submit only after OAUTHBEARER succeeds; never fall back to another mechanism
 /// or unauthenticated relay. The grant is checked before connecting.
 pub fn send_oauthbearer(server: &ServerConfig, grant: &Grant, from: &str, recipients: &[String], raw: &[u8]) -> Result<()> {
+    authorized_submission(server, grant, from, recipients)?.send(raw, recipients)
+}
+
+/// A single authenticated SMTP transaction. Keeping the envelope with the
+/// connection lets workers release their shared OAuth lock after AUTH.
+pub(crate) struct AuthorizedSubmission {
+    conn: Conn<Stream>,
+    offers: Offers,
+    envelope: Envelope,
+}
+
+impl AuthorizedSubmission {
+    pub(crate) fn send(mut self, raw: &[u8], recipients: &[String]) -> Result<()> {
+        let sent = hand_over(&mut self.conn, &self.offers, &self.envelope, raw, recipients);
+        self.conn.quit();
+        sent
+    }
+}
+
+pub(crate) fn authorized_submission(server: &ServerConfig, grant: &Grant, from: &str, recipients: &[String]) -> Result<AuthorizedSubmission> {
     let envelope = Envelope::new(from, recipients)?;
-    let (mut conn, offers) = open_oauthbearer(server, grant, recipients)?;
-    let sent = hand_over(&mut conn, &offers, &envelope, raw, recipients);
-    conn.quit();
-    sent
+    let (conn, offers) = open_oauthbearer(server, grant, recipients)?;
+    Ok(AuthorizedSubmission { conn, offers, envelope })
 }
 
 fn open_oauthbearer(server: &ServerConfig, grant: &Grant, recipients: &[String]) -> Result<(Conn<Stream>, Offers)> {
