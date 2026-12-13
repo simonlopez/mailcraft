@@ -98,10 +98,7 @@ fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&s
                 let common = origins.next().flatten();
                 common.is_some() && origins.all(|o| o == common)
             };
-            let valid = same_origin
-                && c.pacc_mail_tls13.contains(incoming)
-                && settings.username.is_none()
-                && c.dav.as_ref() == Some(&original);
+            let valid = same_origin && c.pacc_mail_tls13.contains(incoming) && settings.username.is_none() && c.dav.as_ref() == Some(&original);
             if valid {
                 c.pacc_dav_redirect_from = Some(incoming.clone());
                 found.source.push_str("; DAV redirected: approve the final address");
