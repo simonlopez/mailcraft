@@ -21,14 +21,53 @@ pub struct AuthorizationCode {
     scope: String,
 }
 
+/// A renewable grant bound to the exact client and token endpoint used for
+/// authorization. Deliberately not Clone: refresh must be serialized by its owner.
+pub struct Grant {
+    token_url: String,
+    client_id: String,
+    scope: String,
+    tokens: Tokens,
+}
+
+impl Grant {
+    /// Current tokens, published only once the refresh token has been persisted.
+    /// The caller still needs to enforce identity and authorized resource checks.
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    /// The caller persists the new refresh token to the account's secret store.
+    /// No new access token escapes this method until that operation succeeds.
+    pub fn refresh(&mut self, persist: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        self.refresh_with(http::send_pacc, persist)
+    }
+
+    fn refresh_with(&mut self, send: impl FnOnce(&Request) -> Result<Response>, persist: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let previous = self.tokens.refresh.as_deref().ok_or_else(|| NetError::Auth("OAuth authorization has no refresh token".into()))?;
+        let fields = [("grant_type", "refresh_token"), ("client_id", self.client_id.as_str()), ("refresh_token", previous)];
+        let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20).header("Accept", "application/json");
+        let next = tokens(&send(&req)?, &self.scope)?;
+        let rotated = next.refresh.as_deref().ok_or_else(|| NetError::Protocol("missing rotated refresh token".into()))?;
+        if rotated == previous {
+            return Err(NetError::Protocol("OAuth Bearer refresh did not rotate its refresh token".into()));
+        }
+        // The authorization server may consider the old token superseded as
+        // soon as it sees the new access token. Persist before exposing it.
+        persist(rotated).map_err(|_| NetError::Refused("the new OAuth refresh token could not be stored securely".into()))?;
+        self.tokens = next;
+        Ok(())
+    }
+}
+
 impl AuthorizationCode {
     /// Exchange once, directly at the approved token endpoint over TLS 1.3.
     /// No client secret, redirects, or automatic retry.
-    pub fn exchange(self) -> Result<Tokens> {
-        self.exchange_with(http::send_pacc)
+    pub fn exchange(self, persist: impl FnOnce(&str) -> Result<()>) -> Result<Grant> {
+        self.exchange_with(http::send_pacc, persist)
     }
 
-    fn exchange_with(self, send: impl FnOnce(&Request) -> Result<Response>) -> Result<Tokens> {
+    fn exchange_with(self, send: impl FnOnce(&Request) -> Result<Response>, persist: impl FnOnce(&str) -> Result<()>) -> Result<Grant> {
         let fields = [
             ("grant_type", "authorization_code"),
             ("client_id", self.client_id.as_str()),
@@ -37,7 +76,10 @@ impl AuthorizationCode {
             ("code_verifier", self.verifier.as_str()),
         ];
         let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20).header("Accept", "application/json");
-        tokens(&send(&req)?, &self.scope)
+        let tokens = tokens(&send(&req)?, &self.scope)?;
+        let refresh = tokens.refresh.as_deref().ok_or_else(|| NetError::Protocol("missing initial refresh token".into()))?;
+        persist(refresh).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
+        Ok(Grant { token_url: self.token_url, client_id: self.client_id, scope: self.scope, tokens })
     }
 }
 
@@ -49,7 +91,13 @@ fn tokens(response: &Response, scope: &str) -> Result<Tokens> {
         return Err(NetError::Protocol(format!("OAuth token service unavailable (HTTP {})", response.status)));
     }
     if response.status != 200 {
-        return Err(NetError::Auth(format!("OAuth code exchange refused (HTTP {})", response.status)));
+        let temporarily_unavailable = serde_json::from_slice::<Value>(&response.body).ok().is_some_and(|doc| {
+            doc.get("error").and_then(Value::as_str).is_some_and(|e| matches!(e, "server_error" | "temporarily_unavailable"))
+        });
+        if temporarily_unavailable {
+            return Err(NetError::Protocol("OAuth token service temporarily unavailable".into()));
+        }
+        return Err(NetError::Auth(format!("OAuth token request refused (HTTP {})", response.status)));
     }
     let mut media = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Content-Type"));
     if !media.next().is_some_and(|(_, v)| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")))
@@ -260,6 +308,7 @@ mod tests {
             verifier: "verifier".into(),
             scope: "mail".into(),
         };
+        let mut stored = String::new();
         let t = grant
             .exchange_with(|req| {
                 assert_eq!(req.url, "https://auth.example.org/token");
@@ -268,10 +317,74 @@ mod tests {
                 assert!(body.contains("code_verifier=verifier") && body.contains("client_id=client"));
                 assert!(!body.contains("client_secret"));
                 Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
+            }, |refresh| {
+                stored = refresh.into();
+                Ok(())
             })
             .unwrap();
-        assert_eq!(t.access, "access");
-        assert_eq!(t.refresh.as_deref(), Some("refresh"));
+        assert_eq!(stored, "refresh");
+        assert_eq!(t.tokens().access, "access");
+        assert_eq!(t.tokens().refresh.as_deref(), Some("refresh"));
+    }
+
+    fn renewable() -> Grant {
+        Grant {
+            token_url: "https://auth.example.org/token".into(),
+            client_id: "client".into(),
+            scope: "mail".into(),
+            tokens: tokens(&response(json!({
+                "access_token":"old-access","refresh_token":"old-refresh","token_type":"Bearer","expires_in":3600,"scope":"mail"
+            })), "mail").unwrap(),
+        }
+    }
+
+    fn rotated(refresh: &str) -> Response {
+        response(json!({
+            "access_token":"new-access","refresh_token":refresh,"token_type":"Bearer","expires_in":3600,"scope":"mail"
+        }))
+    }
+
+    #[test]
+    fn refresh_requires_persistence_before_releasing_new_tokens() {
+        let mut grant = renewable();
+        let send = |req: &Request| {
+            assert_eq!(req.url, "https://auth.example.org/token");
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(body.contains("grant_type=refresh_token") && body.contains("refresh_token=old-refresh"));
+            assert!(body.contains("client_id=client"));
+            assert!(!body.contains("client_secret") && !body.contains("scope="));
+            Ok(rotated("new-refresh"))
+        };
+        let result = grant.refresh_with(send, |_| Err(NetError::Refused("storage failed".into())));
+        assert!(result.is_err());
+        assert_eq!(grant.tokens().access, "old-access");
+        assert_eq!(grant.tokens().refresh.as_deref(), Some("old-refresh"));
+
+        let mut saved = None;
+        grant.refresh_with(send, |refresh| {
+            saved = Some(refresh.to_string());
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.as_deref(), Some("new-refresh"));
+        assert_eq!(grant.tokens().access, "new-access");
+        assert_eq!(grant.tokens().refresh.as_deref(), Some("new-refresh"));
+        grant.refresh_with(|req| {
+            assert!(String::from_utf8_lossy(&req.body).contains("refresh_token=new-refresh"));
+            Ok(rotated("newer-refresh"))
+        }, |_| Ok(())).unwrap();
+        assert_eq!(grant.tokens().refresh.as_deref(), Some("newer-refresh"));
+    }
+
+    #[test]
+    fn non_rotating_refresh_never_reaches_secret_store() {
+        let mut grant = renewable();
+        let mut persisted = false;
+        assert!(grant.refresh_with(|_| Ok(rotated("old-refresh")), |_| {
+            persisted = true;
+            Ok(())
+        }).is_err());
+        assert!(!persisted);
+        assert_eq!(grant.tokens().access, "old-access");
     }
 
     #[test]
