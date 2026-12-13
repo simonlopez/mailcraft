@@ -193,6 +193,41 @@ fn jmap_preview_is_read_only_and_dav_takes_precedence() {
     assert!(s.pim[&id].cards.iter().any(|c| c.book == book));
 }
 
+/// A failed DAV pass must not erase its cached home or advance the retry clock,
+/// and the successful independent JMAP service still merges its preview.
+#[test]
+fn unavailable_dav_does_not_block_independent_jmap_contacts() {
+    use mailcraft_model::pim::{BookInfo, JmapPreview};
+    let mut s = Session::blank();
+    let id = s.run("account.add", &json!({"email": "ana@example.org", "password": "pw", "jmap": "https://mail.example.org/session"}))
+        .unwrap()["account"].as_str().unwrap().to_string();
+    s.apply(Event::DavSynced { account: id.clone(), sync: Box::new(sync(served(1), Vec::new())) });
+    let home = s.pim[&id].caldav_home.clone();
+    let checked = s.pim[&id].dav_checked;
+    let book = "jmap:A/book/B";
+    let preview = JmapPreview {
+        contacts: Some((vec![BookInfo { id: book.into(), name: "JMAP Contacts".into(), read_only: true, ..Default::default() }], Vec::new())),
+        ..Default::default()
+    };
+    s.apply(Event::DavSynced {
+        account: id.clone(),
+        sync: Box::new(DavSync {
+            checked: NOW + 60,
+            pass: 1,
+            dav_skipped: true,
+            homes_kept: true,
+            errors: vec!["DAV synchronization: refused".into()],
+            jmap_preview: Some(Box::new(preview)),
+            ..Default::default()
+        }),
+    });
+    let pim = &s.pim[&id];
+    assert_eq!(pim.caldav_home, home);
+    assert_eq!(pim.dav_checked, checked);
+    assert!(pim.events.iter().any(|e| e.calendar == CAL));
+    assert!(pim.books.iter().any(|b| b.id == book));
+}
+
 /// The explicit edit command must persist the intent before the worker gets a
 /// job, and a blocked intent survives until the user deliberately discards it.
 #[test]

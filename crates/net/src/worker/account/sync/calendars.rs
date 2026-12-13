@@ -203,22 +203,6 @@ impl Worker {
     fn dav_pass(&mut self) -> Result<()> {
         let given = self.acc.dav.clone().unwrap_or_default();
         let pim = self.pim_taken_in();
-        let mut dav = self.dav_client()?;
-        let host = self.acc.pop.as_ref().map_or(self.acc.imap.host.as_str(), |p| p.host.as_str());
-        // Google OAuth: use its CalDAV and CardDAV endpoints when no address is given.
-        let google = self.acc.oauth.as_deref() == Some("google") && given.username.is_none();
-        let mut caldav = if google && given.caldav.trim().is_empty() {
-            let email_enc = crate::http::pct(&self.acc.email);
-            Some(format!("https://apidata.googleusercontent.com/caldav/v2/{email_enc}/events"))
-        } else {
-            Some(given.caldav.clone()).filter(|c| !c.trim().is_empty())
-        };
-        let mut carddav = if google && given.carddav.trim().is_empty() {
-            let email_enc = crate::http::pct(&self.acc.email);
-            Some(format!("https://www.googleapis.com/carddav/v1/principals/{email_enc}/lists/default/"))
-        } else {
-            Some(given.carddav.clone()).filter(|c| !c.trim().is_empty())
-        };
         // Decide independently for each collaboration service from the authenticated
         // Session. An explicit DAV address, separate sign-in or existing DAV data
         // remains authoritative, even if the JMAP server offers the service.
@@ -230,28 +214,15 @@ impl Worker {
             _ => (false, false),
         };
         let prefer = jmap_first(capabilities, &given, &pim);
-        if matches!(self.conn, Some(Conn::Jmap(_)))
-            && self.acc.oauth.is_none()
-            && let Some(endpoint) = self.acc.jmap.as_deref()
-            && let Some(fallback) = self.acc.jmap_dav_fallback.as_ref()
-            && let Some((origin, automatic)) = scoped_dav_fallback(endpoint, fallback, &given, &pim, prefer)
-        {
-            caldav = (!automatic.caldav.is_empty()).then_some(automatic.caldav);
-            carddav = (!automatic.carddav.is_empty()).then_some(automatic.carddav);
-            dav = dav.with_origin(origin);
-        }
-        let at = crate::dav::Where {
-            email: &self.acc.email,
-            username: &self.acc.username,
-            others: &self.acc.identities,
-            imap_host: host,
-            caldav: caldav.as_deref(),
-            carddav: carddav.as_deref(),
-            mails: !self.acc.is_calendar_only(),
+        let mut sync = if prefer == (true, true) {
+            without_dav(now(), None)
+        } else {
+            match self.dav_only_pass(&given, &pim, prefer) {
+                Ok(sync) => sync,
+                Err(e) if prefer.0 || prefer.1 => without_dav(now(), Some(e)),
+                Err(e) => return Err(e),
+            }
         };
-        let sync = crate::dav::sync_selected(&dav, &at, &pim, now(), system_zone(), (!prefer.0, !prefer.1));
-        self.dav_digest = dav.digest();
-        let mut sync = sync?;
         // A failed JMAP read does not trigger a DAV fallback. Keep each backend's
         // data separate; a DAV error on one service need not prevent the other's preview.
         if let Some(Conn::Jmap(client)) = &self.conn
@@ -305,6 +276,53 @@ impl Worker {
         self.stamp(&mut sync, &pim);
         self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
         Ok(())
+    }
+
+    /// Run only the DAV portion of a mixed collaboration pass.
+    fn dav_only_pass(
+        &mut self,
+        given: &mailcraft_model::DavSettings,
+        pim: &mailcraft_model::pim::Pim,
+        prefer: (bool, bool),
+    ) -> Result<mailcraft_model::pim::DavSync> {
+        let mut dav = self.dav_client()?;
+        let host = self.acc.pop.as_ref().map_or(self.acc.imap.host.as_str(), |p| p.host.as_str());
+        // Google OAuth: use its CalDAV and CardDAV endpoints when no address is given.
+        let google = self.acc.oauth.as_deref() == Some("google") && given.username.is_none();
+        let mut caldav = if google && given.caldav.trim().is_empty() {
+            let email_enc = crate::http::pct(&self.acc.email);
+            Some(format!("https://apidata.googleusercontent.com/caldav/v2/{email_enc}/events"))
+        } else {
+            Some(given.caldav.clone()).filter(|c| !c.trim().is_empty())
+        };
+        let mut carddav = if google && given.carddav.trim().is_empty() {
+            let email_enc = crate::http::pct(&self.acc.email);
+            Some(format!("https://www.googleapis.com/carddav/v1/principals/{email_enc}/lists/default/"))
+        } else {
+            Some(given.carddav.clone()).filter(|c| !c.trim().is_empty())
+        };
+        if matches!(self.conn, Some(Conn::Jmap(_)))
+            && self.acc.oauth.is_none()
+            && let Some(endpoint) = self.acc.jmap.as_deref()
+            && let Some(fallback) = self.acc.jmap_dav_fallback.as_ref()
+            && let Some((origin, automatic)) = scoped_dav_fallback(endpoint, fallback, given, pim, prefer)
+        {
+            caldav = (!automatic.caldav.is_empty()).then_some(automatic.caldav);
+            carddav = (!automatic.carddav.is_empty()).then_some(automatic.carddav);
+            dav = dav.with_origin(origin);
+        }
+        let at = crate::dav::Where {
+            email: &self.acc.email,
+            username: &self.acc.username,
+            others: &self.acc.identities,
+            imap_host: host,
+            caldav: caldav.as_deref(),
+            carddav: carddav.as_deref(),
+            mails: !self.acc.is_calendar_only(),
+        };
+        let sync = crate::dav::sync_selected(&dav, &at, pim, now(), system_zone(), (!prefer.0, !prefer.1));
+        self.dav_digest = dav.digest();
+        sync
     }
 
     /// The account's calendars, contacts and tasks as the engine keeps them, once it has taken in
@@ -421,6 +439,17 @@ fn pacc_mail_dav_origin(account: &AccountConfig) -> Result<Option<String>> {
     Ok(origin)
 }
 
+/// An unavailable or unneeded DAV pass is not evidence that DAV homes disappeared.
+fn without_dav(checked: i64, error: Option<NetError>) -> mailcraft_model::pim::DavSync {
+    mailcraft_model::pim::DavSync {
+        checked,
+        dav_skipped: true,
+        homes_kept: true,
+        errors: error.into_iter().map(|e| format!("DAV synchronization: {e}")).collect(),
+        ..Default::default()
+    }
+}
+
 /// Prefer an authenticated JMAP service only if doing so cannot displace an existing
 /// DAV configuration, cached remote collection or pending DAV work.
 fn jmap_first(capable: (bool, bool), given: &mailcraft_model::DavSettings, pim: &mailcraft_model::pim::Pim) -> (bool, bool) {
@@ -498,6 +527,16 @@ mod tests {
         assert!(pacc_mail_dav_origin(&account).is_err());
         account.pacc_dav_tls13 = None;
         assert!(pacc_mail_dav_origin(&account).unwrap().is_none());
+    }
+
+    #[test]
+    fn unavailable_dav_is_not_an_empty_successful_discovery() {
+        let failed = without_dav(42, Some(NetError::Auth("refused".into())));
+        assert!(failed.dav_skipped && failed.homes_kept);
+        assert!(failed.caldav_home.is_none() && failed.carddav_home.is_none());
+        assert_eq!(failed.errors.len(), 1);
+        assert!(failed.errors[0].contains("refused"));
+        assert!(without_dav(42, None).errors.is_empty());
     }
 
     #[test]

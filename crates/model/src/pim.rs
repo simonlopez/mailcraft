@@ -692,6 +692,9 @@ pub struct DavSync {
     /// the last of the syncs since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homes_kept: bool,
+    /// DAV did not complete (or was not needed); leave its discovery state untouched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dav_skipped: bool,
     /// Optional read-only collaboration result, merged independently of DAV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jmap_preview: Option<Box<JmapPreview>>,
