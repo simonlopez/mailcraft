@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::autoconfig::oauth_public::MAIL;
+use crate::dav::{Dav, Kind};
 use crate::oauth::public_client::{Grant, PROVIDER, SharedGrant};
 use mailcraft_model::SignInMethod;
 
@@ -37,7 +38,7 @@ impl PublicAccount {
                 return Err(missing());
             }
             grant.http_bearer(&jmap::session_url(url), MAIL)?;
-        } else {
+        } else if !account.is_calendar_only() {
             // No separately named SMTP login, manual port or legacy password
             // sign-in may silently inherit an approved public-client grant.
             let (incoming, port) = account.pop.as_ref().map_or((&account.imap, 993), |pop| (pop, 995));
@@ -51,6 +52,20 @@ impl PublicAccount {
             }
             grant.mail_bearer(incoming, port)?;
             grant.mail_bearer(&account.smtp, 465)?;
+        }
+        // Validate each explicit DAV service independently. No automatic
+        // alternative, separate password or unapproved address is inherited.
+        if let Some(settings) = &account.dav {
+            if settings.username.is_some()
+                || (!settings.caldav.is_empty() || !settings.carddav.is_empty()) && account.pacc_dav_tls13.as_ref() != Some(settings)
+            {
+                return Err(missing());
+            }
+            for (kind, address) in [(Kind::Calendars, &settings.caldav), (Kind::Contacts, &settings.carddav)] {
+                if !address.is_empty() {
+                    Dav::oauthbearer(kind, address, &grant)?;
+                }
+            }
         }
         // Exchange/resume must already have saved this exact verified grant.
         let stored = creds.load_public_grant(account)?.ok_or_else(missing)?;
@@ -121,6 +136,26 @@ impl Worker {
     pub(super) fn public_use<T>(&self, use_grant: impl FnOnce(&Grant) -> Result<T>) -> Result<(u64, T)> {
         let (approved, creds) = self.approved_public()?;
         approved.grant.with(None, |grant| self.rotate_public(creds, grant), use_grant)
+    }
+
+    /// One client per explicitly selected DAV service, from the same
+    /// generation. No DNS, well-known guesses or password-based fallback.
+    pub(super) fn public_dav_client(&self, kind: Kind, grant: &Grant) -> Result<Option<Dav>> {
+        let Some(settings) = &self.acc.dav else { return Ok(None) };
+        if settings.username.is_some() {
+            return Err(missing());
+        }
+        let address = match kind {
+            Kind::Calendars => &settings.caldav,
+            Kind::Contacts => &settings.carddav,
+        };
+        if address.is_empty() {
+            return Ok(None);
+        }
+        if self.acc.pacc_dav_tls13.as_ref() != Some(settings) {
+            return Err(missing());
+        }
+        Dav::oauthbearer(kind, address, grant).map(Some)
     }
 
     pub(super) fn open_public(&mut self) -> Result<()> {
@@ -292,6 +327,37 @@ mod tests {
         assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_err());
         account.pacc_mail_tls13.push(pop);
         assert!(PublicAccount::new(&account, Grant::test_mail_grant(), &creds).is_ok());
+    }
+
+    #[test]
+    fn public_worker_dav_services_require_separate_scope_and_exact_approval() {
+        let mut account = account();
+        let creds = MemoryCredentials::default();
+        let mut settings = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/cal/".into(),
+            carddav: "https://mail.example.org/card/".into(),
+            username: None,
+        };
+        let grant = Grant::test_dav_grant(true);
+        creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
+        account.dav = Some(settings.clone());
+        assert!(PublicAccount::new(&account, Grant::test_dav_grant(true), &creds).is_err());
+        account.pacc_dav_tls13 = Some(settings.clone());
+        assert!(PublicAccount::new(&account, grant, &creds).is_ok());
+
+        let grant = Grant::test_dav_grant(false);
+        creds.save_public_grant(&account, &grant.saved().unwrap()).unwrap();
+        assert!(PublicAccount::new(&account, grant, &creds).is_err());
+        settings.carddav.clear();
+        account.dav = Some(settings.clone());
+        account.pacc_dav_tls13 = Some(settings);
+        assert!(PublicAccount::new(&account, Grant::test_dav_grant(false), &creds).is_ok());
+
+        // The same calendar-only grant can be used without a mail server.
+        account.jmap = None;
+        account.jmap_tls13 = false;
+        assert!(account.is_calendar_only());
+        assert!(PublicAccount::new(&account, Grant::test_dav_grant(false), &creds).is_ok());
     }
 
     #[test]

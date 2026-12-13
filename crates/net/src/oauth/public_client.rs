@@ -72,6 +72,22 @@ impl Grant {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_dav_grant(contacts: bool) -> Self {
+        use crate::autoconfig::oauth_public::{CALENDARS, CONTACTS};
+
+        let mut grant = Self::test_mail_grant();
+        grant.scope.push(' ');
+        grant.scope.push_str(CALENDARS);
+        if contacts {
+            grant.scope.push(' ');
+            grant.scope.push_str(CONTACTS);
+        }
+        grant.tokens.granted = grant.scope.clone();
+        grant.resources.extend(["https://mail.example.org/cal/".into(), "https://mail.example.org/card/".into()]);
+        grant
+    }
+
     /// Current tokens, published only once the refresh token has been persisted.
     /// The caller still needs to enforce identity and authorized resource checks.
     pub fn tokens(&self) -> &Tokens {

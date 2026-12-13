@@ -19,9 +19,10 @@ impl Worker {
     /// accounts, and Google's signed in with OAuth). An Exchange account's are read a step at a
     /// time, its mail looked at between ([`Worker::between_pim_steps`]; jobs too, from `rx`).
     pub(in crate::worker) fn sync_dav(&mut self, rx: Option<&Receiver<Job>>) {
-        // Public-client PIM permissions and separate DAV resources must be
-        // wired explicitly; do not enter a password or legacy-provider path.
         if crate::worker::public_oauth::is_public(&self.acc) {
+            if let Err(e) = self.public_dav_pass() {
+                self.notice(format!("calendars, contacts and tasks: {e}"));
+            }
             return;
         }
         // Exchange Online: its calendars, contacts and tasks through Graph.
@@ -177,7 +178,8 @@ impl Worker {
     /// server is, with the calendar server's own user name and password, or with an OAuth Bearer token.
     pub(in crate::worker) fn dav_client(&mut self) -> Result<crate::dav::Dav> {
         if crate::worker::public_oauth::is_public(&self.acc) {
-            return Err(NetError::Refused("public-client OAuth DAV worker integration is not available yet".into()));
+            let (_, dav) = self.public_use(|grant| self.public_dav_client(crate::dav::Kind::Calendars, grant))?;
+            return dav.ok_or_else(|| NetError::Refused("no approved public-client calendar resource".into()));
         }
         // Google: the mail's access token (refreshed as for mail), to Google's servers alone.
         if self.acc.oauth.as_deref() == Some("google") && self.acc.dav.as_ref().and_then(|d| d.username.as_ref()).is_none() {
@@ -209,6 +211,9 @@ impl Worker {
     /// those found from the account's address; signed in with their own user name, the mail's password,
     /// or an OAuth Bearer token (Google).
     fn dav_pass(&mut self) -> Result<()> {
+        if crate::worker::public_oauth::is_public(&self.acc) {
+            return self.public_dav_pass();
+        }
         let given = self.acc.dav.clone().unwrap_or_default();
         let pim = self.pim_taken_in();
         // Decide independently for each collaboration service from the authenticated
@@ -281,6 +286,44 @@ impl Worker {
                 sync.jmap_preview = Some(Box::new(preview));
             }
         }
+        self.stamp(&mut sync, &pim);
+        self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
+        Ok(())
+    }
+
+    /// Public-client DAV uses only explicitly approved endpoints and distinct
+    /// service scopes. Native JMAP PIM is intentionally not selected here.
+    fn public_dav_pass(&mut self) -> Result<()> {
+        use crate::dav::Kind;
+
+        let Some(settings) = self.acc.dav.clone() else { return Ok(()) };
+        if settings.caldav.is_empty() && settings.carddav.is_empty() {
+            return Ok(());
+        }
+        let pim = self.pim_taken_in();
+        let (generation, (calendars, contacts)) = self.public_use(|grant| {
+            Ok((self.public_dav_client(Kind::Calendars, grant)?, self.public_dav_client(Kind::Contacts, grant)?))
+        })?;
+        let at = crate::dav::Where {
+            email: &self.acc.email,
+            username: &self.acc.username,
+            others: &self.acc.identities,
+            imap_host: "",
+            caldav: None,
+            carddav: None,
+            mails: !self.acc.is_calendar_only(),
+        };
+        let clients = (calendars.as_ref().map(|dav| (dav, settings.caldav.as_str())), contacts.as_ref().map(|dav| (dav, settings.carddav.as_str())));
+        let mut sync = match crate::dav::sync_public(clients, &at, &pim, now(), system_zone()) {
+            Ok(sync) => sync,
+            Err(e @ NetError::Auth(_)) => {
+                // Renew for the next pass only: a write may already have been
+                // accepted. Do not retry this whole pass after a refusal.
+                self.renew_public(generation)?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         self.stamp(&mut sync, &pim);
         self.sink.emit(Event::DavSynced { account: self.id(), sync: Box::new(sync) });
         Ok(())

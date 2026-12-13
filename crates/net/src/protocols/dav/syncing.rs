@@ -6,6 +6,9 @@ use super::*;
 mod answers;
 mod pushing;
 mod reading;
+mod scoped;
+
+pub(crate) use scoped::sync_public;
 
 /// The longest uid used as a file name as it is.
 pub(super) const NAME_KEEP: usize = 100;
@@ -44,7 +47,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn ours(&self, url: &str) -> bool {
-        Url::parse(url).is_ok_and(|u| self.origins.contains(&u.origin()))
+        self.dav.check_href(url).is_ok() && Url::parse(url).is_ok_and(|u| self.origins.contains(&u.origin()))
     }
 }
 

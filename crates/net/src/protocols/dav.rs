@@ -111,7 +111,7 @@ enum Auth {
     /// An OAuth access token, and the hosts it may go to.
     Bearer(bearer::Bearer),
     /// A native public-client token, confined to its approved HTTPS resource.
-    PublicClient(HttpBearer),
+    PublicClient { kind: Kind, scope: HttpBearer },
 }
 
 /// PACC discovery uses the same initial property as DAV bootstrapping, but without
@@ -267,11 +267,46 @@ impl Dav {
             Kind::Contacts => CONTACTS,
         };
         Ok(Dav {
-            auth: Auth::PublicClient(grant.http_bearer(address, required)?),
+            auth: Auth::PublicClient { kind, scope: grant.http_bearer(address, required)? },
             digest: std::sync::Mutex::default(),
             guard: std::sync::Mutex::default(),
             origin: None,
         })
+    }
+
+    pub(super) fn public_kind(&self) -> Option<Kind> {
+        match &self.auth {
+            Auth::PublicClient { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Check returned or cached hrefs before using or keeping them. In
+    /// particular, multiget puts paths into XML, not HTTP destination URLs.
+    fn check_href(&self, address: &str) -> Result<()> {
+        if let Auth::PublicClient { scope, .. } = &self.auth {
+            scope.header_for(address)?;
+        }
+        Ok(())
+    }
+
+    fn check_member(&self, collection: &str, href: &str) -> Result<()> {
+        self.check_href(collection)?;
+        self.check_href(href)?;
+        if self.public_kind().is_some() {
+            let (c, h) = (Url::parse(collection)?, Url::parse(href)?);
+            if c.origin() != h.origin() || !h.path.strip_prefix(c.path.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')) {
+                return Err(NetError::Refused("DAV href is outside the approved collection".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_kind(&self, kind: Kind) -> Result<()> {
+        if self.public_kind().is_some_and(|approved| approved != kind) {
+            return Err(NetError::Refused("OAuth grant is bound to another DAV service".into()));
+        }
+        Ok(())
     }
 
     /// Scope a DAV session to the approved HTTPS origin. All DAV methods,
@@ -369,7 +404,7 @@ impl Dav {
                 Some(token) => self.send_on_transport(&req.clone().header("Authorization", token)),
                 None => self.send_on_transport(req),
             },
-            Auth::PublicClient(scope) => scope.send(req),
+            Auth::PublicClient { scope, .. } => scope.send(req),
             Auth::Password { user, password, basic } => self.send_with_password(req, user, password, basic),
         }
     }
@@ -460,6 +495,9 @@ impl Dav {
 
     /// The home of the user's calendars or address books, found from the account's domain.
     pub fn discover(&self, kind: Kind, email: &str, imap_host: &str) -> Result<Option<String>> {
+        if self.public_kind().is_some() {
+            return Err(NetError::Refused("public-client DAV requires an explicitly approved address".into()));
+        }
         if let Some(origin) = &self.origin {
             // A missing service can only be looked for on the already approved origin.
             return self.home_from(kind, &format!("{origin}{}", kind.well_known()));
@@ -493,6 +531,7 @@ impl Dav {
     /// (Posteo's settings give `https://posteo.de:8443/calendars/<user>/default`), whose parent is
     /// the home. A refused sign-in is said; an address that holds none says so too.
     pub fn home_given(&self, kind: Kind, given: &str) -> Result<String> {
+        self.check_kind(kind)?;
         let start = given_url(given).ok_or_else(|| NetError::No(format!("`{}` isn't an https:// address", given.trim())))?;
         let mut tries = vec![start.clone()];
         if let Ok(u) = Url::parse(&start)
@@ -556,6 +595,7 @@ impl Dav {
 
     /// From a starting address: the principal, then its home.
     pub fn home_from(&self, kind: Kind, start: &str) -> Result<Option<String>> {
+        self.check_kind(kind)?;
         let (items, at) = self.propfind(start, "0", "<d:current-user-principal/>")?;
         let Some(principal) = items.iter().find_map(|i| i.hrefs.get("current-user-principal").and_then(|h| h.first())).cloned() else {
             return Ok(None);
@@ -564,7 +604,12 @@ impl Dav {
         let prop = if kind == Kind::Calendars { "<c:calendar-home-set/>" } else { "<card:addressbook-home-set/>" };
         let (items, at) = self.propfind(&principal, "0", prop)?;
         let home = items.iter().find_map(|i| i.hrefs.get(kind.home()).and_then(|h| h.first())).cloned();
-        home.map(|h| absolute(&at, &h)).transpose()
+        home.map(|h| {
+            let home = absolute(&at, &h)?;
+            self.check_href(&home)?;
+            Ok(home)
+        })
+        .transpose()
     }
 
     /// The collections in a home (calendars that hold events, or address books). One whose
@@ -578,6 +623,7 @@ impl Dav {
     /// Every collection of a kind in a home: for calendars, those of events and the task lists
     /// alike (issue #201), each to be taken as what it holds ([`holds_events`], [`holds_tasks`]).
     pub fn all_collections(&self, kind: Kind, home: &str) -> Result<Vec<Item>> {
+        self.check_kind(kind)?;
         let props = "<d:resourcetype/><d:displayname/><cs:getctag/><d:sync-token/><a:calendar-color/><c:supported-calendar-component-set/><d:current-user-privilege-set/><d:owner/><d:current-user-principal/>";
         let (mut items, at) = self.propfind(home, "1", props)?;
         let want = if kind == Kind::Calendars { "calendar" } else { "addressbook" };
@@ -585,6 +631,7 @@ impl Dav {
         let mut out = Vec::new();
         for mut i in items.into_iter().filter(|i| i.kinds.iter().any(|k| k == want)) {
             i.href = absolute(&at, &i.href)?;
+            self.check_href(&i.href)?;
             out.push(i);
         }
         Ok(out)
@@ -627,13 +674,20 @@ impl Dav {
                 continue;
             }
             let Some(etag) = i.props.get("getetag") else { continue };
-            out.push((absolute(&at, &i.href)?, etag.clone()));
+            let href = absolute(&at, &i.href)?;
+            self.check_member(collection, &href)?;
+            out.push((href, etag.clone()));
         }
         Ok(out)
     }
 
     /// The data of items (`calendar-data` or `address-data`), by absolute href.
     pub fn multiget(&self, kind: Kind, collection: &str, hrefs: &[String]) -> Result<Vec<(String, String, String)>> {
+        self.check_kind(kind)?;
+        self.check_href(collection)?;
+        for href in hrefs {
+            self.check_member(collection, href)?;
+        }
         let mut out = Vec::new();
         for chunk in hrefs.chunks(BATCH) {
             let refs: String = chunk.iter().map(|h| format!("<d:href>{}</d:href>", crate::xml::esc(&path_of(h)))).collect();
@@ -652,7 +706,12 @@ impl Dav {
             let field = if kind == Kind::Calendars { "calendar-data" } else { "address-data" };
             for i in multistatus(&String::from_utf8_lossy(&resp.body)) {
                 if let Some(data) = i.props.get(field) {
-                    out.push((absolute(&at, &i.href)?, i.props.get("getetag").cloned().unwrap_or_default(), data.clone()));
+                    let href = absolute(&at, &i.href)?;
+                    self.check_member(collection, &href)?;
+                    if self.public_kind().is_some() && !chunk.contains(&href) {
+                        return Err(NetError::Refused("DAV multiget returned an unrequested href".into()));
+                    }
+                    out.push((href, i.props.get("getetag").cloned().unwrap_or_default(), data.clone()));
                 }
             }
         }
@@ -947,7 +1006,7 @@ pub use multistatus::multistatus;
 mod rooms;
 mod syncing;
 pub use syncing::sync;
-pub(crate) use syncing::sync_selected;
+pub(crate) use syncing::{sync_public, sync_selected};
 #[cfg(test)]
 use syncing::{NAME_KEEP, resource_name};
 

@@ -52,6 +52,19 @@ impl Run<'_> {
     /// calendars', the contacts'; see [`Run::push_deletions`]); an item of no collection kept here
     /// goes as before.
     fn part_known(&self, href: &str, (calendars, contacts): (bool, bool)) -> bool {
+        if let Some(kind) = self.dav.public_kind() {
+            // Unknown or ambiguous tombstones are not sent using either
+            // service's bearer, even when both services share one origin.
+            let under = |id: &str| {
+                !id.is_empty() && href.strip_prefix(id.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'))
+            };
+            let contact = self.pim.books.iter().any(|b| under(&b.id));
+            let calendar = self.pim.calendars.iter().any(|c| under(&c.id)) || self.pim.task_lists.iter().any(|l| under(&l.id));
+            return match kind {
+                Kind::Calendars => calendars && calendar && !contact,
+                Kind::Contacts => contacts && contact && !calendar,
+            };
+        }
         let under = |id: &str| !id.is_empty() && href.starts_with(id);
         if self.pim.books.iter().any(|b| under(&b.id)) {
             return contacts;
@@ -253,6 +266,9 @@ impl Run<'_> {
 
     /// Contacts changed here.
     pub(super) fn push_cards(&self, out: &mut DavSync) -> Result<()> {
+        if self.dav.public_kind() == Some(Kind::Calendars) {
+            return Ok(());
+        }
         for c in self.pim.cards.iter().filter(|c| c.dirty && c.book != LOCAL) {
             let url =
                 if c.href.is_empty() { format!("{}/{}", c.book.trim_end_matches('/'), resource_name(&c.card.uid, "vcf")) } else { c.href.clone() };
@@ -388,4 +404,31 @@ fn holding(
 fn over_theirs(found: (String, String, u32, Vec<CalEvent>), parts: &[&StoredEvent], sequence: u32) -> std::result::Result<(String, String), String> {
     let (href, tag, theirs_sequence, theirs) = found;
     if theirs_sequence > sequence || !parts.iter().any(|p| answers_more(&p.event, &theirs)) { Err(href) } else { Ok((href, tag)) }
+}
+
+#[cfg(test)]
+mod public_tests {
+    use super::*;
+    use crate::oauth::public_client::Grant;
+
+    #[test]
+    fn public_dav_deletion_requires_unambiguous_collection_membership() {
+        let grant = Grant::test_dav_grant(true);
+        let dav = Dav::oauthbearer(Kind::Calendars, "https://mail.example.org/cal/", &grant).unwrap();
+        let mut pim = Pim::default();
+        pim.calendars.push(CalendarInfo { id: "https://mail.example.org/cal/one".into(), ..Default::default() });
+        let run = Run {
+            dav: &dav,
+            at: Where::default(),
+            pim: &pim,
+            now: 1,
+            local: mailcraft_model::zone::Zone::UTC,
+            schedules: false,
+            origins: vec!["https://mail.example.org".into()],
+        };
+        assert!(run.part_known("https://mail.example.org/cal/one/event.ics", (true, true)));
+        assert!(!run.part_known("https://mail.example.org/cal/one-other/event.ics", (true, true)));
+        assert!(!run.part_known("https://mail.example.org/cal/one/event.ics", (false, true)));
+        assert!(!run.part_known("https://mail.example.org/card/book/card.vcf", (true, true)));
+    }
 }
