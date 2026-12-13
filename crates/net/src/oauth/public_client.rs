@@ -36,8 +36,7 @@ impl AuthorizationCode {
             ("code", self.code.as_str()),
             ("code_verifier", self.verifier.as_str()),
         ];
-        let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20)
-            .header("Accept", "application/json");
+        let req = Request::post(&self.token_url, "application/x-www-form-urlencoded", form(&fields), 1 << 20).header("Accept", "application/json");
         tokens(&send(&req)?, &self.scope)
     }
 }
@@ -63,9 +62,8 @@ fn tokens(response: &Response, scope: &str) -> Result<Tokens> {
     if doc.get("error").is_some() || !doc.get("token_type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("Bearer")) {
         return Err(invalid());
     }
-    let credential = |key| {
-        doc.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())).map(str::to_string)
-    };
+    let credential =
+        |key| doc.get(key).and_then(Value::as_str).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())).map(str::to_string);
     let access = credential("access_token").ok_or_else(invalid)?;
     let refresh = credential("refresh_token").ok_or_else(invalid)?;
     let expires = doc.get("expires_in").and_then(Value::as_u64).filter(|n| *n > 0).ok_or_else(invalid)?;
@@ -206,7 +204,8 @@ pub fn authorize(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\
                  Referrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                 page.len()
-            ).as_bytes()
+            )
+            .as_bytes(),
         );
         break result?;
     };
@@ -261,14 +260,16 @@ mod tests {
             verifier: "verifier".into(),
             scope: "mail".into(),
         };
-        let t = grant.exchange_with(|req| {
-            assert_eq!(req.url, "https://auth.example.org/token");
-            assert_eq!(req.method, "POST");
-            let body = String::from_utf8_lossy(&req.body);
-            assert!(body.contains("code_verifier=verifier") && body.contains("client_id=client"));
-            assert!(!body.contains("client_secret"));
-            Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
-        }).unwrap();
+        let t = grant
+            .exchange_with(|req| {
+                assert_eq!(req.url, "https://auth.example.org/token");
+                assert_eq!(req.method, "POST");
+                let body = String::from_utf8_lossy(&req.body);
+                assert!(body.contains("code_verifier=verifier") && body.contains("client_id=client"));
+                assert!(!body.contains("client_secret"));
+                Ok(response(json!({"access_token":"access","refresh_token":"refresh","token_type":"bearer","expires_in":3600,"scope":"mail"})))
+            })
+            .unwrap();
         assert_eq!(t.access, "access");
         assert_eq!(t.refresh.as_deref(), Some("refresh"));
     }

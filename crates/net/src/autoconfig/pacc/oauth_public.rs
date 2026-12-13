@@ -407,22 +407,28 @@ mod tests {
         let issuer = "https://auth.example.org";
         let metadata = metadata_with(issuer, &mut |_| Some(response(&metadata(issuer)))).unwrap();
         let mut requests = 0;
-        assert!(metadata.register_with(&[CONTACTS], |_| {
-            requests += 1;
-            Ok(registered(&registration()))
-        }).is_err());
+        assert!(
+            metadata
+                .register_with(&[CONTACTS], |_| {
+                    requests += 1;
+                    Ok(registered(&registration()))
+                })
+                .is_err()
+        );
         assert_eq!(requests, 0);
-        let got = metadata.register_with(&[MAIL, MAIL], |req| {
-            assert_eq!(req.url, "https://auth.example.org/auth/register");
-            assert_eq!(req.method, "POST");
-            assert!(!req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Authorization")));
-            let body: Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(body["redirect_uris"], json!([LOOPBACK]));
-            assert_eq!(body["scope"], format!("{MAIL} offline_access"));
-            assert_eq!(body["token_endpoint_auth_method"], "none");
-            assert!(body.get("client_secret").is_none());
-            Ok(registered(&registration()))
-        }).unwrap();
+        let got = metadata
+            .register_with(&[MAIL, MAIL], |req| {
+                assert_eq!(req.url, "https://auth.example.org/auth/register");
+                assert_eq!(req.method, "POST");
+                assert!(!req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("Authorization")));
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["redirect_uris"], json!([LOOPBACK]));
+                assert_eq!(body["scope"], format!("{MAIL} offline_access"));
+                assert_eq!(body["token_endpoint_auth_method"], "none");
+                assert!(body.get("client_secret").is_none());
+                Ok(registered(&registration()))
+            })
+            .unwrap();
         assert_eq!(got.client_id, "swc1.example");
         assert_eq!(got.scope, format!("{MAIL} offline_access"));
         assert!(!format!("{got:?}").contains("swc1"));
