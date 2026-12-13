@@ -376,7 +376,12 @@ fn jmap_targets(records: Vec<crate::dns::Record>, draw: &mut impl FnMut(u32) -> 
 /// challenge with WWW-Authenticate is a candidate; an arbitrary web page is not.
 /// Follow at most the HTTP layer's redirect limit, retaining the final destination so
 /// a caller can show the actual host and port before authenticating.
-fn probe_jmap(start: &str, source: &'static str, fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>) -> Option<JmapCandidate> {
+fn probe_jmap(
+    start: &str,
+    source: &'static str,
+    require_basic: bool,
+    fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
+) -> Option<JmapCandidate> {
     let mut url = crate::http::Url::parse(start).ok()?;
     for _ in 0..=crate::http::MAX_REDIRECTS {
         if !url.https || jmap_host(&url.host).is_none() {
@@ -391,7 +396,16 @@ fn probe_jmap(start: &str, source: &'static str, fetch: &mut impl FnMut(&str) ->
             url = next;
             continue;
         }
-        let requires_authentication = response.status == 401 && response.header("WWW-Authenticate").is_some_and(|v| !v.trim().is_empty());
+        // PACC's password flow must not select a server advertising only OAuth or
+        // Digest: the current JMAP client can send Basic or a pre-existing bearer token.
+        let requires_authentication = response.status == 401
+            && response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("WWW-Authenticate")).any(|(_, value)| {
+                if require_basic {
+                    crate::dav::digest::challenges(value).iter().any(|(scheme, _)| scheme == "basic")
+                } else {
+                    !value.trim().is_empty()
+                }
+            });
         let looks_like_session = response.ok()
             && response.body.len() <= MAX_JMAP_SESSION
             && serde_json::from_slice::<serde_json::Value>(&response.body).is_ok_and(|session| {
@@ -448,18 +462,18 @@ fn discover_jmap_with(
             return None;
         }
         for address in jmap_targets(records, draw) {
-            if let Some(candidate) = probe_jmap(&address, "JMAP DNS (SRV records)", &mut |url| fetch(url, false)) {
+            if let Some(candidate) = probe_jmap(&address, "JMAP DNS (SRV records)", false, &mut |url| fetch(url, false)) {
                 return Some(candidate);
             }
         }
     }
     if rules.domain {
-        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", &mut |url| fetch(url, false)) {
+        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", false, &mut |url| fetch(url, false)) {
             return Some(candidate);
         }
         let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, &mut |url| fetch(url, true)));
         if let Some(url) = settings.as_ref().and_then(|settings| settings.jmap.as_deref()) {
-            return probe_jmap(url, "JMAP PACC", &mut |url| fetch(url, true));
+            return probe_jmap(url, "JMAP PACC", true, &mut |url| fetch(url, true));
         }
     }
     None
@@ -573,17 +587,31 @@ mod jmap_discovery_tests {
             assert!(jmap_targets(vec![srv(0, 1, 443, host)], &mut |_| 0).is_empty());
         }
         let start = "https://example.org/.well-known/jmap";
-        assert!(probe_jmap(start, "test", &mut |_| Some(redirect("http://example.org/jmap"))).is_none());
-        assert!(probe_jmap(start, "test", &mut |_| Some(redirect(start))).is_none());
-        assert!(probe_jmap(start, "test", &mut |_| Some(Response { status: 401, ..Response::default() })).is_none());
-        assert!(probe_jmap(start, "test", &mut |_| Some(Response { status: 200, body: b"{}".to_vec(), ..Response::default() })).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(redirect("http://example.org/jmap"))).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(redirect(start))).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(Response { status: 401, ..Response::default() })).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(Response { status: 200, body: b"{}".to_vec(), ..Response::default() })).is_none());
         // Discovery retains a cross-domain destination only as an untrusted candidate.
-        let found = probe_jmap(start, "test", &mut |url| {
+        let found = probe_jmap(start, "test", false, &mut |url| {
             if url == start { Some(redirect("https://provider.example/jmap")) } else { Some(challenge()) }
         })
         .unwrap();
         assert_eq!(found.session_url, "https://provider.example/jmap");
         assert!(found.requires_authentication);
+    }
+
+    #[test]
+    fn pacc_jmap_probe_requires_supported_password_authentication() {
+        let start = "https://mail.example.org/jmap/session";
+        let probe = |headers: Vec<(String, String)>| {
+            probe_jmap(start, "JMAP PACC", true, &mut |_| Some(Response { status: 401, headers: headers.clone(), ..Response::default() }))
+        };
+        let auth = |value: &str| ("WWW-Authenticate".into(), value.into());
+        assert!(probe(vec![auth("Bearer realm=\"mail\"")]).is_none());
+        assert!(probe(vec![auth("Digest realm=\"mail\", nonce=\"n\"")]).is_none());
+        assert!(probe(vec![auth("Bearer realm=\"Basic\"")]).is_none());
+        assert!(probe(vec![auth("Bearer realm=\"mail\""), auth("Basic realm=\"mail\"")]).is_some());
+        assert!(probe(vec![auth("Bearer realm=\"mail\", bAsIc realm=\"mail\"")]).is_some());
     }
 
     fn pacc_record(body: &[u8]) -> Record {
