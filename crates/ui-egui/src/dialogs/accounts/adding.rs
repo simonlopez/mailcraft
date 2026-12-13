@@ -211,6 +211,8 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
             f.public_contacts = false;
             f.public_jmap_calendars = false;
             f.public_jmap_contacts = false;
+            f.public_mail.clear();
+            f.public_approval.clear();
         }
         f.pacc_approved.retain(|(address, _)| address == &email);
         f.pacc_dav_approved.retain(|(address, _)| address == &email);
@@ -305,6 +307,33 @@ fn public_account(
     about(ui, t, tl!("Your provider offers OAuth sign-in in your browser. No password is stored."));
     about(ui, t, tl!("Review the authorization server and selected service addresses before continuing."));
     about(ui, t, approval);
+    let choices = candidate.public_mail_choices();
+    if f.public_approval != approval {
+        f.public_approval = approval.to_string();
+        f.public_mail.clear();
+        f.public_calendars = false;
+        f.public_contacts = false;
+        f.public_jmap_calendars = false;
+        f.public_jmap_contacts = false;
+    }
+    if !choices.contains(&f.public_mail.as_str()) {
+        f.public_mail = choices.first().copied().unwrap_or_default().to_string();
+    }
+    field_label(ui, "Mail protocol");
+    for choice in choices {
+        let label = match choice {
+            "jmap" => "JMAP",
+            "imap" => "IMAP / SMTP",
+            "pop" => "POP3 / SMTP",
+            _ => tl!("Only calendars and contacts"),
+        };
+        ui.radio_value(&mut f.public_mail, choice.to_string(), label);
+    }
+    let Some(selected) = candidate.select_public_mail(&f.public_mail) else {
+        about(ui, t, tl!("No compatible OAuth mail protocol was found."));
+        return !buttons(ui, t, "Approve and sign in", false).1;
+    };
+    let candidate = &selected;
     if let Some(url) = &candidate.jmap {
         about(ui, t, &format!("JMAP: {url} (TLS 1.3)"));
     } else if !candidate.is_local() {
@@ -371,7 +400,7 @@ fn public_account(
             json!({
                 "email": f.email.trim(), "name": f.name.trim(), "username": username, "approval": approval,
                 "calendars": f.public_calendars, "contacts": f.public_contacts, "onlineOnly": f.online_only.unwrap_or(false),
-                "jmapCalendars": f.public_jmap_calendars, "jmapContacts": f.public_jmap_contacts
+                "jmapCalendars": f.public_jmap_calendars, "jmapContacts": f.public_jmap_contacts, "mailProtocol": f.public_mail
             }),
         ));
     }

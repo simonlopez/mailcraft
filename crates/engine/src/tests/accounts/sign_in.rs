@@ -126,7 +126,10 @@ fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
     s.discovered.insert(email.into(), Some((Some(candidate), approval.into())));
     assert!(s.run("account.add", &json!({"email": email, "password": "do-not-send"})).is_err());
     assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": "old"})).is_err());
-    let mut params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false});
+    assert!(
+        s.run("account.addPublic", &json!({"email": email, "username": email, "approval": approval, "mailProtocol": "imap"})).is_err()
+    );
+    let mut params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false, "mailProtocol": "jmap"});
     params["jmapCalendars"] = json!(true);
     assert!(s.run("account.addPublic", &params).is_err());
     params["jmapCalendars"] = json!(false);

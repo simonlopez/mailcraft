@@ -281,6 +281,64 @@ impl AccountConfig {
         if self.username.is_empty() { &self.email } else { &self.username }
     }
 
+    /// Available mail choices of a verified public-client discovery candidate.
+    /// The candidate may carry alternatives that must not coexist in a saved account.
+    pub fn public_mail_choices(&self) -> Vec<&'static str> {
+        if self.oauth.as_deref() != Some("public-client") {
+            return Vec::new();
+        }
+        let mut choices = Vec::new();
+        if self.jmap_tls13 && self.jmap.as_ref().is_some_and(|url| !url.is_empty()) {
+            choices.push("jmap");
+        }
+        let approved = |server: &ServerConfig, port| {
+            !server.host.is_empty() && server.port == port && server.security == Security::Tls && self.pacc_mail_tls13.contains(server)
+        };
+        if approved(&self.smtp, 465) {
+            if approved(&self.imap, 993) {
+                choices.push("imap");
+            }
+            if self.pop.as_ref().is_some_and(|pop| approved(pop, 995)) {
+                choices.push("pop");
+            }
+        }
+        if self.dav.as_ref().is_some_and(|dav| !dav.caldav.is_empty() || !dav.carddav.is_empty()) {
+            choices.push("none");
+        }
+        choices
+    }
+
+    /// Retain only the exact chosen mail endpoints from discovery. No default
+    /// host is guessed, and a non-JMAP choice cannot inherit JMAP scopes.
+    pub fn select_public_mail(&self, choice: &str) -> Option<Self> {
+        if !self.public_mail_choices().contains(&choice) {
+            return None;
+        }
+        let mut config = self.clone();
+        if choice != "jmap" {
+            config.jmap = None;
+            config.jmap_tls13 = false;
+            config.public_jmap_pim = None;
+            config.jmap_dav_fallback = None;
+        }
+        if choice != "imap" {
+            config.imap = ServerConfig::default();
+        }
+        if choice != "pop" {
+            config.pop = None;
+        }
+        if matches!(choice, "jmap" | "none") {
+            config.smtp = ServerConfig::default();
+            config.pacc_mail_tls13.clear();
+        } else {
+            config.retain_pacc_mail_tls13();
+        }
+        if !config.can_be_online_only() {
+            config.online_only = false;
+        }
+        Some(config)
+    }
+
     /// Drop PACC transport metadata for endpoints no longer selected by the account.
     /// A manually edited endpoint must not inherit another endpoint's security policy.
     pub fn retain_pacc_mail_tls13(&mut self) {

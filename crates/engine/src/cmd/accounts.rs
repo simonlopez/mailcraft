@@ -25,7 +25,10 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             .params(r#"{"email": string, "password"?: string, "oauth"?: "google"|"microsoft", "deferSignIn"?: bool, "local"?: bool, "name"?: string, "username"?: string, "imapHost"?: string, "imapPort"?: number, "imapSecurity"?: "tls"|"starttls"|"none", "smtpHost"?: string, "smtpPort"?: number, "smtpSecurity"?: …, "smtpUsername"?: string and "smtpPassword"?: string (the outgoing server's own sign-in, when it isn't the incoming server's), "signIn"?: "automatic"|"password"|"ntlm" (how the incoming server is signed in to), "smtpSignIn"?: "automatic"|"password"|"ntlm"|"none" (the outgoing server's; "none": it takes mail without a sign-in), "jmap"?: string (a JMAP session URL, instead of IMAP and SMTP), "pop"?: true (POP3 instead of IMAP: popHost, popPort, popSecurity, "popDelete"?: bool to remove mail from the server once downloaded, else a copy stays: "popKeepDays"?: number (removed that many days after downloading; 14 when not given, 0 for never), "popDeleteWithTrash"?: bool (removed once deleted here for good)), "pst"?: string (an existing Outlook data file whose mail comes in first), "ews"?: string|true (on-premises Exchange: its EWS address or server name, or true to find it with Autodiscover; username DOMAIN\\user or an address), "graph"?: true|string (Exchange Online through Microsoft Graph; signs in with Microsoft), "dav"?: string (calendars and contacts only, with no mail server: its CalDAV and CardDAV server's address; signs in as username, or the address, with password), "caldav"?: string and "carddav"?: string (a mail account's calendar and contacts servers, as its provider's settings name them; else found from the address), "userAgent"?: string (with ews: the User-Agent its requests name instead of MailCraft's, for a server that lets in only clients it knows), "onlineOnly"?: bool (keep none of its mail on this computer; not for POP), "rootFolder"?: string (IMAP: the folder the server keeps the others in, such as INBOX), "trustedCertificates"?: [string] (fingerprints of servers' own certificates the user trusted as the settings were checked)}"#)
             .asks(),
         CommandSpec::new("account.addPublic", "Authorize discovered OAuth account", "File › Accounts", add_public_account)
-            .params(r#"{"email": string, "approval": string, "username": string, "calendars"?: bool, "contacts"?: bool}"#)
+            .params(
+                r#"{"email": string, "approval": string, "username": string, "mailProtocol"?: "jmap"|"imap"|"pop"|"none",
+                    "calendars"?: bool, "contacts"?: bool, "jmapCalendars"?: bool, "jmapContacts"?: bool}"#,
+            )
             .asks(),
         CommandSpec::new("account.exportPst", "Export to Outlook data file", "File › Open & Export", |s, v| {
             let path = p::req_str(v, "path")?.to_string();
@@ -336,7 +339,9 @@ fn add_public_account(s: &mut Session, v: &Value) -> CmdResult {
     if candidate.oauth.as_deref() != Some("public-client") || source != approval || !source.starts_with("PACC OAuth: ") {
         return Err(CmdError::Params("the OAuth discovery approval changed; review the candidate again".into()));
     }
-    let mut config = candidate.clone();
+    let choices = candidate.public_mail_choices();
+    let choice = p::str(v, "mailProtocol").or_else(|| choices.first().copied()).unwrap_or_default();
+    let mut config = candidate.select_public_mail(choice).ok_or_else(|| CmdError::Params("choose an advertised OAuth mail protocol".into()))?;
     config.name = p::str(v, "name").unwrap_or(&candidate.name).trim().to_string();
     config.username = username.into();
     config.oauth_user = Some(username.into());
@@ -355,7 +360,7 @@ fn add_public_account(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     config.pacc_dav_tls13.clone_from(&config.dav);
-    let offered = candidate.public_jmap_pim.unwrap_or_default();
+    let offered = config.public_jmap_pim.unwrap_or_default();
     let selected = (p::bool(v, "jmapCalendars") == Some(true), p::bool(v, "jmapContacts") == Some(true));
     if (selected.0 && !offered.0) || (selected.1 && !offered.1) {
         return Err(CmdError::Params("the selected JMAP collaboration scope was not advertised".into()));

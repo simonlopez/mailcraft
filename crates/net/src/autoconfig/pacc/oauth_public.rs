@@ -450,21 +450,31 @@ impl Discovery {
     /// Displayable, exact approval of the authorization server and resolved
     /// identity endpoint. The worker compares it again before registration.
     pub fn approval(&self) -> String {
+        let server = |value: &Option<mailcraft_model::ServerConfig>| {
+            value.as_ref().map(|s| format!("{}:{} ({})", s.host, s.port, s.security.code())).unwrap_or_default()
+        };
         format!(
-            "PACC OAuth: issuer {}; authorization {}; token {}; registration {}; identity {}; scopes {}; resources {}",
+            "PACC OAuth: issuer {}; authorization {}; token {}; registration {}; identity {}; scopes {}; resources {}; \
+             JMAP {}; IMAP {}; POP3 {}; SMTP {}; CalDAV {}; CardDAV {}",
             self.metadata.issuer,
             self.metadata.authorization_endpoint,
             self.metadata.token_endpoint,
             self.metadata.registration_endpoint,
             self.identity.address(),
             self.metadata.scopes.join(", "),
-            self.metadata.protected_resources.as_deref().unwrap_or_default().join(", ")
+            self.metadata.protected_resources.as_deref().unwrap_or_default().join(", "),
+            self.services.jmap.as_deref().unwrap_or_default(),
+            server(&self.services.imap),
+            server(&self.services.pop),
+            server(&self.services.submit),
+            self.services.caldav.as_deref().unwrap_or_default(),
+            self.services.carddav.as_deref().unwrap_or_default()
         )
     }
 
     /// Build a conservative candidate for the existing account discovery UI.
-    /// Prefer JMAP, then IMAP/submission, then POP/submission; only include
-    /// explicit DAV endpoints with their own advertised scope and resource.
+    /// Retain all independently permitted mail choices and explicit DAV
+    /// endpoints with their own advertised scope and resource.
     /// No authenticated check, registration or credential is performed.
     pub fn candidate(&self, email: &str) -> Result<crate::autoconfig::Found> {
         use mailcraft_model::{AccountConfig, DavSettings, ServerConfig};
@@ -481,15 +491,19 @@ impl Discovery {
             if let Some(url) = self.services.jmap.as_ref().filter(|url| self.metadata.permits_resource(&crate::jmap::session_url(url))) {
                 config.jmap = Some(url.clone());
                 config.jmap_tls13 = true;
-            } else if let Some(submit) = self.services.submit.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
+            }
+            if let Some(submit) = self.services.submit.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
                 if let Some(imap) = self.services.imap.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
                     config.imap = imap.clone();
-                    config.smtp = submit.clone();
-                    config.pacc_mail_tls13 = vec![imap.clone(), submit.clone()];
-                } else if let Some(pop) = self.services.pop.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
+                    config.pacc_mail_tls13.push(imap.clone());
+                }
+                if let Some(pop) = self.services.pop.as_ref().filter(|server| self.metadata.permits_resource(&server.host)) {
                     config.pop = Some(pop.clone());
+                    config.pacc_mail_tls13.push(pop.clone());
+                }
+                if !config.pacc_mail_tls13.is_empty() {
                     config.smtp = submit.clone();
-                    config.pacc_mail_tls13 = vec![pop.clone(), submit.clone()];
+                    config.pacc_mail_tls13.push(submit.clone());
                 }
             }
         }
@@ -511,9 +525,15 @@ impl Discovery {
         }
         // Validate the default mail and DAV candidate without treating the
         // offered JMAP scopes as selected; the wizard selects them explicitly.
-        let mut selected = config.clone();
-        selected.public_jmap_pim = None;
-        self.selection(&selected)?;
+        let choices = config.public_mail_choices();
+        if choices.is_empty() {
+            return Err(NetError::Refused("no approved public-client service choice".into()));
+        }
+        for choice in choices {
+            let mut selected = config.select_public_mail(choice).ok_or_else(|| NetError::Refused("invalid public-client service choice".into()))?;
+            selected.public_jmap_pim = None;
+            self.selection(&selected)?;
+        }
         Ok(crate::autoconfig::Found { config, source: self.approval() })
     }
 
@@ -671,6 +691,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn public_mail_choices_retain_only_selected_resource_endpoints() {
+        use mailcraft_model::{Security, ServerConfig};
+
+        let mut metadata = Metadata::test_metadata();
+        metadata.protected_resources = Some(vec!["https://mail.example.org/jmap".into(), "mail.example.org".into()]);
+        let server = |port| ServerConfig { host: "mail.example.org".into(), port, security: Security::Tls };
+        let mut discovery = Discovery {
+            services: super::super::Settings {
+                jmap: Some("https://mail.example.org/jmap/session".into()),
+                imap: Some(server(993)),
+                pop: Some(server(995)),
+                submit: Some(server(465)),
+                ..Default::default()
+            },
+            metadata,
+            identity: UsernameEndpoint::test_endpoint(),
+        };
+        let candidate = discovery.candidate("alice@example.org").unwrap();
+        assert_eq!(candidate.config.public_mail_choices(), ["jmap", "imap", "pop"]);
+        let jmap = candidate.config.select_public_mail("jmap").unwrap();
+        assert!(jmap.pop.is_none() && jmap.imap.host.is_empty() && jmap.smtp.host.is_empty());
+        assert_eq!(discovery.selection(&jmap).unwrap().endpoints, ["https://mail.example.org/jmap/session"]);
+        for (choice, incoming) in [("imap", 993), ("pop", 995)] {
+            let selected = candidate.config.select_public_mail(choice).unwrap();
+            assert!(selected.jmap.is_none() && selected.public_jmap_pim.is_none());
+            assert_eq!(selected.pop.as_ref().unwrap_or(&selected.imap).port, incoming);
+            assert_eq!(selected.pacc_mail_tls13, [server(incoming), server(465)]);
+            assert_eq!(discovery.selection(&selected).unwrap().endpoints, ["mail.example.org", "mail.example.org"]);
+        }
+        assert!(candidate.config.select_public_mail("none").is_none());
+        let approved = candidate.source;
+        discovery.services.imap.as_mut().unwrap().host = "other.example.org".into();
+        assert_ne!(discovery.approval(), approved);
+        assert!(discovery.selection(&candidate.config.select_public_mail("imap").unwrap()).is_err());
+        assert_eq!(discovery.candidate("alice@example.org").unwrap().config.public_mail_choices(), ["jmap", "pop"]);
     }
 
     #[test]
