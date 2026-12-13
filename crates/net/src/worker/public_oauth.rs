@@ -459,6 +459,9 @@ impl Worker {
 }
 
 #[cfg(test)]
+mod stalwart_live;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
