@@ -10,6 +10,9 @@ use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+mod saved;
+pub use saved::SavedGrant;
+
 /// A code accepted for this issuer and registration, consumed on exchange.
 /// Never expose it or the PKCE verifier in a debug representation.
 pub struct AuthorizationCode {
@@ -21,6 +24,7 @@ pub struct AuthorizationCode {
     scope: String,
     identity: UsernameEndpoint,
     expected_user: Option<String>,
+    resources: Vec<String>,
 }
 
 /// A renewable grant bound to the exact client and token endpoint used for
@@ -31,6 +35,7 @@ pub struct Grant {
     scope: String,
     tokens: Tokens,
     identity: UsernameEndpoint,
+    resources: Vec<String>,
 }
 
 impl Grant {
@@ -40,17 +45,17 @@ impl Grant {
         &self.tokens
     }
 
-    /// The caller persists the new refresh token to the account's secret store.
+    /// The caller persists the new versioned grant to the account's secret store.
     /// No new access token escapes this method until that operation succeeds.
-    pub fn refresh(&mut self, persist: impl FnOnce(&str) -> Result<()>) -> Result<()> {
-        self.refresh_with(http::send_pacc, UsernameEndpoint::verify, persist)
+    pub fn refresh(&mut self, persist: impl FnOnce(&SavedGrant) -> Result<()>) -> Result<()> {
+        self.refresh_with(http::send_pacc_once, UsernameEndpoint::verify, persist)
     }
 
     fn refresh_with(
         &mut self,
         send: impl FnOnce(&Request) -> Result<Response>,
         verify: impl FnOnce(&UsernameEndpoint, &str) -> Result<String>,
-        persist: impl FnOnce(&str) -> Result<()>,
+        persist: impl FnOnce(&SavedGrant) -> Result<()>,
     ) -> Result<()> {
         let previous = self.tokens.refresh.as_deref().ok_or_else(|| NetError::Auth("OAuth authorization has no refresh token".into()))?;
         let fields = [("grant_type", "refresh_token"), ("client_id", self.client_id.as_str()), ("refresh_token", previous)];
@@ -65,7 +70,8 @@ impl Grant {
         }
         // The authorization server may consider the old token superseded as
         // soon as it sees the new access token. Persist before exposing it.
-        persist(rotated).map_err(|_| NetError::Refused("the new OAuth refresh token could not be stored securely".into()))?;
+        let saved = SavedGrant::from_tokens(self, &next)?;
+        persist(&saved).map_err(|_| NetError::Refused("the new OAuth refresh token could not be stored securely".into()))?;
         self.tokens = next;
         Ok(())
     }
@@ -74,15 +80,15 @@ impl Grant {
 impl AuthorizationCode {
     /// Exchange once, directly at the approved token endpoint over TLS 1.3.
     /// No client secret, redirects, or automatic retry.
-    pub fn exchange(self, persist: impl FnOnce(&str) -> Result<()>) -> Result<Grant> {
-        self.exchange_with(http::send_pacc, UsernameEndpoint::verify, persist)
+    pub fn exchange(self, persist: impl FnOnce(&SavedGrant) -> Result<()>) -> Result<Grant> {
+        self.exchange_with(http::send_pacc_once, UsernameEndpoint::verify, persist)
     }
 
     fn exchange_with(
         self,
         send: impl FnOnce(&Request) -> Result<Response>,
         verify: impl FnOnce(&UsernameEndpoint, &str) -> Result<String>,
-        persist: impl FnOnce(&str) -> Result<()>,
+        persist: impl FnOnce(&SavedGrant) -> Result<()>,
     ) -> Result<Grant> {
         let fields = [
             ("grant_type", "authorization_code"),
@@ -96,9 +102,17 @@ impl AuthorizationCode {
         let user = verify(&self.identity, &tokens.access)?;
         check_user(&user, self.expected_user.as_deref())?;
         tokens.user = Some(user);
-        let refresh = tokens.refresh.as_deref().ok_or_else(|| NetError::Protocol("missing initial refresh token".into()))?;
-        persist(refresh).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
-        Ok(Grant { token_url: self.token_url, client_id: self.client_id, scope: self.scope, tokens, identity: self.identity })
+        let grant = Grant {
+            token_url: self.token_url,
+            client_id: self.client_id,
+            scope: self.scope,
+            tokens,
+            identity: self.identity,
+            resources: self.resources,
+        };
+        let saved = SavedGrant::from_tokens(&grant, &grant.tokens)?;
+        persist(&saved).map_err(|_| NetError::Refused("the initial OAuth refresh token could not be stored securely".into()))?;
+        Ok(grant)
     }
 }
 
@@ -247,6 +261,7 @@ pub fn authorize(
     }
     let mut endpoints = endpoints.to_vec();
     endpoints.push(identity.address());
+    let resources = metadata.resource_indicators(&endpoints)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect = format!("http://127.0.0.1:{}/", listener.local_addr()?.port());
     let state = b64url(&random(32)?);
@@ -299,6 +314,7 @@ pub fn authorize(
         scope: registration.scope().into(),
         identity: identity.clone(),
         expected_user: expected_user.map(str::to_string),
+        resources,
     })
 }
 
@@ -344,6 +360,7 @@ mod tests {
             scope: "mail".into(),
             identity: UsernameEndpoint::test_endpoint(),
             expected_user: Some("Alice@example.org".into()),
+            resources: vec!["https://mail.example.org/jmap".into()],
         };
         let mut stored = String::new();
         let t = grant
@@ -358,12 +375,14 @@ mod tests {
                 },
                 |_, _| Ok("Alice@example.org".into()),
                 |refresh| {
-                    stored = refresh.into();
+                    stored = refresh.encode().unwrap();
                     Ok(())
                 },
             )
             .unwrap();
-        assert_eq!(stored, "refresh");
+        let saved = SavedGrant::decode(&stored).unwrap();
+        assert_eq!(saved.refresh_token(), "refresh");
+        assert!(!stored.contains("access_token") && !stored.contains("verifier"));
         assert_eq!(t.tokens().access, "access");
         assert_eq!(t.tokens().user.as_deref(), Some("Alice@example.org"));
         assert_eq!(t.tokens().refresh.as_deref(), Some("refresh"));
@@ -375,6 +394,7 @@ mod tests {
             client_id: "client".into(),
             scope: "mail".into(),
             identity: UsernameEndpoint::test_endpoint(),
+            resources: vec!["https://mail.example.org/jmap".into()],
             tokens: Tokens {
                 user: Some("Alice@example.org".into()),
                 ..tokens(
@@ -416,7 +436,7 @@ mod tests {
                 send,
                 |_, _| Ok("Alice@example.org".into()),
                 |refresh| {
-                    saved = Some(refresh.to_string());
+                    saved = Some(refresh.refresh_token().to_string());
                     Ok(())
                 },
             )

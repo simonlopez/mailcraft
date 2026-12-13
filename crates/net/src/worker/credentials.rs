@@ -5,6 +5,10 @@ use std::sync::Mutex;
 
 use mailcraft_model::AccountConfig;
 
+use crate::oauth::public_client::SavedGrant;
+
+const PUBLIC_GRANT: &str = "oauth-public-v1";
+
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +30,23 @@ pub trait Credentials: Send + Sync {
         Err("there's no keychain to keep it in".into())
     }
     fn delete_secret(&self, _account: &AccountConfig, _what: &str) {}
+    /// Public-client authorization has its own secret, separate from ordinary
+    /// passwords and existing provider refresh tokens. Portable memory stores
+    /// keep named secrets for this run only, as with other account secrets.
+    fn save_public_grant(&self, account: &AccountConfig, grant: &SavedGrant) -> crate::Result<()> {
+        if account.id.is_empty() {
+            return Err(crate::NetError::Refused("OAuth authorization needs a saved account ID".into()));
+        }
+        self.set_secret(account, PUBLIC_GRANT, &grant.encode()?)
+            .map_err(|_| crate::NetError::Refused("OAuth authorization could not be kept in the secret store".into()))
+    }
+    fn load_public_grant(&self, account: &AccountConfig) -> crate::Result<Option<SavedGrant>> {
+        self.get_secret(account, PUBLIC_GRANT).as_deref().map(SavedGrant::decode).transpose()
+    }
+    fn delete_public_grant(&self, account: &AccountConfig) {
+        self.delete_secret(account, PUBLIC_GRANT);
+    }
+
     /// Whether the account's sign-in (its password, or a browser sign-in's token) is kept past
     /// this run (`on`) or held in memory only, any copy kept forgotten: a portable copy's choice
     /// (issue #260), made before the password it's for is given. A store with no choice to make

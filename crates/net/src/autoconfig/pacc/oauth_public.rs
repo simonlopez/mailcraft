@@ -76,6 +76,18 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    #[cfg(test)]
+    pub(crate) fn test_metadata() -> Self {
+        Self {
+            issuer: "https://auth.example.org".into(),
+            registration_endpoint: "https://auth.example.org/register".into(),
+            authorization_endpoint: "https://auth.example.org/authorize".into(),
+            token_endpoint: "https://auth.example.org/token".into(),
+            scopes: vec![MAIL.into()],
+            protected_resources: Some(vec!["https://mail.example.org/jmap".into(), "other.example.org".into()]),
+        }
+    }
+
     /// Resolve RFC 8414/OIDC metadata with TLS 1.3, without following redirects.
     pub fn discover(issuer: &str) -> Option<Self> {
         metadata_with(issuer, &mut |url| super::super::fetch_json(url, true))
@@ -158,7 +170,7 @@ impl Metadata {
     /// The caller must explicitly choose and approve this server and services
     /// before invoking registration. No registration is done during discovery.
     pub fn register(&self, scopes: &[&str]) -> Result<Registration> {
-        self.register_with(scopes, http::send_pacc)
+        self.register_with(scopes, http::send_pacc_once)
     }
 
     fn register_with(&self, scopes: &[&str], send: impl FnOnce(&http::Request) -> Result<http::Response>) -> Result<Registration> {
@@ -179,7 +191,7 @@ impl Metadata {
         registration_response(&response, &self.issuer, &scopes)
     }
 
-    fn selected_scopes(&self, requested: &[&str]) -> Result<Vec<String>> {
+    pub(crate) fn selected_scopes(&self, requested: &[&str]) -> Result<Vec<String>> {
         let mut selected = Vec::new();
         if requested.is_empty() {
             return Err(NetError::Refused("choose at least one OAuth service before registration".into()));

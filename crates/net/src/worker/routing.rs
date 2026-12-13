@@ -381,6 +381,7 @@ impl Pool {
             pgp::forget_all(self.creds.as_ref(), &c);
             self.creds.delete_secret(&c, DAV_SECRET);
             self.creds.delete_secret(&c, DIRECTORY_SECRET);
+            self.creds.delete_public_grant(&c);
         }
     }
 
