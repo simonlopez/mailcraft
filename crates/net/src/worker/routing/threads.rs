@@ -81,70 +81,14 @@ fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&s
         }
     }
     // Preserve the exact metadata match needed by the engine's TLS policy.
-    if let Some(dav) = &mut c.dav {
-        if let Some(verified) = &c.pacc_dav_tls13 {
-            for (address, final_url) in [(&mut dav.caldav, &verified.caldav), (&mut dav.carddav, &verified.carddav)] {
-                if results.get(address).and_then(|(url, _)| url.as_ref()) == Some(final_url) {
-                    *address = final_url.clone();
-                }
+    if let Some(dav) = &mut c.dav
+        && let Some(verified) = &c.pacc_dav_tls13
+    {
+        for (address, final_url) in [(&mut dav.caldav, &verified.caldav), (&mut dav.carddav, &verified.carddav)] {
+            if results.get(address).and_then(|(url, _)| url.as_ref()) == Some(final_url) {
+                *address = final_url.clone();
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod pacc_tests {
-    use super::*;
-
-    #[test]
-    fn dav_probe_updates_matching_candidates_without_changing_manual_settings() {
-        let mut config = AccountConfig::guess("alice@example.org");
-        let dav = mailcraft_model::DavSettings {
-            caldav: "https://mail.example.org/.well-known/caldav".into(),
-            carddav: "https://mail.example.org/.well-known/carddav".into(),
-            username: None,
-        };
-        config.dav = Some(dav.clone());
-        config.pacc_dav_tls13 = Some(dav.clone());
-        config.jmap_dav_fallback = Some(dav);
-        let mut found = crate::autoconfig::Found { config, source: "PACC".into() };
-        let mut asked = Vec::new();
-        probe_pacc_dav(&mut found, |url| {
-            asked.push(url.to_string());
-            if url.ends_with("/caldav") {
-                Ok(("https://mail.example.org/dav/cal/".into(), "password available"))
-            } else {
-                Err(crate::NetError::Tls("refused".into()))
-            }
-        });
-        assert_eq!(asked.len(), 2);
-        let c = &found.config;
-        assert_eq!(c.dav, c.pacc_dav_tls13);
-        assert_eq!(c.dav, c.jmap_dav_fallback);
-        assert_eq!(c.dav.as_ref().unwrap().caldav, "https://mail.example.org/dav/cal/");
-        assert_eq!(c.dav.as_ref().unwrap().carddav, "https://mail.example.org/.well-known/carddav");
-        assert!(found.source.contains("CardDAV: probe failed"));
-
-        found.config.dav.as_mut().unwrap().caldav = "https://manual.example.org/cal/".into();
-        probe_pacc_dav(&mut found, |_| Ok(("https://mail.example.org/other/".into(), "password available")));
-        assert_eq!(found.config.dav.unwrap().caldav, "https://manual.example.org/cal/");
-    }
-
-    #[test]
-    fn only_verified_mail_endpoints_are_probed_and_failures_do_not_change_settings() {
-        let mut config = AccountConfig::guess("alice@example.org");
-        config.pacc_mail_tls13 = vec![config.imap.clone()];
-        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
-        probe_pacc_mail(&mut found, |protocol, server| {
-            assert_eq!(protocol, "IMAP");
-            assert_eq!(server, &config.imap);
-            Ok(false)
-        });
-        assert_eq!(found.source, "PACC; IMAP: no compatible password");
-        assert_eq!(found.config, config);
-        probe_pacc_mail(&mut found, |_, _| Err(crate::NetError::Tls("certificate refused".into())));
-        assert!(found.source.ends_with("; IMAP: probe failed"));
-        assert_eq!(found.config, config);
     }
 }
 
@@ -455,5 +399,61 @@ impl Pool {
             let (account, host) = asked;
             self.sink.emit(Event::ProviderServers { account, host, imap: None, pop: None, smtp: None });
         }
+    }
+}
+
+#[cfg(test)]
+mod pacc_tests {
+    use super::*;
+
+    #[test]
+    fn dav_probe_updates_matching_candidates_without_changing_manual_settings() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        let dav = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/.well-known/caldav".into(),
+            carddav: "https://mail.example.org/.well-known/carddav".into(),
+            username: None,
+        };
+        config.dav = Some(dav.clone());
+        config.pacc_dav_tls13 = Some(dav.clone());
+        config.jmap_dav_fallback = Some(dav);
+        let mut found = crate::autoconfig::Found { config, source: "PACC".into() };
+        let mut asked = Vec::new();
+        probe_pacc_dav(&mut found, |url| {
+            asked.push(url.to_string());
+            if url.ends_with("/caldav") {
+                Ok(("https://mail.example.org/dav/cal/".into(), "password available"))
+            } else {
+                Err(crate::NetError::Tls("refused".into()))
+            }
+        });
+        assert_eq!(asked.len(), 2);
+        let c = &found.config;
+        assert_eq!(c.dav, c.pacc_dav_tls13);
+        assert_eq!(c.dav, c.jmap_dav_fallback);
+        assert_eq!(c.dav.as_ref().unwrap().caldav, "https://mail.example.org/dav/cal/");
+        assert_eq!(c.dav.as_ref().unwrap().carddav, "https://mail.example.org/.well-known/carddav");
+        assert!(found.source.contains("CardDAV: probe failed"));
+
+        found.config.dav.as_mut().unwrap().caldav = "https://manual.example.org/cal/".into();
+        probe_pacc_dav(&mut found, |_| Ok(("https://mail.example.org/other/".into(), "password available")));
+        assert_eq!(found.config.dav.unwrap().caldav, "https://manual.example.org/cal/");
+    }
+
+    #[test]
+    fn only_verified_mail_endpoints_are_probed_and_failures_do_not_change_settings() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        config.pacc_mail_tls13 = vec![config.imap.clone()];
+        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
+        probe_pacc_mail(&mut found, |protocol, server| {
+            assert_eq!(protocol, "IMAP");
+            assert_eq!(server, &config.imap);
+            Ok(false)
+        });
+        assert_eq!(found.source, "PACC; IMAP: no compatible password");
+        assert_eq!(found.config, config);
+        probe_pacc_mail(&mut found, |_, _| Err(crate::NetError::Tls("certificate refused".into())));
+        assert!(found.source.ends_with("; IMAP: probe failed"));
+        assert_eq!(found.config, config);
     }
 }
