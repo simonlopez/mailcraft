@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 mod http_bearer;
 mod sasl;
 mod saved;
+mod shared;
 pub(crate) use http_bearer::HttpBearer;
 pub(crate) use sasl::bearer_refused;
 pub use saved::SavedGrant;
+pub use shared::SharedGrant;
 
 /// A code accepted for this issuer and registration, consumed on exchange.
 /// Never expose it or the PKCE verifier in a debug representation.
