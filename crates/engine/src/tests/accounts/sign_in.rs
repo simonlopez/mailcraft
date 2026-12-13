@@ -2,7 +2,7 @@
 //! with it, and refused where there's nothing to choose.
 
 use super::*;
-use mailcraft_model::SignInMethod;
+use mailcraft_model::{AccountConfig, SignInMethod};
 
 /// NTLM for the incoming server and no sign-in for the outgoing one, as a company's own Exchange
 /// may want: kept with the account (in its settings file, never "automatic"), a change

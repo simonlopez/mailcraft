@@ -83,8 +83,7 @@ mod tests {
         let grant = Grant::test_dav_grant(true);
         let calendar = Dav::oauthbearer(Kind::Calendars, "https://mail.example.org/cal/", &grant).unwrap();
         let contacts = Dav::oauthbearer(Kind::Contacts, "https://mail.example.org/card/", &grant).unwrap();
-        let mut pim = Pim::default();
-        pim.caldav_home = Some("https://mail.example.org/card/".into());
+        let pim = Pim { caldav_home: Some("https://mail.example.org/card/".into()), ..Default::default() };
         let at = Where::default();
         let local = mailcraft_model::zone::Zone::UTC;
         assert!(sync_public((Some((&contacts, "https://mail.example.org/card/")), None), &at, &pim, 1, local).is_err());

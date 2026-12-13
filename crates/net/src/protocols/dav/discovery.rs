@@ -54,64 +54,6 @@ fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Respo
     Err(NetError::Protocol("too many DAV discovery redirects".into()))
 }
 
-#[cfg(test)]
-mod pacc_probe_tests {
-    use super::*;
-
-    fn redirect(location: &str) -> Response {
-        Response { status: 307, headers: vec![("Location".into(), location.into())], ..Default::default() }
-    }
-
-    #[test]
-    fn anonymous_probe_retains_method_and_final_same_origin_path() {
-        let mut asked = Vec::new();
-        let result = probe_pacc_with("https://mail.example.org/.well-known/caldav", |req| {
-            assert_eq!(req.method, "PROPFIND");
-            assert!(req.headers.iter().any(|(k, v)| k == "Depth" && v == "0"));
-            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Authorization") || k.eq_ignore_ascii_case("Cookie")));
-            assert!(String::from_utf8_lossy(&req.body).contains("current-user-principal"));
-            asked.push(req.url.clone());
-            Ok(if asked.len() == 1 {
-                redirect("/dav/cal/")
-            } else {
-                Response { status: 401, headers: vec![("WWW-Authenticate".into(), "Basic realm=\"mail\"".into())], ..Default::default() }
-            })
-        })
-        .unwrap();
-        assert_eq!(asked.len(), 2);
-        assert_eq!(result, ("https://mail.example.org/dav/cal/".into(), "password available"));
-    }
-
-    #[test]
-    fn rejects_other_origins_and_bounds_redirects() {
-        for target in ["https://other.example.org/dav/", "https://mail.example.org:8443/dav/", "http://mail.example.org/dav/"] {
-            let mut asked = 0;
-            assert!(
-                probe_pacc_with("https://mail.example.org/dav/", |_| {
-                    asked += 1;
-                    Ok(redirect(target))
-                })
-                .is_err()
-            );
-            assert_eq!(asked, 1);
-        }
-        assert!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(redirect("/loop"))).is_err());
-    }
-
-    #[test]
-    fn only_compatible_challenges_are_reported_as_password_support() {
-        for (challenge, expected) in [
-            ("Bearer realm=\"Basic\"", "no compatible password"),
-            ("Bearer realm=\"mail\", Basic realm=\"mail\"", "password available"),
-            ("Digest realm=\"mail\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"", "password available"),
-            ("Digest realm=\"mail\", nonce=\"n\", qop=\"auth-int\"", "no compatible password"),
-        ] {
-            let response = Response { status: 401, headers: vec![("WWW-Authenticate".into(), challenge.into())], ..Default::default() };
-            assert_eq!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(response.clone())).unwrap().1, expected);
-        }
-    }
-}
-
 impl Dav {
     /// The home of the user's calendars or address books, found from the account's domain.
     pub fn discover(&self, kind: Kind, email: &str, imap_host: &str) -> Result<Option<String>> {
@@ -297,4 +239,62 @@ pub(super) fn parent_of(url: &str) -> Option<String> {
     let cut = trimmed.rfind('/')?;
     let parent = trimmed.get(..=cut)?;
     (!parent.is_empty() && parent != u.path).then(|| format!("{}{parent}", u.origin()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redirect(location: &str) -> Response {
+        Response { status: 307, headers: vec![("Location".into(), location.into())], ..Default::default() }
+    }
+
+    #[test]
+    fn anonymous_probe_retains_method_and_final_same_origin_path() {
+        let mut asked = Vec::new();
+        let result = probe_pacc_with("https://mail.example.org/.well-known/caldav", |req| {
+            assert_eq!(req.method, "PROPFIND");
+            assert!(req.headers.iter().any(|(k, v)| k == "Depth" && v == "0"));
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Authorization") || k.eq_ignore_ascii_case("Cookie")));
+            assert!(String::from_utf8_lossy(&req.body).contains("current-user-principal"));
+            asked.push(req.url.clone());
+            Ok(if asked.len() == 1 {
+                redirect("/dav/cal/")
+            } else {
+                Response { status: 401, headers: vec![("WWW-Authenticate".into(), "Basic realm=\"mail\"".into())], ..Default::default() }
+            })
+        })
+        .unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(result, ("https://mail.example.org/dav/cal/".into(), "password available"));
+    }
+
+    #[test]
+    fn rejects_other_origins_and_bounds_redirects() {
+        for target in ["https://other.example.org/dav/", "https://mail.example.org:8443/dav/", "http://mail.example.org/dav/"] {
+            let mut asked = 0;
+            assert!(
+                probe_pacc_with("https://mail.example.org/dav/", |_| {
+                    asked += 1;
+                    Ok(redirect(target))
+                })
+                .is_err()
+            );
+            assert_eq!(asked, 1);
+        }
+        assert!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(redirect("/loop"))).is_err());
+    }
+
+    #[test]
+    fn only_compatible_challenges_are_reported_as_password_support() {
+        for (challenge, expected) in [
+            ("Bearer realm=\"Basic\"", "no compatible password"),
+            ("Bearer realm=\"mail\", Basic realm=\"mail\"", "password available"),
+            ("Digest realm=\"mail\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"", "password available"),
+            ("Digest realm=\"mail\", nonce=\"n\", qop=\"auth-int\"", "no compatible password"),
+        ] {
+            let response = Response { status: 401, headers: vec![("WWW-Authenticate".into(), challenge.into())], ..Default::default() };
+            assert_eq!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(response.clone())).unwrap().1, expected);
+        }
+    }
 }

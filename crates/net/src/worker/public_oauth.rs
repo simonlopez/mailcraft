@@ -26,7 +26,7 @@ enum PublicState {
     Pending(mailcraft_model::DiscoverRules),
     Authorizing,
     Failed,
-    Active(SharedGrant),
+    Active(Box<SharedGrant>),
     Retired,
 }
 
@@ -95,7 +95,7 @@ impl PublicAccount {
     }
 
     fn active(account: &AccountConfig, grant: Grant) -> Self {
-        Self { account: account.clone(), state: Mutex::new(PublicState::Active(SharedGrant::new(grant))) }
+        Self { account: account.clone(), state: Mutex::new(PublicState::Active(Box::new(SharedGrant::new(grant)))) }
     }
 
     fn pending(account: &AccountConfig, rules: mailcraft_model::DiscoverRules) -> Self {
@@ -137,7 +137,7 @@ impl PublicAccount {
         });
         match result {
             Ok(grant) => {
-                *state = PublicState::Active(SharedGrant::new(grant));
+                *state = PublicState::Active(Box::new(SharedGrant::new(grant)));
                 Ok(())
             }
             Err(error) => {
@@ -173,7 +173,7 @@ impl PublicAccount {
             *state = PublicState::Retired;
             self.rotate(creds, &mut grant)?;
             Self::validate(&self.account, &grant, creds)?;
-            *state = PublicState::Active(SharedGrant::new(grant));
+            *state = PublicState::Active(Box::new(SharedGrant::new(grant)));
         }
         let PublicState::Active(grant) = &*state else { return Err(missing()) };
         grant.with(rejected, |grant| self.rotate(creds, grant), use_grant)
