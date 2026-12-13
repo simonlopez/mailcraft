@@ -57,9 +57,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     // Outlook.com, Hotmail and Live take no passwords from mail apps any more.
     let consumer = !matches!(f.kind, AccountKind::Jmap | AccountKind::Ews) && mailcraft_engine::model::microsoft_consumer(&f.email);
     let provider = browser_sign_in(f, s);
-    if pacc_pending(f, s).is_empty()
-        && let Some(p) = browser_note(ui, f, t, consumer, provider)
-    {
+    if pacc_ready(f, s) && let Some(p) = browser_note(ui, f, t, consumer, provider) {
         submit_signed_in(f, p, acts);
     }
     // A Google address signing in with a password: an app password, before it's refused.
@@ -80,6 +78,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         }
     }
     offer_pacc_mail(ui, f, s, t);
+    offer_pacc_dav(ui, f, s, t);
     if f.kind != AccountKind::Pop {
         let mut on = f.online_only.unwrap_or(s.portable);
         online_only(ui, t, &mut on);
@@ -116,7 +115,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
                     ],
                     &shown.host,
                 );
-                if pacc_pending(f, s).is_empty() {
+                if pacc_ready(f, s) {
                     f.check.ask(s, f.params(), acts);
                 }
             }
@@ -136,7 +135,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
     let browser_only = f.kind == AccountKind::Graph || (consumer && provider.is_some());
     if browser_only {
         let label = tf!("Sign in with {provider}", provider = "Microsoft");
-        let ready = provider.is_some() && !f.email.trim().is_empty() && pacc_pending(f, s).is_empty();
+        let ready = provider.is_some() && !f.email.trim().is_empty() && pacc_ready(f, s);
         let (ok, cancel) = buttons(ui, t, &label, ready);
         if ok && let Some(p) = provider {
             submit_signed_in(f, p, acts);
@@ -153,7 +152,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         true
     };
     let ready = !running
-        && pacc_pending(f, s).is_empty()
+        && pacc_ready(f, s)
         && complete
         && !consumer
         && !f.email.trim().is_empty()
@@ -202,6 +201,7 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
         // Look the settings up once the address is typed (when the box is left).
         let email = f.email.trim().to_ascii_lowercase();
         f.pacc_approved.retain(|(address, _)| address == &email);
+        f.pacc_dav_approved.retain(|(address, _)| address == &email);
         if (r.lost_focus() || (f.advanced && !s.jmap_only))
             && mailcraft_engine::model::addr::is_valid_email(&email)
             && !s.discovered.contains_key(&email)
@@ -319,10 +319,19 @@ fn offer_jmap(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
     }
     ui.add_space(4.0);
     about(ui, t, &tf!("Possible JMAP server: {url}", url = url));
-    if let Some(Some((Some(_), source))) = s.discovered.get(email)
-        && source.contains("JMAP")
-    {
-        about(ui, t, source);
+    if let Some(Some((Some(config), source))) = s.discovered.get(email) {
+        if source.contains("JMAP") {
+            about(ui, t, source);
+        }
+        // These alternatives already share the approved Session origin, and
+        // are used only if the corresponding authenticated JMAP service is absent.
+        if config.jmap.as_ref() == Some(url) && let Some(dav) = &config.jmap_dav_fallback {
+            for (name, address) in [("CalDAV", &dav.caldav), ("CardDAV", &dav.carddav)] {
+                if !address.is_empty() {
+                    about(ui, t, &format!("{name}: {address}"));
+                }
+            }
+        }
     }
     about(ui, t, tl!("Only use this server if you trust it with your password."));
     if ui.add_enabled(!f.check.running(s), egui::Button::new(tl!("Use this JMAP server"))).clicked() {
@@ -374,6 +383,48 @@ fn offer_pacc_mail(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
         let label = format!("{protocol}: {}:{} (TLS 1.3)", server.host, server.port);
         if ui.add_enabled(!f.check.running(s), egui::Button::new(label)).clicked() {
             f.pacc_approved.push((email.clone(), server));
+        }
+    }
+}
+
+/// Traditional accounts can have verified DAV URLs included in their setup.
+fn pacc_dav_selected(f: &AccountForm, s: &Session) -> Vec<(&'static str, String)> {
+    let email = f.email.trim().to_ascii_lowercase();
+    if !f.kind.imap_or_pop() || f.servers_edited || f.found_for.as_deref() != Some(email.as_str()) {
+        return Vec::new();
+    }
+    let Some(Some((Some(config), _))) = s.discovered.get(&email) else { return Vec::new() };
+    let Some(dav) = &config.pacc_dav_tls13 else { return Vec::new() };
+    [("CalDAV", &f.found_caldav, &dav.caldav), ("CardDAV", &f.found_carddav, &dav.carddav)]
+        .into_iter()
+        .filter(|(_, chosen, verified)| !chosen.is_empty() && chosen == verified)
+        .map(|(name, address, _)| (name, address.clone()))
+        .collect()
+}
+
+fn pacc_dav_pending(f: &AccountForm, s: &Session) -> Vec<(&'static str, String)> {
+    let email = f.email.trim().to_ascii_lowercase();
+    pacc_dav_selected(f, s).into_iter().filter(|(_, address)| !f.pacc_dav_approved.contains(&(email.clone(), address.clone()))).collect()
+}
+
+fn pacc_ready(f: &AccountForm, s: &Session) -> bool {
+    pacc_pending(f, s).is_empty() && pacc_dav_pending(f, s).is_empty()
+}
+
+fn offer_pacc_dav(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens) {
+    let email = f.email.trim().to_ascii_lowercase();
+    let selected = pacc_dav_selected(f, s);
+    f.pacc_dav_approved.retain(|(account, address)| account == &email && selected.iter().any(|(_, current)| current == address));
+    let pending = pacc_dav_pending(f, s);
+    if pending.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    about(ui, t, tl!("Only use this server if you trust it with your password."));
+    for (name, address) in pending {
+        let label = format!("{name}: {address}");
+        if ui.add_enabled(!f.check.running(s), egui::Button::new(label)).clicked() {
+            f.pacc_dav_approved.push((email.clone(), address));
         }
     }
 }

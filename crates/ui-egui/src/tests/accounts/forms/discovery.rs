@@ -176,6 +176,34 @@ fn pacc_mail_endpoints_need_independent_approval_before_checking() {
 }
 
 #[test]
+fn pacc_dav_urls_require_approval_and_jmap_alternatives_are_shown() {
+    let mut s = session();
+    let mut config = AccountConfig::guess("zoe@example.org");
+    let dav = mailcraft_engine::model::DavSettings {
+        caldav: "https://mail.example.org/cal/".into(),
+        carddav: "https://mail.example.org/card/".into(),
+        username: None,
+    };
+    config.dav = Some(dav.clone());
+    config.pacc_dav_tls13 = Some(dav.clone());
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config.clone()), "PACC".into())));
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, Some("CalDAV: https://mail.example.org/cal/ › Connect"));
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    let l = look(&s, &mut d, Some("CardDAV: https://mail.example.org/card/ › Connect"));
+    assert!(l.acts.iter().any(|a| a.starts_with("submit account.check") && a.contains(&dav.carddav)));
+    config.jmap = Some("https://mail.example.org/session".into());
+    config.jmap_dav_fallback = Some(dav);
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config), "PACC; JMAP PACC".into())));
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, None);
+    assert!(l.has("CalDAV: https://mail.example.org/cal/"));
+    assert!(l.has("CardDAV: https://mail.example.org/card/"));
+    let l = look(&s, &mut d, Some("Use this JMAP server › Connect"));
+    assert!(l.acts.iter().any(|a| a.starts_with("submit account.check") && a.contains("https://mail.example.org/session")));
+}
+
+#[test]
 fn discovered_dav_is_not_forwarded_after_manual_server_or_address_changes() {
     let mut s = session();
     let mut config = AccountConfig::guess("zoe@example.org");
