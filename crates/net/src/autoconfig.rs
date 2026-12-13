@@ -137,10 +137,7 @@ pub fn discover_with(email: &str, l: &mut Lookups<'_>) -> Option<Found> {
 /// file first, then each way it hasn't turned off.
 pub fn discover_ruled(email: &str, l: &mut Lookups<'_>, rules: &DiscoverRules) -> Option<Found> {
     let email = email.trim();
-    let domain = email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()).filter(|d| d.contains('.'))?;
-    if !domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
-        return None;
-    }
+    let domain = jmap_host(email.rsplit_once('@')?.1)?;
     let enc = crate::http::pct(email);
     let try_url = |l: &mut Lookups<'_>, url: &str| (l.fetch)(url).and_then(|x| parse_config(&x, email));
     // The organisation's own file, asked about the address.
@@ -305,9 +302,8 @@ const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 /// Only DNS host names, never a URL, user info, path or port supplied by a DNS answer.
 /// Accept a trailing root label, but not an empty name (the SRV service-unavailable marker).
 fn jmap_host(name: &str) -> Option<String> {
-    let host = name.strip_suffix('.').unwrap_or(name);
-    let valid = host.len() <= 253
-        && host.contains('.')
+    let host = mailcraft_jmap::url::ascii_hostname(name)?;
+    let valid = host.contains('.')
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -315,7 +311,7 @@ fn jmap_host(name: &str) -> Option<String> {
                 && !label.ends_with('-')
                 && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    valid.then(|| host.to_ascii_lowercase())
+    valid.then_some(host)
 }
 
 fn jmap_well_known(host: &str, port: u16) -> String {
@@ -385,9 +381,10 @@ fn probe_jmap(
 ) -> Option<JmapCandidate> {
     let mut url = crate::http::Url::parse(start).ok()?;
     for _ in 0..=crate::http::MAX_REDIRECTS {
-        if !url.https || jmap_host(&url.host).is_none() {
+        if !url.https {
             return None;
         }
+        url.host = jmap_host(&url.host)?;
         let address = format!("{}{}", url.origin(), url.path);
         if address.len() > 2048 {
             return None;
@@ -602,6 +599,27 @@ mod jmap_discovery_tests {
         .unwrap();
         assert_eq!(found.session_url, "https://provider.example/jmap");
         assert!(found.requires_authentication);
+    }
+
+    #[test]
+    fn discovery_uses_ascii_dns_names_for_idn_addresses() {
+        let found = discover_jmap_with(
+            "alice@bücher.example",
+            &DiscoverRules::default(),
+            &mut |name, kind| {
+                assert_eq!((name, kind), ("_jmap._tcp.xn--bcher-kva.example", crate::dns::SRV));
+                vec![srv(0, 1, 443, "bücher.example")]
+            },
+            &mut |url, strict| {
+                assert_eq!(url, "https://xn--bcher-kva.example/.well-known/jmap");
+                assert!(!strict);
+                Some(challenge())
+            },
+            &mut |_| 0,
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(found.session_url, "https://xn--bcher-kva.example/.well-known/jmap");
     }
 
     #[test]

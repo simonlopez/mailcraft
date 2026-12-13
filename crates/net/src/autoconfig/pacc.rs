@@ -42,10 +42,11 @@ fn https_url(address: &str) -> Option<String> {
     if address.len() > 2048 || address.contains(['#', '\\']) || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let url = http::Url::parse(address).ok()?;
-    if !url.https || url.port != 443 || jmap_host(&url.host).is_none() {
+    let mut url = http::Url::parse(address).ok()?;
+    if !url.https || url.port != 443 {
         return None;
     }
+    url.host = jmap_host(&url.host)?;
     Some(format!("{}{}", url.origin(), url.path))
 }
 
@@ -233,6 +234,27 @@ mod tests {
         assert_eq!(dav.caldav, "https://mail.example.org/dav/cal/");
         assert_eq!(dav.carddav, "https://mail.example.org/dav/card/");
         assert!(found.config.jmap.is_none(), "JMAP still needs a probe");
+    }
+
+    #[test]
+    fn internationalized_pacc_uses_ascii_dns_and_service_origins() {
+        let body = r#"{"protocols":{"jmap":{"url":"https://bücher.example/session"},"imap":{"host":"bücher.example"}}}"#.as_bytes();
+        let record = dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={}", digest(body))]);
+        let settings = discover(
+            "alice@bücher.example",
+            &DiscoverRules::default(),
+            &mut |name, kind| {
+                assert_eq!((name, kind), ("_ua-auto-config.xn--bcher-kva.example", dns::TXT));
+                vec![record.clone()]
+            },
+            &mut |url| {
+                assert_eq!(url, "https://ua-auto-config.xn--bcher-kva.example/.well-known/user-agent-configuration.json");
+                Some(http::Response { status: 200, body: body.to_vec(), ..http::Response::default() })
+            },
+        )
+        .unwrap();
+        assert_eq!(settings.jmap.as_deref(), Some("https://xn--bcher-kva.example/session"));
+        assert_eq!(settings.imap.unwrap().host, "xn--bcher-kva.example");
     }
 
     #[test]

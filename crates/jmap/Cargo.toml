@@ -14,6 +14,8 @@ workspace = true
 mailcraft-model = { workspace = true }
 mailcraft-mime = { workspace = true }
 mailcraft-store = { workspace = true }
+# Canonical DNS names for IDNs in JMAP Session URLs and PACC discovery.
+idna = "1.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
