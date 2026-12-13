@@ -381,7 +381,7 @@ fn probe_jmap(
 ) -> Option<JmapCandidate> {
     let mut url = crate::http::Url::parse(start).ok()?;
     for _ in 0..=crate::http::MAX_REDIRECTS {
-        if !url.https {
+        if !url.https || (require_basic && url.port != 443) {
             return None;
         }
         url.host = jmap_host(&url.host)?;
@@ -634,6 +634,9 @@ mod jmap_discovery_tests {
         assert!(probe(vec![auth("Bearer realm=\"Basic\"")]).is_none());
         assert!(probe(vec![auth("Bearer realm=\"mail\""), auth("Basic realm=\"mail\"")]).is_some());
         assert!(probe(vec![auth("Bearer realm=\"mail\", bAsIc realm=\"mail\"")]).is_some());
+        assert!(
+            probe_jmap(start, "JMAP PACC", true, &mut |_| Some(redirect("https://mail.example.org:8443/session"))).is_none()
+        );
     }
 
     fn pacc_record(body: &[u8]) -> Record {
@@ -658,7 +661,7 @@ mod jmap_discovery_tests {
                 asked.push(url.to_string());
                 match url {
                     "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => {
-                        Some(Response { status: 200, body: body.to_vec(), ..Response::default() })
+                        Some(Response { status: 200, headers: vec![("Content-Type".into(), "application/json".into())], body: body.to_vec() })
                     }
                     "https://mail.example.org/jmap/session" => Some(challenge()),
                     _ => None,

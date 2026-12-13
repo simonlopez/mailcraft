@@ -76,7 +76,16 @@ fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
         return None;
     }
     let protocols = document.get("protocols")?.as_object()?;
-    let url = |kind: &str| https_url(protocols.get(kind)?.get("url")?.as_str()?);
+    let url = |kind: &str| {
+        let address = protocols.get(kind)?.get("url")?.as_str()?;
+        // Published service URLs must omit even an explicit default HTTPS port.
+        let (_, rest) = address.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        if authority.contains(':') {
+            return None;
+        }
+        https_url(address)
+    };
     let host = |kind: &str| jmap_host(protocols.get(kind)?.get("host")?.as_str()?);
     let server = |kind: &str, port| Some(ServerConfig { host: host(kind)?, port, security: Security::Tls });
     Some(Settings {
@@ -89,6 +98,14 @@ fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
         webdav: url("webdav"),
         managesieve: host("managesieve"),
     })
+}
+
+/// Validate the declared media type instead of sniffing a matching body as JSON.
+/// Parameters (such as charset) do not change the media type.
+fn is_json(response: &http::Response) -> bool {
+    let mut types = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("Content-Type"));
+    types.next().is_some_and(|(_, value)| value.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")))
+        && types.next().is_none()
 }
 
 pub(super) fn discover(
@@ -116,7 +133,7 @@ pub(super) fn discover(
             address = https_url(&format!("{}{}", next.origin(), next.path))?;
             continue;
         }
-        if response.status == 200 && response.body.len() <= MAX_XML {
+        if response.status == 200 && is_json(&response) && response.body.len() <= MAX_XML {
             let actual = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &response.body).as_ref());
             let matching = expected.iter().find(|digest| digest.as_str() == actual)?;
             return parse(matching, &response.body);
@@ -201,6 +218,10 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
 mod tests {
     use super::*;
 
+    fn json_response(body: &[u8]) -> http::Response {
+        http::Response { status: 200, headers: vec![("Content-Type".into(), "application/json".into())], body: body.to_vec() }
+    }
+
     fn digest(body: &[u8]) -> String {
         mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref())
     }
@@ -249,7 +270,7 @@ mod tests {
             },
             &mut |url| {
                 assert_eq!(url, "https://ua-auto-config.xn--bcher-kva.example/.well-known/user-agent-configuration.json");
-                Some(http::Response { status: 200, body: body.to_vec(), ..http::Response::default() })
+                Some(json_response(body))
             },
         )
         .unwrap();
@@ -330,11 +351,36 @@ mod tests {
         let mut lookup = |_: &str, _: u16| vec![dns::Record::Txt(vec!["v=UAAC1; a=sha256; d=invalid".into()]), record(old), record(FULL)];
         let rules = DiscoverRules::default();
         for body in [old.as_slice(), FULL] {
-            let mut fetch = |_: &str| Some(http::Response { status: 200, body: body.to_vec(), ..http::Response::default() });
+            let mut fetch = |_: &str| Some(json_response(body));
             assert!(discover("alice@example.org", &rules, &mut lookup, &mut fetch).is_some());
         }
-        let mut fetch = |_: &str| Some(http::Response { status: 200, body: b"{}".to_vec(), ..http::Response::default() });
+        let mut fetch = |_: &str| Some(json_response(b"{}"));
         assert!(discover("alice@example.org", &rules, &mut lookup, &mut fetch).is_none());
+    }
+
+    #[test]
+    fn rejects_wrong_or_ambiguous_content_type_even_with_matching_digest() {
+        let record = dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={}", digest(FULL))]);
+        let mut lookup = |_: &str, _: u16| vec![record.clone()];
+        let rules = DiscoverRules::default();
+        for media in [None, Some("text/plain"), Some("application/jsonp"), Some("application/json, text/plain")] {
+            let mut response = json_response(FULL);
+            response.headers = media.into_iter().map(|value| ("Content-Type".into(), value.into())).collect();
+            assert!(discover("alice@example.org", &rules, &mut lookup, &mut |_| Some(response.clone())).is_none());
+        }
+        let mut response = json_response(FULL);
+        response.headers[0].1 = "Application/JSON; charset=utf-8".into();
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut |_| Some(response.clone())).is_some());
+        response.headers.push(("content-type".into(), "text/plain".into()));
+        assert!(discover("alice@example.org", &rules, &mut lookup, &mut |_| Some(response.clone())).is_none());
+    }
+
+    #[test]
+    fn published_urls_must_omit_explicit_ports() {
+        for url in ["https://mail.example.org:443/session", "https://mail.example.org:8443/session"] {
+            let body = serde_json::json!({"protocols": {"jmap": {"url": url}}}).to_string();
+            assert!(parse(&digest(body.as_bytes()), body.as_bytes()).unwrap().jmap.is_none());
+        }
     }
 
     #[test]
@@ -347,7 +393,7 @@ mod tests {
         let redirect = |target: &str| http::Response { status: 302, headers: vec![("Location".into(), target.into())], ..http::Response::default() };
         let mut fetch = |url: &str| match url {
             "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => Some(redirect("https://provider.example/config")),
-            "https://provider.example/config" => Some(http::Response { status: 200, body: FULL.to_vec(), ..http::Response::default() }),
+            "https://provider.example/config" => Some(json_response(FULL)),
             _ => panic!("unexpected fetch"),
         };
         let rules = DiscoverRules::default();
