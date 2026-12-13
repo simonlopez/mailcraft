@@ -6,6 +6,8 @@
 use super::{AccountConfig, DavSettings, DiscoverRules, Found, MAX_XML, Security, ServerConfig, jmap_host};
 use crate::{dns, http};
 
+mod oauth_public;
+
 #[derive(Debug, Default)]
 pub(super) struct Settings {
     pub(super) jmap: Option<String>,
@@ -16,6 +18,8 @@ pub(super) struct Settings {
     carddav: Option<String>,
     webdav: Option<String>,
     managesieve: Option<String>,
+    /// A metadata probe is not an authorization grant or permission to send tokens.
+    oauth_metadata: Option<&'static str>,
 }
 
 /// Read the mandatory PACC TXT tags (draft-ietf-mailmaint-pacc). Unknown tags are
@@ -97,6 +101,7 @@ fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
         carddav: url("carddav"),
         webdav: url("webdav"),
         managesieve: host("managesieve"),
+        oauth_metadata: None,
     })
 }
 
@@ -154,9 +159,18 @@ pub(super) fn discover(
                 log::debug!("PACC discovery: document digest mismatch");
                 return None;
             };
-            let settings = parse(matching, &response.body);
-            if settings.is_none() {
+            // Only a digest-matching document may nominate an OAuth issuer.
+            // Probe metadata even for OAuth-only advertisements, but do not
+            // turn those into password candidates until authorization is wired.
+            let oauth_metadata = oauth_public::probe_advertisement(&response.body, fetch);
+            let mut settings = parse(matching, &response.body);
+            if let Some(settings) = &mut settings {
+                settings.oauth_metadata = oauth_metadata;
+            } else {
                 log::debug!("PACC discovery: invalid document or unsupported authentication profile");
+            }
+            if let Some(status) = oauth_metadata {
+                log::debug!("PACC OAuth: {status}");
             }
             return settings;
         }
@@ -259,6 +273,9 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
     }
     if settings.managesieve.is_some() {
         found.source.push_str("; ManageSieve advertised");
+    }
+    if let Some(status) = settings.oauth_metadata {
+        found.source.push_str(&format!("; OAuth: {status}"));
     }
     Some(found)
 }
