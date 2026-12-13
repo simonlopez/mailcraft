@@ -152,8 +152,8 @@ impl Dav {
         self
     }
 
-    fn send_signed(&self, req: &Request) -> Result<Response> {
-        if self.origin.is_some() { http::send_jmap(req) } else { http::send(req) }
+    fn send_on_transport(&self, req: &Request) -> Result<Response> {
+        if self.origin.is_some() { http::send_pacc(req) } else { http::send(req) }
     }
 
     /// Why Google refused this session's access token (a 403 for a permission it lacks, or the
@@ -198,7 +198,7 @@ impl Dav {
                 Some(_) => {}
             }
         }
-        let resp = http::send(req)?;
+        let resp = self.send_on_transport(req)?;
         let mut held = self.guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match held.as_mut() {
             Some(g) if resp.status == 401 && g.own(&host) && guard::asks_for_password(&resp.headers) => {
@@ -237,8 +237,8 @@ impl Dav {
         }
         match &self.auth {
             Auth::Bearer(b) => match b.for_url(&req.url) {
-                Some(token) => self.send_signed(&req.clone().header("Authorization", token)),
-                None => http::send(req),
+                Some(token) => self.send_on_transport(&req.clone().header("Authorization", token)),
+                None => self.send_on_transport(req),
             },
             Auth::Password { user, password, basic } => self.send_with_password(req, user, password, basic),
         }
@@ -259,7 +259,7 @@ impl Dav {
                     None => (basic.to_string(), None),
                 }
             };
-            let resp = self.send_signed(&req.clone().header("Authorization", &auth))?;
+            let resp = self.send_on_transport(&req.clone().header("Authorization", &auth))?;
             if resp.status != 401 || tries >= 2 {
                 return Ok(resp);
             }

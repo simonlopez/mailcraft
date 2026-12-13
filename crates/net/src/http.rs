@@ -187,6 +187,18 @@ pub(crate) fn send_jmap(req: &Request) -> Result<Response> {
     follow_jmap(req, |req, url| exchange(&mut connect(url, false)?, req, url))
 }
 
+/// A PACC request scoped to an approved origin; even an unsigned request cannot
+/// cross that boundary. TLS 1.3 and certificate validation apply on every hop.
+pub(crate) fn send_pacc(req: &Request) -> Result<Response> {
+    let origin = Url::parse(&req.url)?.origin();
+    follow(req, |req, url| {
+        if url.origin() != origin {
+            return Err(NetError::Refused("the PACC service redirected outside the approved origin".into()));
+        }
+        exchange(&mut connect_tls13(url)?, req, url)
+    })
+}
+
 fn follow_jmap(req: &Request, mut once: impl FnMut(&Request, &Url) -> Result<Response>) -> Result<Response> {
     let origin = Url::parse(&req.url)?.origin();
     let authenticated = req.headers.iter().any(|(name, _)| secret_header(name));
@@ -327,6 +339,13 @@ fn connect(url: &Url, public_only: bool) -> Result<Stream> {
     if url.https { stream::tls(sock, &url.host) } else { Ok(Stream::Plain(sock)) }
 }
 
+fn connect_tls13(url: &Url) -> Result<Stream> {
+    if !url.https {
+        return Err(NetError::Tls("PACC requires HTTPS with TLS 1.3".into()));
+    }
+    stream::tls13(stream::tcp(&url.host, url.port)?, &url.host)
+}
+
 /// Write the request and read the response on an open connection.
 pub fn exchange<S: Read + Write>(s: &mut S, req: &Request, url: &Url) -> Result<Response> {
     write_request(s, req, url, false)?;
@@ -345,6 +364,12 @@ impl Conn {
     pub fn open(url: &str) -> Result<Conn> {
         let url = Url::parse(url)?;
         Ok(Conn { s: connect(&url, false)?, url, closing: false })
+    }
+
+    /// A PACC connection does not allow cleartext or TLS 1.2.
+    pub(crate) fn open_tls13(url: &str) -> Result<Conn> {
+        let url = Url::parse(url)?;
+        Ok(Conn { s: connect_tls13(&url)?, url, closing: false })
     }
 
     /// Whether this connection reaches `url`'s server.

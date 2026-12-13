@@ -200,6 +200,13 @@ pub fn tls(sock: TcpStream, host: &str) -> Result<Stream> {
     handshake(sock, host, None)
 }
 
+/// TLS 1.3 only, without account certificate exceptions, for PACC.
+pub(crate) fn tls13(sock: TcpStream, host: &str) -> Result<Stream> {
+    static CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| trust::system_verifier().and_then(trust::client_config_tls13)).clone().map_err(NetError::Tls)?;
+    secure(sock, host, config, None, true)
+}
+
 /// Whether a connection is to this computer itself (a loopback address, whatever name led there).
 pub(crate) fn on_this_computer(ip: std::net::IpAddr) -> bool {
     ip.to_canonical().is_loopback()
@@ -231,7 +238,7 @@ pub fn starttls(plain: Stream, unread: usize, host: &str, trusted: Trusted<'_>) 
 fn handshake(sock: TcpStream, host: &str, trusted: Option<Trusted<'_>>) -> Result<Stream> {
     match trusted {
         Some(trusted) => tls_checked(sock, host, trust::system_verifier().map_err(NetError::Tls)?, trusted),
-        None => secure(sock, host, tls_config()?, None),
+        None => secure(sock, host, tls_config()?, None, false),
     }
 }
 
@@ -240,12 +247,12 @@ pub(crate) fn tls_checked(sock: TcpStream, host: &str, usual: Arc<trust::Distrus
     let here = sock.peer_addr().is_ok_and(|a| on_this_computer(a.ip()));
     let check = trust::Own::new(usual, trusted, host, here);
     let config = trust::client_config(Arc::clone(&check)).map_err(NetError::Tls)?;
-    secure(sock, host, config, Some(check))
+    secure(sock, host, config, Some(check), false)
 }
 
 /// The handshake itself, `config` checking the server's certificates; `local`, the account's
 /// own check, says which certificate it refused, for the user to be asked.
-fn secure(sock: TcpStream, host: &str, config: Arc<ClientConfig>, local: Option<Arc<trust::Own>>) -> Result<Stream> {
+fn secure(sock: TcpStream, host: &str, config: Arc<ClientConfig>, local: Option<Arc<trust::Own>>, strict: bool) -> Result<Stream> {
     let name = ServerName::try_from(host.to_string()).map_err(|e| NetError::Tls(format!("{host}: {e}")))?;
     let peer = sock.peer_addr().ok();
     let conn = ClientConnection::new(config, name).map_err(|e| NetError::Tls(e.to_string()))?;
@@ -255,6 +262,7 @@ fn secure(sock: TcpStream, host: &str, config: Arc<ClientConfig>, local: Option<
         if let Err(e) = s.conn.complete_io(&mut s.sock) {
             return Err(match local.as_ref().and_then(|l| l.refused()) {
                 Some(shown) => NetError::Untrusted(Box::new(shown)),
+                None if strict => NetError::Tls(format!("{host}: TLS 1.3 connection failed: {e}")),
                 None => NetError::Tls(handshake_failed(host, &e, peer)),
             });
         }

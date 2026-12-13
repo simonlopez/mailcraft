@@ -119,6 +119,12 @@ pub(super) fn client_config<V: ServerCertVerifier + 'static>(verifier: Arc<V>) -
     Ok(Arc::new(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth()))
 }
 
+/// PACC connections may negotiate TLS 1.3 only, with the same certificate checks.
+pub(super) fn client_config_tls13<V: ServerCertVerifier + 'static>(verifier: Arc<V>) -> Result<Arc<ClientConfig>, String> {
+    let builder = ClientConfig::builder_with_provider(ring_provider()).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|e| e.to_string())?;
+    Ok(Arc::new(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth()))
+}
+
 /// Checks a chain as `verifier` checks a connection's: the server's certificate first, then the
 /// CAs it sent along. The tests' way to put a chain before a check without a handshake.
 #[cfg(test)]

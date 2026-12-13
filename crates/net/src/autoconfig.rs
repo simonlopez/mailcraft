@@ -271,7 +271,7 @@ pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
     let mut document = None;
     let jmap = discover_jmap_cached(email, rules, &mut document);
     let found = with_jmap_candidate(email, traditional, jmap);
-    match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut fetch_json)) {
+    match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut |url| fetch_json(url, true))) {
         Some(settings) => pacc::merge(email, found, &settings, legacy),
         None => found,
     }
@@ -417,9 +417,10 @@ pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate
     discover_jmap_cached(email, rules, &mut None)
 }
 
-fn fetch_json(url: &str) -> Option<crate::http::Response> {
-    let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json");
-    crate::http::Conn::open(url).ok()?.send(&request).ok()
+fn fetch_json(url: &str, pacc: bool) -> Option<crate::http::Response> {
+    let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json").header("Accept-Encoding", "identity");
+    let mut conn = if pacc { crate::http::Conn::open_tls13(url) } else { crate::http::Conn::open(url) }.ok()?;
+    conn.send(&request).ok()
 }
 
 fn discover_jmap_cached(email: &str, rules: &DiscoverRules, document: &mut Option<Option<pacc::Settings>>) -> Option<JmapCandidate> {
@@ -430,7 +431,7 @@ fn discover_jmap_with(
     email: &str,
     rules: &DiscoverRules,
     lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
-    fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
+    fetch: &mut impl FnMut(&str, bool) -> Option<crate::http::Response>,
     draw: &mut impl FnMut(u32) -> u32,
     document: &mut Option<Option<pacc::Settings>>,
 ) -> Option<JmapCandidate> {
@@ -447,18 +448,18 @@ fn discover_jmap_with(
             return None;
         }
         for address in jmap_targets(records, draw) {
-            if let Some(candidate) = probe_jmap(&address, "JMAP DNS (SRV records)", fetch) {
+            if let Some(candidate) = probe_jmap(&address, "JMAP DNS (SRV records)", &mut |url| fetch(url, false)) {
                 return Some(candidate);
             }
         }
     }
     if rules.domain {
-        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", fetch) {
+        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", &mut |url| fetch(url, false)) {
             return Some(candidate);
         }
-        let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, fetch));
+        let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, &mut |url| fetch(url, true)));
         if let Some(url) = settings.as_ref().and_then(|settings| settings.jmap.as_deref()) {
-            return probe_jmap(url, "JMAP PACC", fetch);
+            return probe_jmap(url, "JMAP PACC", &mut |url| fetch(url, true));
         }
     }
     None
@@ -515,7 +516,8 @@ mod jmap_discovery_tests {
                 assert_eq!(name, "_jmap._tcp.example.org");
                 vec![srv(10, 100, 443, "backup.example.org"), srv(0, 0, 443, "low.example.org"), srv(0, 5, 8443, "mail.example.org.")]
             },
-            &mut |url| {
+            &mut |url, strict| {
+                assert!(!strict, "SRV remains compatible with TLS 1.2");
                 asked.push(url.to_string());
                 match url {
                     "https://mail.example.org:8443/.well-known/jmap" => Some(redirect("/jmap/session")),
@@ -540,7 +542,8 @@ mod jmap_discovery_tests {
             "alice@Example.ORG",
             &DiscoverRules::default(),
             &mut |_, _| vec![srv(0, 1, 443, "bad.example.org")],
-            &mut |url| {
+            &mut |url, strict| {
+                assert!(!strict);
                 asked.push(url.to_string());
                 let body = if url.contains("bad.example.org") {
                     b"<html>not JMAP</html>".to_vec()
@@ -600,7 +603,8 @@ mod jmap_discovery_tests {
                 ("_ua-auto-config.example.org", crate::dns::TXT) => vec![pacc_record(body)],
                 _ => panic!("unexpected DNS query"),
             },
-            &mut |url| {
+            &mut |url, strict| {
+                assert_eq!(strict, url != "https://example.org/.well-known/jmap");
                 asked.push(url.to_string());
                 match url {
                     "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => {
@@ -628,7 +632,7 @@ mod jmap_discovery_tests {
                 "alice@example.org",
                 &off,
                 &mut |_, _| panic!("DNS disabled"),
-                &mut |_| panic!("domain disabled"),
+                &mut |_, _| panic!("domain disabled"),
                 &mut |_| 0,
                 &mut None,
             )
@@ -639,7 +643,7 @@ mod jmap_discovery_tests {
                 "alice@example.org",
                 &DiscoverRules::default(),
                 &mut |_, _| vec![srv(0, 0, 0, "")],
-                &mut |_| panic!("service explicitly unavailable"),
+                &mut |_, _| panic!("service explicitly unavailable"),
                 &mut |_| 0,
                 &mut None,
             )
@@ -650,7 +654,7 @@ mod jmap_discovery_tests {
                 "alice@bad.example/path",
                 &DiscoverRules::default(),
                 &mut |_, _| panic!("invalid domain"),
-                &mut |_| panic!("invalid domain"),
+                &mut |_, _| panic!("invalid domain"),
                 &mut |_| 0,
                 &mut None,
             )
