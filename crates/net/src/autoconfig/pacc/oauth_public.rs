@@ -5,6 +5,9 @@ use super::{MAX_XML, http, is_json, jmap_host};
 use crate::{NetError, Result};
 use serde_json::{Value, json};
 
+/// Account provider marker for the native PACC OAuth Public Client profile.
+pub const PROVIDER: &str = "public-client";
+
 /// Restrict the initial implementation to unambiguous HTTPS DNS URLs.
 /// In particular, do not normalize an issuer's spelling before comparing it.
 fn https(address: &str, issuer: bool) -> Option<http::Url> {
@@ -473,7 +476,7 @@ impl Discovery {
         use mailcraft_model::{AccountConfig, DavSettings, ServerConfig};
 
         let mut config = AccountConfig::guess(email);
-        config.oauth = Some(crate::oauth::public_client::PROVIDER.into());
+        config.oauth = Some(PROVIDER.into());
         config.imap = ServerConfig::default();
         config.smtp = ServerConfig::default();
         config.pop = None;
@@ -481,7 +484,7 @@ impl Discovery {
         config.dav = None;
         let mail = self.metadata.selected_scopes(&[MAIL]).is_ok();
         if mail {
-            if let Some(url) = self.services.jmap.as_ref().filter(|url| self.metadata.permits_resource(&crate::jmap::session_url(url))) {
+            if let Some(url) = self.services.jmap.as_ref().filter(|url| self.metadata.permits_resource(&mailcraft_jmap::session_url(url))) {
                 config.jmap = Some(url.clone());
                 config.jmap_tls13 = true;
             }
@@ -544,7 +547,7 @@ impl Discovery {
             if !account.jmap_tls13 || account.pop.is_some() || self.services.jmap.as_ref() != Some(jmap) {
                 return Err(denied());
             }
-            endpoints.push(crate::jmap::session_url(jmap));
+            endpoints.push(mailcraft_jmap::session_url(jmap));
             scopes.push(MAIL);
         } else if !account.is_calendar_only() {
             let (incoming, advertised) = match &account.pop {

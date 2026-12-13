@@ -19,8 +19,7 @@ pub(crate) use sasl::bearer_refused;
 pub use saved::SavedGrant;
 pub use shared::SharedGrant;
 
-/// Account provider marker for the native PACC OAuth Public Client profile.
-pub const PROVIDER: &str = "public-client";
+pub use crate::autoconfig::oauth_public::PROVIDER;
 
 /// A code accepted for this issuer and registration, consumed on exchange.
 /// Never expose it or the PKCE verifier in a debug representation.
