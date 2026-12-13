@@ -149,7 +149,7 @@ impl Metadata {
         let request = http::Request::post(&self.registration_endpoint, "application/json", payload.to_string().into_bytes(), MAX_XML)
             .header("Accept", "application/json");
         let response = send(&request)?;
-        registration_response(&response, &scopes)
+        registration_response(&response, &self.issuer, &scopes)
     }
 
     fn selected_scopes(&self, requested: &[&str]) -> Result<Vec<String>> {
@@ -207,8 +207,23 @@ pub const LOOPBACK: &str = "http://127.0.0.1/";
 /// Public client registration, not a credential or authorization grant.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Registration {
-    pub client_id: String,
-    pub scope: String,
+    issuer: String,
+    client_id: String,
+    scope: String,
+}
+
+impl Registration {
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
 }
 
 impl std::fmt::Debug for Registration {
@@ -217,7 +232,7 @@ impl std::fmt::Debug for Registration {
     }
 }
 
-fn registration_response(response: &http::Response, required: &[String]) -> Result<Registration> {
+fn registration_response(response: &http::Response, issuer: &str, required: &[String]) -> Result<Registration> {
     let invalid = || NetError::Protocol("invalid OAuth public-client registration response".into());
     if response.status != 201 || !is_json(response) || response.body.len() > MAX_XML {
         return Err(NetError::Refused(format!("OAuth client registration did not succeed (HTTP {})", response.status)));
@@ -241,7 +256,7 @@ fn registration_response(response: &http::Response, required: &[String]) -> Resu
     }
     // Never use a returned client_secret or registration access token. Do not
     // request any additional scope merely because the server registered it.
-    Ok(Registration { client_id: client_id.into(), scope: required.join(" ") })
+    Ok(Registration { issuer: issuer.into(), client_id: client_id.into(), scope: required.join(" ") })
 }
 
 /// Try OIDC only if RFC 8414 is unavailable/non-JSON, not if the successful
@@ -416,7 +431,7 @@ mod tests {
     #[test]
     fn refuses_missing_scope_changed_callback_and_incompatible_registration() {
         let required = vec![MAIL.to_string(), "offline_access".into()];
-        assert!(registration_response(&registered(&registration()), &required).is_ok());
+        assert!(registration_response(&registered(&registration()), "https://auth.example.org", &required).is_ok());
         for (key, value) in [
             ("client_id", json!("")),
             ("redirect_uris", json!(["https://other.example.org/callback"])),
@@ -427,9 +442,9 @@ mod tests {
         ] {
             let mut bad = registration();
             bad[key] = value;
-            assert!(registration_response(&registered(&bad), &required).is_err(), "{key}");
+            assert!(registration_response(&registered(&bad), "https://auth.example.org", &required).is_err(), "{key}");
         }
-        assert!(registration_response(&response(&registration()), &required).is_err());
+        assert!(registration_response(&response(&registration()), "https://auth.example.org", &required).is_err());
     }
 
     #[test]
