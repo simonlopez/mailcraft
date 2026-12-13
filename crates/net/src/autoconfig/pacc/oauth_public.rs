@@ -390,6 +390,120 @@ pub(super) fn probe_advertisement(body: &[u8], fetch: &mut impl FnMut(&str) -> O
     Some(if issuer.is_some_and(|issuer| metadata_available(issuer, fetch)) { "metadata validated" } else { "metadata unavailable or invalid" })
 }
 
+
+/// A digest-checked OAuth-only or mixed PACC advertisement, with validated
+/// authorization metadata and resolved username endpoint. Still a candidate:
+/// its services must be explicitly selected before registration or resume.
+#[derive(Debug)]
+pub struct Discovery {
+    services: super::Settings,
+    metadata: Metadata,
+    identity: UsernameEndpoint,
+}
+
+/// Selected endpoints and service scopes in deterministic order. Bare names
+/// are used only for the PACC implicit-TLS native mail protocols.
+pub struct Selection {
+    pub endpoints: Vec<String>,
+    pub scopes: Vec<&'static str>,
+}
+
+impl Discovery {
+    /// Fresh discovery does not register a client or send any credentials.
+    pub fn discover(email: &str, rules: &mailcraft_model::DiscoverRules) -> crate::Result<Self> {
+        Self::discover_with(
+            email,
+            rules,
+            &mut crate::dns::lookup,
+            &mut |url| super::super::fetch_json(url, true),
+            http::send_pacc_once,
+        )
+    }
+
+    fn discover_with(
+        email: &str,
+        rules: &mailcraft_model::DiscoverRules,
+        lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
+        fetch: &mut impl FnMut(&str) -> Option<http::Response>,
+        identity_fetch: impl FnMut(&http::Request) -> crate::Result<http::Response>,
+    ) -> crate::Result<Self> {
+        let missing = || NetError::Refused("no validated PACC public-client OAuth advertisement".into());
+        let (_, body) = super::verified_document(email, rules, lookup, fetch).ok_or_else(missing)?;
+        let document: Value = serde_json::from_slice(&body).map_err(|_| missing())?;
+        let services = super::parse_protocols(&document).ok_or_else(missing)?;
+        let oauth = document.get("authentication").and_then(|a| a.get("oauth-public")).ok_or_else(missing)?;
+        let issuer = oauth.get("issuer").and_then(Value::as_str).ok_or_else(missing)?;
+        let username = oauth.get("usernameEndpoint").and_then(Value::as_str).ok_or_else(missing)?;
+        let metadata = metadata_with(issuer, fetch).ok_or_else(missing)?;
+        let identity = metadata.username_endpoint_with(username, identity_fetch)?;
+        Ok(Self { services, metadata, identity })
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub fn identity(&self) -> &UsernameEndpoint {
+        &self.identity
+    }
+
+    /// Check the exact selected service addresses against fresh discovery.
+    /// No replacement service, fallback or same-origin path substitution is
+    /// accepted, even when the issuer lists a broader protected resource.
+    pub fn selection(&self, account: &mailcraft_model::AccountConfig) -> crate::Result<Selection> {
+        let denied = || NetError::Refused("selected OAuth service no longer matches the PACC advertisement".into());
+        if account.graph.is_some() || account.ews.is_some() {
+            return Err(denied());
+        }
+        let mut endpoints = Vec::new();
+        let mut scopes = Vec::new();
+        if let Some(jmap) = &account.jmap {
+            if !account.jmap_tls13 || account.pop.is_some() || self.services.jmap.as_ref() != Some(jmap) {
+                return Err(denied());
+            }
+            endpoints.push(crate::jmap::session_url(jmap));
+            scopes.push(MAIL);
+        } else if !account.is_calendar_only() {
+            let (incoming, advertised) = match &account.pop {
+                Some(pop) => (pop, &self.services.pop),
+                None => (&account.imap, &self.services.imap),
+            };
+            if advertised.as_ref() != Some(incoming)
+                || self.services.submit.as_ref() != Some(&account.smtp)
+                || !account.pacc_mail_tls13.contains(incoming)
+                || !account.pacc_mail_tls13.contains(&account.smtp)
+                || account.smtp_username.is_some()
+                || !account.sign_in.is_automatic()
+                || !account.smtp_sign_in.is_automatic()
+            {
+                return Err(denied());
+            }
+            endpoints.extend([incoming.host.clone(), account.smtp.host.clone()]);
+            scopes.push(MAIL);
+        }
+        if let Some(dav) = &account.dav {
+            if dav.username.is_some() || (!dav.caldav.is_empty() || !dav.carddav.is_empty()) && account.pacc_dav_tls13.as_ref() != Some(dav) {
+                return Err(denied());
+            }
+            for (address, advertised, scope) in [(&dav.caldav, &self.services.caldav, CALENDARS), (&dav.carddav, &self.services.carddav, CONTACTS)] {
+                if address.is_empty() {
+                    continue;
+                }
+                if advertised.as_ref() != Some(address) {
+                    return Err(denied());
+                }
+                endpoints.push(address.clone());
+                scopes.push(scope);
+            }
+        }
+        self.metadata.selected_scopes(&scopes)?;
+        let mut checked: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+        checked.push(self.identity.address());
+        self.metadata.resource_indicators(&checked)?;
+        Ok(Selection { endpoints, scopes })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +543,46 @@ mod tests {
 
     fn registered(value: &Value) -> http::Response {
         http::Response { status: 201, ..response(value) }
+    }
+
+    #[test]
+    fn public_discovery_requires_digest_and_exact_selected_services() {
+        let issuer = "https://auth.example.org";
+        let document = json!({
+            "protocols": { "jmap": { "url": "https://mail.example.org/jmap/session" } },
+            "authentication": { "password": false, "oauth-public": { "issuer": issuer, "usernameEndpoint": "https://mail.example.org/jmap" } }
+        });
+        let digest = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &response(&document).body).as_ref());
+        let mut lookup = |_: &str, _: u16| vec![crate::dns::Record::Txt(vec![format!("v=UAAC1; a=sha256; d={digest}")])];
+        let mut fetch = |url: &str| {
+            if url.starts_with("https://ua-auto-config.example.org/") { Some(response(&document)) } else { Some(response(&metadata(issuer))) }
+        };
+        let discovered = Discovery::discover_with("alice@example.org", &Default::default(), &mut lookup, &mut fetch, |req| {
+            assert_eq!(req.url, "https://mail.example.org/jmap");
+            assert!(req.headers.iter().all(|(name, _)| !name.eq_ignore_ascii_case("Authorization")));
+            Ok(http::Response { status: 401, ..Default::default() })
+        })
+        .unwrap();
+        let mut account = mailcraft_model::AccountConfig {
+            jmap: Some("https://mail.example.org/jmap/session".into()),
+            jmap_tls13: true,
+            ..Default::default()
+        };
+        let selected = discovered.selection(&account).unwrap();
+        assert_eq!(selected.endpoints, ["https://mail.example.org/jmap/session"]);
+        assert_eq!(selected.scopes, [MAIL]);
+        account.jmap = Some("https://mail.example.org/jmap/other".into());
+        assert!(discovered.selection(&account).is_err());
+        assert!(
+            Discovery::discover_with(
+                "alice@example.org",
+                &Default::default(),
+                &mut |_, _| Vec::new(),
+                &mut |_| panic!("no verified document"),
+                |_| panic!("no verified identity"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

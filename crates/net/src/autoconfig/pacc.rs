@@ -79,6 +79,11 @@ fn parse(expected: &str, body: &[u8]) -> Option<Settings> {
     {
         return None;
     }
+    parse_protocols(&document)
+}
+
+/// Shared service validation, independent of the selected authentication profile.
+fn parse_protocols(document: &serde_json::Value) -> Option<Settings> {
     let protocols = document.get("protocols")?.as_object()?;
     let url = |kind: &str| {
         let address = protocols.get(kind)?.get("url")?.as_str()?;
@@ -119,6 +124,31 @@ pub(super) fn discover(
     lookup: &mut impl FnMut(&str, u16) -> Vec<dns::Record>,
     fetch: &mut impl FnMut(&str) -> Option<http::Response>,
 ) -> Option<Settings> {
+    let (matching, body) = verified_document(email, rules, lookup, fetch)?;
+    // Only a digest-matching document may nominate an OAuth issuer.
+    // Probe metadata even for OAuth-only advertisements, but do not
+    // turn those into password candidates until authorization is wired.
+    let oauth_metadata = oauth_public::probe_advertisement(&body, fetch);
+    let mut settings = parse(&matching, &body);
+    if let Some(settings) = &mut settings {
+        settings.oauth_metadata = oauth_metadata;
+    } else {
+        log::debug!("PACC discovery: invalid document or unsupported authentication profile");
+    }
+    if let Some(status) = oauth_metadata {
+        log::debug!("PACC OAuth: {status}");
+    }
+    settings
+}
+
+/// Fetch the exact digest-checked document, including OAuth-only documents.
+/// No credentials, registration or token requests are made here.
+fn verified_document(
+    email: &str,
+    rules: &DiscoverRules,
+    lookup: &mut impl FnMut(&str, u16) -> Vec<dns::Record>,
+    fetch: &mut impl FnMut(&str) -> Option<http::Response>,
+) -> Option<(String, Vec<u8>)> {
     if !rules.dns || !rules.domain {
         return None;
     }
@@ -159,20 +189,7 @@ pub(super) fn discover(
                 log::debug!("PACC discovery: document digest mismatch");
                 return None;
             };
-            // Only a digest-matching document may nominate an OAuth issuer.
-            // Probe metadata even for OAuth-only advertisements, but do not
-            // turn those into password candidates until authorization is wired.
-            let oauth_metadata = oauth_public::probe_advertisement(&response.body, fetch);
-            let mut settings = parse(matching, &response.body);
-            if let Some(settings) = &mut settings {
-                settings.oauth_metadata = oauth_metadata;
-            } else {
-                log::debug!("PACC discovery: invalid document or unsupported authentication profile");
-            }
-            if let Some(status) = oauth_metadata {
-                log::debug!("PACC OAuth: {status}");
-            }
-            return settings;
+            return Some((matching.clone(), response.body));
         }
         log::debug!("PACC discovery: HTTP status {}, unexpected media type or document too large", response.status);
         return None;
