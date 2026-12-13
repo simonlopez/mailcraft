@@ -306,10 +306,10 @@ mod tests {
         .unwrap();
         assert_eq!(asked, [start, target]);
         assert_eq!(resolved, (target.into(), "password available"));
-        assert!(probe_pacc_with(start, |req| {
-            Ok(if req.url == start { redirect(target) } else { Response { status: 207, ..Default::default() } })
-        })
-        .is_err());
+        assert!(
+            probe_pacc_with(start, |req| { Ok(if req.url == start { redirect(target) } else { Response { status: 207, ..Default::default() } }) })
+                .is_err()
+        );
     }
 
     #[test]

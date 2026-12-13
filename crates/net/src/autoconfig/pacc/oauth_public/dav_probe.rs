@@ -96,11 +96,13 @@ mod tests {
             "https://calendar.example.org/dav-other/",
         ] {
             let mut requests = 0;
-            assert!(resolve(&metadata, initial, CALENDARS, |_| {
-                requests += 1;
-                Ok(redirect(to))
-            })
-            .is_err());
+            assert!(
+                resolve(&metadata, initial, CALENDARS, |_| {
+                    requests += 1;
+                    Ok(redirect(to))
+                })
+                .is_err()
+            );
             assert_eq!(requests, 1, "{to}");
         }
         assert!(resolve(&metadata, initial, "unadvertised-scope", |_| panic!("unapproved scope probed")).is_err());
@@ -112,11 +114,13 @@ mod tests {
         let metadata = metadata();
         let start = "https://calendar.example.org/dav/";
         let mut requests = 0;
-        assert!(resolve(&metadata, start, CALENDARS, |_| {
-            requests += 1;
-            Ok(redirect("/dav/"))
-        })
-        .is_err());
+        assert!(
+            resolve(&metadata, start, CALENDARS, |_| {
+                requests += 1;
+                Ok(redirect("/dav/"))
+            })
+            .is_err()
+        );
         assert_eq!(requests, http::MAX_REDIRECTS + 1);
         for status in [200, 403, 404, 500] {
             assert!(resolve(&metadata, start, CALENDARS, |_| Ok(http::Response { status, ..Default::default() })).is_err());

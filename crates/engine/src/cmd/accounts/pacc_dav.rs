@@ -13,9 +13,7 @@ pub(super) fn approve_redirect(v: &Value, discovered: Option<&AccountConfig>, co
     }
     let approved = |address: &str| {
         address.is_empty()
-            || v.get("paccDavApproved")
-                .and_then(Value::as_array)
-                .is_some_and(|urls| urls.iter().any(|url| url.as_str() == Some(address)))
+            || v.get("paccDavApproved").and_then(Value::as_array).is_some_and(|urls| urls.iter().any(|url| url.as_str() == Some(address)))
     };
     let incoming = config.pop.as_ref().unwrap_or(&config.imap);
     if config.oauth.is_some()
