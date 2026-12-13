@@ -138,7 +138,16 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         return !cancel;
     }
     let running = f.check.running(s);
+    let partial = f.found_source.as_deref().is_some_and(|s| s.starts_with("PACC (partial)"));
+    let complete = if partial && f.kind.imap_or_pop() {
+        let (host, port) = if f.kind == AccountKind::Pop { (&f.pop_host, &f.pop_port) } else { (&f.imap_host, &f.imap_port) };
+        let valid = |host: &str, port: &str| !host.trim().is_empty() && port.trim().parse::<u16>().is_ok_and(|p| p > 0);
+        valid(host, port) && valid(&f.smtp_host, &f.smtp_port)
+    } else {
+        true
+    };
     let ready = !running
+        && complete
         && !consumer
         && !f.email.trim().is_empty()
         && !f.password.is_empty()
@@ -150,7 +159,7 @@ pub(super) fn add_account(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tok
         if f.kind == AccountKind::Imap && f.imap_host.is_empty() && f.found_for.is_none() {
             f.guess();
         }
-        if f.kind == AccountKind::Pop && f.pop_host.trim().is_empty() {
+        if !partial && f.kind == AccountKind::Pop && f.pop_host.trim().is_empty() {
             f.guess_pop();
         }
         f.error = None;
@@ -209,6 +218,11 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
                     f.pop_port = p.port.to_string();
                     f.pop_security = p.security;
                 }
+                None if source.starts_with("PACC (partial)") => {
+                    f.pop_host.clear();
+                    f.pop_port = "995".into();
+                    f.pop_security = Security::Tls;
+                }
                 None => f.guess_pop(),
             }
             let username = if c.username.eq_ignore_ascii_case(&email) { String::new() } else { c.username.clone() };
@@ -221,6 +235,9 @@ fn basics(ui: &mut Ui, f: &mut AccountForm, s: &Session, said: &Said, acts: &mut
             (f.found_caldav, f.found_carddav) = (dav.caldav, dav.carddav);
             f.found_for = Some(email.clone());
             f.found_source = Some(source.clone());
+            if source.starts_with("PACC (partial)") {
+                f.advanced = true;
+            }
             if !f.kind_chosen && f.kind == AccountKind::Imap && c.jmap.is_none() && c.imap.host.is_empty() && c.pop.is_some() {
                 f.select_kind(AccountKind::Pop);
             }
@@ -315,7 +332,10 @@ fn server_settings(ui: &mut Ui, f: &mut AccountForm, s: &Session, t: &Tokens, sa
         if chosen != f.kind {
             f.kind_chosen = true;
             f.select_kind(chosen);
-            if chosen == AccountKind::Pop && f.pop_host.is_empty() {
+            if chosen == AccountKind::Pop
+                && f.pop_host.is_empty()
+                && !f.found_source.as_deref().is_some_and(|s| s.starts_with("PACC (partial)"))
+            {
                 f.guess_pop();
             }
         }
@@ -480,10 +500,11 @@ fn found_note(ui: &mut Ui, f: &AccountForm, s: &Session, t: &Tokens) {
             ui.add_space(4.0);
             about(ui, t, tl!("No published IMAP/SMTP settings: check the server names under Server settings."));
         }
-        (Some(_), _) if f.found_for.as_deref() == Some(email.as_str()) => {
+        (Some(source), _) if f.found_for.as_deref() == Some(email.as_str()) => {
             ui.add_space(4.0);
             let domain = email.rsplit_once('@').map_or(email.as_str(), |(_, d)| d);
             about(ui, t, &tf!("Found the server settings for {domain}.", domain = domain));
+            about(ui, t, source);
         }
         (_, Some(None)) => {
             ui.add_space(4.0);

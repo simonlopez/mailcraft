@@ -124,22 +124,46 @@ pub(super) fn discover(
     let domain = jmap_host(domain)?;
     let expected = expected_digests(lookup(&format!("_ua-auto-config.{domain}"), dns::TXT));
     if expected.is_empty() {
+        log::debug!("PACC discovery: no valid UAAC1 SHA-256 TXT record");
         return None;
     }
     let mut address = format!("https://ua-auto-config.{domain}/.well-known/user-agent-configuration.json");
     for _ in 0..=http::MAX_REDIRECTS {
-        let response = fetch(&address)?;
-        if let Some(next) = http::next_hop(&http::Url::parse(&address).ok()?, &response).ok()? {
-            address = https_url(&format!("{}{}", next.origin(), next.path))?;
-            continue;
+        let Some(response) = fetch(&address) else {
+            log::debug!("PACC discovery: HTTPS request failed");
+            return None;
+        };
+        match http::next_hop(&http::Url::parse(&address).ok()?, &response) {
+            Ok(Some(next)) => {
+                let Some(next) = https_url(&format!("{}{}", next.origin(), next.path)) else {
+                    log::debug!("PACC discovery: unsafe redirect");
+                    return None;
+                };
+                address = next;
+                continue;
+            }
+            Err(_) => {
+                log::debug!("PACC discovery: invalid redirect");
+                return None;
+            }
+            Ok(None) => {}
         }
         if response.status == 200 && is_json(&response) && response.body.len() <= MAX_XML {
             let actual = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, &response.body).as_ref());
-            let matching = expected.iter().find(|digest| digest.as_str() == actual)?;
-            return parse(matching, &response.body);
+            let Some(matching) = expected.iter().find(|digest| digest.as_str() == actual) else {
+                log::debug!("PACC discovery: document digest mismatch");
+                return None;
+            };
+            let settings = parse(matching, &response.body);
+            if settings.is_none() {
+                log::debug!("PACC discovery: invalid document or unsupported authentication profile");
+            }
+            return settings;
         }
+        log::debug!("PACC discovery: HTTP status {}, unexpected media type or document too large", response.status);
         return None;
     }
+    log::debug!("PACC discovery: redirect limit reached");
     None
 }
 
@@ -147,9 +171,11 @@ pub(super) fn discover(
 /// PACC mail pairs over guesses. A PACC URL is never itself a verified JMAP session.
 pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, legacy: bool) -> Option<Found> {
     let complete = settings.submit.is_some() && (settings.imap.is_some() || settings.pop.is_some());
+    let has_mail = settings.imap.is_some() || settings.pop.is_some() || settings.submit.is_some();
+    let partial = has_mail && !complete && !legacy;
     let mut found = match found {
         Some(found) => found,
-        None if complete => Found { config: AccountConfig::guess(email), source: "PACC".into() },
+        None if has_mail => Found { config: AccountConfig::guess(email), source: "PACC".into() },
         None => return None,
     };
     if found.source.starts_with("your organisation") || !found.config.username.eq_ignore_ascii_case(email.trim()) {
@@ -161,7 +187,18 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
     if c.jmap.is_some() && c.jmap == settings.jmap {
         c.jmap_tls13 = true;
     }
-    if let Some(submit) = &settings.submit {
+    if partial {
+        // With no discovered legacy pair, do not mix verified endpoints with guesses.
+        // Leave unknown server names empty; the wizard must ask for the missing settings.
+        c.imap = settings.imap.clone().unwrap_or_default();
+        c.pop = settings.pop.clone();
+        c.smtp = settings.submit.clone().unwrap_or_default();
+        found.source = if found.source.starts_with("guessed IMAP/SMTP settings") {
+            found.source.replacen("guessed IMAP/SMTP settings", "PACC (partial)", 1)
+        } else {
+            "PACC (partial)".into()
+        };
+    } else if let Some(submit) = &settings.submit {
         if let Some(imap) = &settings.imap {
             if &c.smtp != submit {
                 c.pop = None;
@@ -302,6 +339,35 @@ mod tests {
         let original = Found { config: AccountConfig::guess("alice@example.org"), source: "DNS".into() };
         let merged = merge("alice@example.org", Some(original.clone()), &settings, true).unwrap();
         assert_eq!(merged.config, original.config, "do not combine POP with a different provider's submission server");
+    }
+
+    #[test]
+    fn partial_mail_advertisements_do_not_invent_servers_or_replace_legacy_pairs() {
+        let email = "alice@example.org";
+        for (body, imap, pop, smtp) in [
+            (r#"{"protocols":{"imap":{"host":"mail.example.org"}}}"#, true, false, false),
+            (r#"{"protocols":{"pop3":{"host":"mail.example.org"}}}"#, false, true, false),
+            (r#"{"protocols":{"submit":{"host":"mail.example.org"}}}"#, false, false, true),
+        ] {
+            let settings = parse(&digest(body.as_bytes()), body.as_bytes()).unwrap();
+            let found = merge(email, None, &settings, false).unwrap();
+            assert_eq!(found.source, "PACC (partial)");
+            assert_eq!(!found.config.imap.host.is_empty(), imap);
+            assert_eq!(found.config.pop.is_some(), pop);
+            assert_eq!(!found.config.smtp.host.is_empty(), smtp);
+            assert_eq!(found.config.pacc_mail_tls13.len(), 1);
+            let original = Found { config: AccountConfig::guess(email), source: "DNS".into() };
+            assert_eq!(merge(email, Some(original.clone()), &settings, true).unwrap(), original);
+        }
+        let body = br#"{"protocols":{"submit":{"host":"mail.example.org"}}}"#;
+        let settings = parse(&digest(body), body).unwrap();
+        let mut config = AccountConfig::guess(email);
+        config.jmap = Some("https://mail.example.org/session".into());
+        let original = Found { config, source: "guessed IMAP/SMTP settings; JMAP DNS".into() };
+        let merged = merge(email, Some(original), &settings, false).unwrap();
+        assert_eq!(merged.source, "PACC (partial); JMAP DNS");
+        assert_eq!(merged.config.jmap.as_deref(), Some("https://mail.example.org/session"));
+        assert!(merged.config.imap.host.is_empty());
     }
 
     #[test]

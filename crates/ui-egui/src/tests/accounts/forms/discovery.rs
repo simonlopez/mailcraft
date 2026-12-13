@@ -130,6 +130,29 @@ fn pop_only_discovery_selects_pop_without_overriding_explicit_imap() {
 }
 
 #[test]
+fn partial_pacc_keeps_missing_servers_empty_until_entered_manually() {
+    let mut s = session();
+    let mut config = AccountConfig::guess("zoe@example.org");
+    config.imap = ServerConfig { host: "mail.provider.example".into(), port: 993, security: Security::Tls };
+    config.smtp = ServerConfig::default();
+    s.discovered.insert("zoe@example.org".into(), Some((Some(config), "PACC (partial)".into())));
+    let mut d = add("zoe@example.org", false, |_| {});
+    let l = look(&s, &mut d, Some("Connect"));
+    assert_eq!(l.params["imapHost"], "mail.provider.example");
+    assert_eq!(l.params["smtpHost"], "");
+    assert!(!l.acts.iter().any(|a| a.starts_with("submit account.")));
+    assert!(l.has("PACC (partial)"));
+    let l = look(&s, &mut d, Some("IMAP and SMTP › POP and SMTP"));
+    assert_eq!(l.params["popHost"], "");
+    if let Dialog::AddAccount(f) = &mut d {
+        f.pop_host = "pop.provider.example".into();
+        f.smtp_host = "smtp.provider.example".into();
+        f.smtp_port = "465".into();
+    }
+    assert!(look(&s, &mut d, Some("Connect")).acts.iter().any(|a| a.starts_with("submit account.check")));
+}
+
+#[test]
 fn discovered_dav_is_not_forwarded_after_manual_server_or_address_changes() {
     let mut s = session();
     let mut config = AccountConfig::guess("zoe@example.org");
