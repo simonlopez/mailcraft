@@ -177,6 +177,9 @@ impl Client<Stream> {
     /// Connect and read the greeting, upgrading with STARTTLS when configured: `trusted` is what
     /// the account trusts besides the usual authorities ([`stream::tls_trusting`]).
     pub fn connect_trusting(cfg: &ServerConfig, trusted: stream::Trusted<'_>) -> Result<Client<Stream>> {
+        if trusted.tls13 && cfg.security != mailcraft_model::Security::Tls {
+            return Err(NetError::Tls("PACC IMAP requires implicit TLS 1.3".into()));
+        }
         let sock = stream::tcp(&cfg.host, cfg.port)?;
         match cfg.security {
             mailcraft_model::Security::Tls => Client::from_stream(stream::tls_trusting(sock, &cfg.host, trusted)?),

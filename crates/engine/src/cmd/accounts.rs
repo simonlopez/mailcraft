@@ -325,13 +325,11 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         .or_else(|| (graph.is_some() && password.as_deref().is_none_or(str::is_empty)).then(|| "microsoft".to_string()));
     // Only the discovery result for this address and the selected Session URL can
     // supply automatic DAV alternatives. Manual URLs and the browser remain separate.
-    let discovered_jmap = jmap.as_ref().and_then(|endpoint| {
-        if s.jmap_only {
-            return None;
-        }
-        let Some(Some((Some(discovered), _))) = s.discovered.get(&email.trim().to_ascii_lowercase()) else { return None };
-        (discovered.jmap.as_ref() == Some(endpoint)).then_some(discovered)
-    });
+    let discovered = match s.discovered.get(&email.trim().to_ascii_lowercase()) {
+        Some(Some((Some(config), _))) if !s.jmap_only => Some(config),
+        _ => None,
+    };
+    let discovered_jmap = discovered.filter(|c| jmap.is_some() && c.jmap == jmap);
     let jmap_tls13 = discovered_jmap.is_some_and(|c| c.jmap_tls13);
     let jmap_dav_fallback = discovered_jmap.and_then(|c| c.jmap_dav_fallback.clone());
     let config = AccountConfig {
@@ -341,6 +339,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         username: p::str(v, "username").map(str::to_string).unwrap_or(guess.username.clone()),
         imap: if plain || pop.is_some() { ServerConfig::default() } else { server(v, "imap", &guess.imap)? },
         smtp: if plain { ServerConfig::default() } else { server(v, "smtp", &guess.smtp)? },
+        pacc_mail_tls13: if plain { Vec::new() } else { discovered.map_or_else(Vec::new, |c| c.pacc_mail_tls13.clone()) },
         smtp_username: None,
         sign_in: mailcraft_model::SignInMethod::default(),
         smtp_sign_in: mailcraft_model::SignInMethod::default(),
@@ -404,6 +403,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     }
     // The outgoing server's own sign-in (IMAP or POP with SMTP).
     let mut config = config;
+    config.retain_pacc_mail_tls13();
     sign_in_methods(v, &mut config)?;
     let smtp_password = smtp_sign_in(v, &mut config, true)?;
     // `pst`: an existing data file whose mail comes into the account first. Checked before the
@@ -612,6 +612,7 @@ pub(super) fn updated_account(s: &Session, v: &Value) -> Result<(AccountConfig, 
     if let Some(on) = p::bool(v, "onlineOnly") {
         c.online_only = on;
     }
+    c.retain_pacc_mail_tls13();
     sign_in_methods(v, &mut c)?;
     let smtp_password = smtp_sign_in(v, &mut c, false)?;
     // A server's own certificate trusted as the changed settings were checked: added to those

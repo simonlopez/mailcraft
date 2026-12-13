@@ -80,6 +80,20 @@ fn discovered_jmap_dav_fallback_is_saved_separately_and_not_used_for_manual_sess
 }
 
 #[test]
+fn pacc_mail_policy_follows_only_selected_unchanged_endpoints() {
+    let mut s = Session::blank();
+    let email = "alice@example.org";
+    let mut found = mailcraft_model::AccountConfig::guess(email);
+    found.pacc_mail_tls13 = vec![found.imap.clone(), found.smtp.clone()];
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
+    let args = json!({"email": email, "password": "pw", "imapHost": found.imap.host, "smtpHost": found.smtp.host});
+    let id = s.run("account.add", &args).unwrap()["account"].as_str().unwrap().to_string();
+    assert_eq!(s.account(&id).unwrap().config.pacc_mail_tls13, found.pacc_mail_tls13);
+    s.run("account.update", &json!({"account": id, "imapHost": "manual.example.org"})).unwrap();
+    assert_eq!(s.account(&id).unwrap().config.pacc_mail_tls13, vec![found.smtp.clone()]);
+}
+
+#[test]
 fn oauth_accounts_sign_in_through_the_browser() {
     let store = temp("oauth");
     let mut s = Session::open(Some(store.clone()), mailcraft_model::dates::Clock::new(NOW, 0));

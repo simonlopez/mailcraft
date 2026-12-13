@@ -244,6 +244,10 @@ fn handshake(sock: TcpStream, host: &str, trusted: Option<Trusted<'_>>) -> Resul
 
 /// [`tls_trusting`], the usual check being `usual` (the system's, or a test's stand-in for it).
 pub(crate) fn tls_checked(sock: TcpStream, host: &str, usual: Arc<trust::Distrusting>, trusted: Trusted<'_>) -> Result<Stream> {
+    if trusted.tls13 {
+        let config = trust::client_config_tls13(usual).map_err(NetError::Tls)?;
+        return secure(sock, host, config, None, true);
+    }
     let here = sock.peer_addr().is_ok_and(|a| on_this_computer(a.ip()));
     let check = trust::Own::new(usual, trusted, host, here);
     let config = trust::client_config(Arc::clone(&check)).map_err(NetError::Tls)?;

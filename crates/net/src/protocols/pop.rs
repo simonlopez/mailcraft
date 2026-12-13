@@ -155,6 +155,9 @@ impl Client<Stream> {
     /// Connect as the server settings say (no sign-in yet): `trusted` is what the account trusts
     /// besides the usual authorities ([`stream::tls_trusting`]).
     pub fn connect_trusting(cfg: &ServerConfig, trusted: stream::Trusted<'_>) -> Result<Client<Stream>> {
+        if trusted.tls13 && cfg.security != Security::Tls {
+            return Err(NetError::Tls("PACC POP requires implicit TLS 1.3".into()));
+        }
         let sock = stream::tcp(&cfg.host, cfg.port)?;
         match cfg.security {
             Security::Tls => Client::greet(stream::tls_trusting(sock, &cfg.host, trusted)?),
@@ -381,7 +384,7 @@ fn auth(e: &NetError) -> NetError {
 pub fn open(acc: &AccountConfig, secret: &str) -> Result<Client<Stream>> {
     let cfg = acc.pop.as_ref().ok_or_else(|| proto("not a POP account"))?;
     let user = acc.login_name();
-    let mut c = Client::connect_trusting(cfg, stream::Trusted::of(acc))?;
+    let mut c = Client::connect_trusting(cfg, stream::Trusted::for_server(acc, cfg))?;
     if acc.oauth.is_some() {
         c.login_xoauth2(user, secret)?;
     } else {

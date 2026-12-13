@@ -156,6 +156,14 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
             c.pop = Some(pop.clone());
         }
     }
+    // Record only endpoints that actually came from, or match, the verified
+    // document. The engine retains the entries for the selected protocol.
+    c.pacc_mail_tls13.clear();
+    for server in [&settings.imap, &settings.pop, &settings.submit].into_iter().flatten() {
+        if (server == &c.imap || c.pop.as_ref() == Some(server) || server == &c.smtp) && !c.pacc_mail_tls13.contains(server) {
+            c.pacc_mail_tls13.push(server.clone());
+        }
+    }
     // Discovered DAV addresses aren't shown in the traditional mail wizard. Limit
     // them to the incoming mail host rather than forwarding credentials to a new host.
     let mail_host = if c.imap.host.is_empty() { c.pop.as_ref().map_or("", |pop| pop.host.as_str()) } else { c.imap.host.as_str() };
@@ -220,6 +228,7 @@ mod tests {
         assert_eq!(found.config.imap, ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls });
         assert_eq!(found.config.smtp, ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls });
         assert_eq!(found.config.pop, Some(ServerConfig { host: "mail.example.org".into(), port: 995, security: Security::Tls }));
+        assert_eq!(found.config.pacc_mail_tls13.len(), 3);
         let dav = found.config.dav.unwrap();
         assert_eq!(dav.caldav, "https://mail.example.org/dav/cal/");
         assert_eq!(dav.carddav, "https://mail.example.org/dav/card/");

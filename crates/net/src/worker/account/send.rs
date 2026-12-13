@@ -336,7 +336,8 @@ impl Worker {
             None => (self.acc.login_name().to_string(), self.secret()?),
         };
         let sign_in = smtp::SignIn { user: &user, password: &secret, oauth: self.acc.oauth.is_some(), method: self.acc.smtp_sign_in };
-        let sent = smtp::send_trusting(&self.acc.smtp, sign_in, from, recipients, raw, crate::stream::Trusted::of(&self.acc));
+        let trusted = crate::stream::Trusted::for_server(&self.acc, &self.acc.smtp);
+        let sent = smtp::send_trusting(&self.acc.smtp, sign_in, from, recipients, raw, trusted);
         sent.map_err(|e| match e {
             NetError::Auth(m) if self.acc.oauth.as_deref() == Some("microsoft") => NetError::Auth(microsoft_refusal(&m, &self.granted())),
             e => e,

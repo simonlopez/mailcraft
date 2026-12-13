@@ -117,6 +117,9 @@ pub fn sign_in_only(server: &ServerConfig, sign_in: SignIn<'_>, trusted: Trusted
 /// The connection made, secured as `server` says (from the start, or by STARTTLS), greeted and
 /// asked what it offers: ready to sign in.
 fn open(server: &ServerConfig, recipients: &[String], trust: &Trust<'_>) -> Result<(Conn<Stream>, Offers)> {
+    if trust.trusted.tls13 && server.security != Security::Tls {
+        return Err(NetError::Tls("PACC submission requires implicit TLS 1.3".into()));
+    }
     let host = server.host.as_str();
     let sock = crate::stream::tcp(host, server.port)?;
     // Greeted with this computer's own address on the way to the server (#50).

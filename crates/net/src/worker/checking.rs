@@ -50,7 +50,7 @@ pub(crate) fn settings(account: &AccountConfig, password: &str, smtp_password: O
             None => (account.login_name(), password),
         };
         let sign_in = crate::smtp::SignIn { user, password: secret, oauth: false, method: account.smtp_sign_in };
-        checked(crate::smtp::sign_in_only(&account.smtp, sign_in, crate::stream::Trusted::of(account)))
+        checked(crate::smtp::sign_in_only(&account.smtp, sign_in, crate::stream::Trusted::for_server(account, &account.smtp)))
     };
     (incoming, outgoing)
 }
@@ -72,7 +72,7 @@ fn incoming(acc: &AccountConfig, secret: &str) -> Result<()> {
         jmap::Client::connect_with_tls(url, user, secret, false, acc.jmap_tls13)?;
         return Ok(());
     }
-    let mut c = Client::connect_trusting(&acc.imap, crate::stream::Trusted::of(acc))?;
+    let mut c = Client::connect_trusting(&acc.imap, crate::stream::Trusted::for_server(acc, &acc.imap))?;
     c.login_as(user, secret, acc.sign_in)?;
     c.logout();
     Ok(())

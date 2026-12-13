@@ -127,6 +127,10 @@ pub struct AccountConfig {
     pub username: String,
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
+    /// Exact implicit-TLS mail endpoints obtained from a digest-checked PACC document.
+    /// Require TLS 1.3 and normal certificate validation only at these endpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pacc_mail_tls13: Vec<ServerConfig>,
     /// The outgoing server's own user name, when it doesn't share the incoming server's sign-in
     /// (its password is kept apart in the keychain); otherwise SMTP signs in as IMAP or POP does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +273,14 @@ impl AccountConfig {
         if self.username.is_empty() { &self.email } else { &self.username }
     }
 
+    /// Drop PACC transport metadata for endpoints no longer selected by the account.
+    /// A manually edited endpoint must not inherit another endpoint's security policy.
+    pub fn retain_pacc_mail_tls13(&mut self) {
+        let incoming = self.pop.as_ref().unwrap_or(&self.imap);
+        let smtp = &self.smtp;
+        self.pacc_mail_tls13.retain(|server| server.security == Security::Tls && (server == incoming || server == smtp));
+    }
+
     /// Whether `other` connects and signs in as this does: the same servers, sign-in names
     /// (the address is one, when there's no user name), mailboxes and how often it looks. Every
     /// field is named in [`Self::connection`], so one added to the account is decided on there
@@ -300,6 +312,7 @@ impl AccountConfig {
             username,
             imap,
             smtp,
+            pacc_mail_tls13,
             smtp_username,
             sign_in,
             smtp_sign_in,
@@ -324,7 +337,7 @@ impl AccountConfig {
             trusted_authorities,
         } = self;
         (
-            (email, username, imap, smtp, pop),
+            (email, username, imap, smtp, pop, pacc_mail_tls13),
             (jmap, jmap_tls13, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
             (pop_delete, pop_keep_days, pop_delete_with_trash, shared_mailboxes, online_only, (check_every, check_by_hand)),
             (dav, jmap_dav_fallback, user_agent, trusted_certificates, trusted_authorities),
