@@ -99,7 +99,11 @@ struct Trust<'a> {
 /// in the handshake, so one the system distrusts, or the account doesn't, never hears a word.
 fn submit(server: &ServerConfig, sign_in: SignIn<'_>, envelope: &Envelope, raw: &[u8], recipients: &[String], trust: &Trust<'_>) -> Result<()> {
     let (mut conn, offers) = open(server, recipients, trust)?;
-    let sent = after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients);
+    let sent = if trust.trusted.tls13 {
+        pacc_sign_in(&offers, &sign_in).and_then(|()| after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients))
+    } else {
+        after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients)
+    };
     conn.quit();
     sent
 }
@@ -109,7 +113,11 @@ fn submit(server: &ServerConfig, sign_in: SignIn<'_>, envelope: &Envelope, raw: 
 pub fn sign_in_only(server: &ServerConfig, sign_in: SignIn<'_>, trusted: Trusted<'_>) -> Result<()> {
     let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
     let (mut conn, offers) = open(server, &[], &trust)?;
-    let signed = sign_in_to(&mut conn, &offers, &sign_in, &[]);
+    let signed = if trusted.tls13 {
+        pacc_sign_in(&offers, &sign_in).and_then(|()| sign_in_to(&mut conn, &offers, &sign_in, &[]))
+    } else {
+        sign_in_to(&mut conn, &offers, &sign_in, &[])
+    };
     conn.quit();
     signed
 }
@@ -230,6 +238,27 @@ fn sign_in_to<S: Read + Write + Timeouts>(conn: &mut Conn<S>, offers: &Offers, s
         )),
         _ => Err(NetError::Auth(format!("the outgoing server offers no sign-in MailCraft can use; it offers: {}", names(&offered)))),
     }
+}
+
+/// A discovered PACC submission server must actually offer authenticated submission.
+/// Unlike manual SMTP accounts, a missing AUTH extension is not an implicit relay.
+fn pacc_sign_in(offers: &Offers, sign_in: &SignIn<'_>) -> Result<()> {
+    let offered = offers.sign_ins();
+    let has = |mechanism: &str| offered.iter().any(|name| name == mechanism);
+    let compatible = if sign_in.oauth {
+        has("XOAUTH2")
+    } else {
+        match sign_in.method {
+            SignInMethod::Automatic => has("PLAIN") || has("LOGIN") || has("NTLM"),
+            SignInMethod::Password => has("PLAIN") || has("LOGIN"),
+            SignInMethod::Ntlm => has("NTLM"),
+            SignInMethod::None => false,
+        }
+    };
+    if sign_in.user.is_empty() || sign_in.method == SignInMethod::None || !compatible {
+        return Err(NetError::Auth(format!("the PACC submission server offers no compatible sign-in; it offers: {}", names(&offered))));
+    }
+    Ok(())
 }
 
 /// The sign-in methods a server offers, for an error to name.

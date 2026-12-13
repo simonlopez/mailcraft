@@ -72,8 +72,13 @@ fn incoming(acc: &AccountConfig, secret: &str) -> Result<()> {
         jmap::Client::connect_with_tls(url, user, secret, false, acc.jmap_tls13)?;
         return Ok(());
     }
-    let mut c = Client::connect_trusting(&acc.imap, crate::stream::Trusted::for_server(acc, &acc.imap))?;
-    c.login_as(user, secret, acc.sign_in)?;
+    let trusted = crate::stream::Trusted::for_server(acc, &acc.imap);
+    let mut c = Client::connect_trusting(&acc.imap, trusted)?;
+    if trusted.tls13 {
+        c.login_pacc(user, secret, acc.sign_in)?;
+    } else {
+        c.login_as(user, secret, acc.sign_in)?;
+    }
     c.logout();
     Ok(())
 }

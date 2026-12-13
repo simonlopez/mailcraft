@@ -270,6 +270,39 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
+    /// Ask for capabilities over the secured PACC connection, then use an advertised
+    /// password mechanism. No fallback after an authentication attempt fails.
+    fn login_pacc(&mut self, user: &str, password: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
+        use mailcraft_model::SignInMethod;
+        self.ok("CAPA").map_err(|e| auth(&e))?;
+        let body = self.multi(64 << 10)?;
+        let text = String::from_utf8_lossy(&body);
+        let mut user_pass = false;
+        let mut sasl = Vec::new();
+        for line in text.lines() {
+            let mut words = line.split_ascii_whitespace();
+            match words.next().map(str::to_ascii_uppercase).as_deref() {
+                Some("USER") => user_pass = true,
+                Some("SASL") => sasl.extend(words.map(str::to_ascii_uppercase)),
+                _ => {}
+            }
+        }
+        let has = |mechanism: &str| sasl.iter().any(|name| name == mechanism);
+        if method == SignInMethod::Ntlm && has("NTLM") {
+            return self.login_ntlm(user, password);
+        }
+        if method != SignInMethod::Ntlm {
+            if has("PLAIN") {
+                let token = mailcraft_model::base64::encode(format!("\0{user}\0{password}").as_bytes());
+                return self.ok(&format!("AUTH PLAIN {token}")).map(drop).map_err(|e| auth(&e));
+            }
+            if user_pass {
+                return self.login(user, password);
+            }
+        }
+        Err(NetError::Auth("the PACC POP server does not advertise a compatible password sign-in".into()))
+    }
+
     /// NTLM's messages through RFC 5034's `AUTH` exchange (as [MS-POP3] has it): the server's
     /// challenge answered, the password never sent.
     fn login_ntlm(&mut self, user: &str, password: &str) -> Result<()> {
@@ -384,9 +417,12 @@ fn auth(e: &NetError) -> NetError {
 pub fn open(acc: &AccountConfig, secret: &str) -> Result<Client<Stream>> {
     let cfg = acc.pop.as_ref().ok_or_else(|| proto("not a POP account"))?;
     let user = acc.login_name();
-    let mut c = Client::connect_trusting(cfg, stream::Trusted::for_server(acc, cfg))?;
+    let trusted = stream::Trusted::for_server(acc, cfg);
+    let mut c = Client::connect_trusting(cfg, trusted)?;
     if acc.oauth.is_some() {
         c.login_xoauth2(user, secret)?;
+    } else if trusted.tls13 {
+        c.login_pacc(user, secret, acc.sign_in)?;
     } else {
         c.login_as(user, secret, acc.sign_in)?;
     }

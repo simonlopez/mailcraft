@@ -35,6 +35,32 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
+    /// PACC password setup must negotiate an advertised mechanism before sending
+    /// credentials. This also handles PLAIN when the server does not offer SASL-IR.
+    pub(crate) fn login_pacc(&mut self, user: &str, pass: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
+        use mailcraft_model::SignInMethod;
+        if self.caps.is_empty() {
+            self.capability()?;
+        }
+        if method == SignInMethod::Ntlm {
+            return self.login_ntlm(user, pass);
+        }
+        if self.has("AUTH=PLAIN") {
+            if self.has("SASL-IR") {
+                return self.login(user, pass);
+            }
+            let tag = self.conn.next_tag();
+            let mut collected = Vec::new();
+            self.conn.send(format!("{tag} AUTHENTICATE PLAIN\r\n").as_bytes())?;
+            self.conn.wait_continue(&tag, &mut collected).map_err(|e| auth_error(e, "PLAIN sign-in refused"))?;
+            let token = mailcraft_model::base64::encode(format!("\0{user}\0{pass}").as_bytes());
+            self.conn.send(format!("{token}\r\n").as_bytes())?;
+            let rs = self.conn.finish(&tag, collected).map_err(|e| auth_error(e, "PLAIN sign-in refused"))?;
+            return self.after_login(&rs);
+        }
+        self.login_as(user, pass, method)
+    }
+
     /// The sign-in methods the server names (`AUTH=…`), for saying what it offers.
     pub(super) fn offered_sign_ins(&self) -> String {
         let mut names: Vec<&str> = self.caps.iter().filter_map(|c| c.strip_prefix("AUTH=")).collect();

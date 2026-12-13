@@ -296,8 +296,13 @@ impl Worker {
         let c = if self.acc.oauth.is_some() {
             self.imap_with_token(&user, &secret)?
         } else {
-            let mut c = Client::connect_trusting(&self.acc.imap, crate::stream::Trusted::for_server(&self.acc, &self.acc.imap))?;
-            c.login_as(&user, &secret, self.acc.sign_in)?;
+            let trusted = crate::stream::Trusted::for_server(&self.acc, &self.acc.imap);
+            let mut c = Client::connect_trusting(&self.acc.imap, trusted)?;
+            if trusted.tls13 {
+                c.login_pacc(&user, &secret, self.acc.sign_in)?;
+            } else {
+                c.login_as(&user, &secret, self.acc.sign_in)?;
+            }
             c
         };
         self.conn = Some(Conn::Imap(c));

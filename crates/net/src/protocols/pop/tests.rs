@@ -370,6 +370,22 @@ impl Write for Talk {
     }
 }
 
+#[test]
+fn pacc_pop_uses_advertised_password_mechanisms_only() {
+    use mailcraft_model::SignInMethod;
+    for (response, expected, ok) in [
+        ("+OK ready\r\n+OK caps\r\nSASL OAUTHBEARER PLAIN\r\n.\r\n+OK signed in\r\n", "CAPA\r\nAUTH PLAIN AHUAcA==\r\n", true),
+        ("+OK ready\r\n+OK caps\r\nUSER\r\n.\r\n+OK user\r\n+OK pass\r\n", "CAPA\r\nUSER u\r\nPASS p\r\n", true),
+        ("+OK ready\r\n+OK caps\r\nSASL OAUTHBEARER\r\n.\r\n", "CAPA\r\n", false),
+        ("+OK ready\r\n-ERR not supported\r\n", "CAPA\r\n", false),
+        ("+OK ready\r\n+OK caps\r\nUSER\r\nSASL PLAIN\r\n.\r\n-ERR refused\r\n", "CAPA\r\nAUTH PLAIN AHUAcA==\r\n", false),
+    ] {
+        let mut c = Client::greet(Talk { input: std::io::Cursor::new(response.as_bytes().to_vec()), written: Vec::new() }).unwrap();
+        assert_eq!(c.login_pacc("u", "p", SignInMethod::Automatic).is_ok(), ok);
+        assert_eq!(c.r.into_inner().written, expected.as_bytes());
+    }
+}
+
 /// Issue #123: NTLM (Outlook's Secure Password Authentication) over POP, when chosen: the
 /// server's challenge answered, the password never sent. Left to MailCraft, `USER` and `PASS`.
 #[test]

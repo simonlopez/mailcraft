@@ -75,6 +75,26 @@ fn a_literal_login_needs_its_continuation() {
 }
 
 #[test]
+fn pacc_plain_negotiates_without_sasl_ir() {
+    use mailcraft_model::SignInMethod;
+    let input = b"* OK ready\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED\r\nM1 OK done\r\n\
++ \r\nM2 OK [CAPABILITY IMAP4rev1] signed in\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    c.login_pacc("u", "p", SignInMethod::Automatic).unwrap();
+    assert_eq!(c.conn.into_inner().written, b"M1 CAPABILITY\r\nM2 AUTHENTICATE PLAIN\r\nAHUAcA==\r\n");
+
+    let input = b"* OK [CAPABILITY IMAP4rev1 AUTH=OAUTHBEARER LOGINDISABLED] ready\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    assert!(matches!(c.login_pacc("u", "p", SignInMethod::Automatic), Err(NetError::Auth(_))));
+    assert!(c.conn.into_inner().written.is_empty());
+
+    let input = b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED] ready\r\nM1 NO refused\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    assert!(c.login_pacc("u", "p", SignInMethod::Automatic).is_err());
+    assert_eq!(c.conn.into_inner().written, b"M1 AUTHENTICATE PLAIN\r\n");
+}
+
+#[test]
 fn login_quoted_then_fetch() {
     let server = b"* OK hi\r\n\
 M1 OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] logged in\r\n\

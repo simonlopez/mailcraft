@@ -81,6 +81,18 @@ fn send_ok(port: u16, method: SignInMethod, lines: &Arc<Mutex<Vec<String>>>) {
     }
 }
 
+#[test]
+fn pacc_submission_cannot_silently_become_an_unauthenticated_relay() {
+    for (mechanisms, ok) in [("", false), ("OAUTHBEARER", false), ("PLAIN LOGIN", true), ("NTLM", true)] {
+        let reply = Reply { code: 250, lines: vec!["hello".into(), format!("AUTH {mechanisms}")] };
+        let offers = Offers::of(&reply);
+        let sign_in = SignIn { user: "u", password: "p", oauth: false, method: SignInMethod::Automatic };
+        assert_eq!(pacc_sign_in(&offers, &sign_in).is_ok(), ok);
+        let unsigned = SignIn { method: SignInMethod::None, ..sign_in };
+        assert!(pacc_sign_in(&offers, &unsigned).is_err());
+    }
+}
+
 /// A server that takes NTLM alone (an Exchange server whose plain passwords are turned off) is
 /// signed in to with it, left to MailCraft or chosen: the answer proves the password, which
 /// never crosses. It was refused ("No compatible authentication mechanism was found").
