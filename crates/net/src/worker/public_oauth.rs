@@ -36,6 +36,7 @@ impl PublicAccount {
             || !is_public(account)
             || account.graph.is_some()
             || account.ews.is_some()
+            || account.pacc_dav_redirect_from.is_some()
             || account.oauth_user.is_none()
             || account.oauth_user != grant.tokens().user
         {

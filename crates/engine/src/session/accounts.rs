@@ -667,6 +667,7 @@ impl Session {
         config.migrate_signature();
         if config.pacc_dav_tls13 != config.dav {
             config.pacc_dav_tls13 = None;
+            config.pacc_dav_redirect_from = None;
         }
         if let Some(why) = self.org_refuses_servers(&config) {
             return Err(CmdError::Params(why.into()));
@@ -679,6 +680,21 @@ impl Session {
             self.org_allows_account(&config.email).map_err(CmdError::Params)?;
         }
         let Some(a) = self.account_mut(&id) else { return Err(CmdError::Params(format!("no account `{id}`"))) };
+        if config.pacc_dav_redirect_from.is_some()
+            && (a.config.email != config.email
+                || a.config.username != config.username
+                || config.pacc_dav_redirect_from.as_ref() != Some(config.pop.as_ref().unwrap_or(&config.imap)))
+        {
+            return Err(CmdError::Params("remove the redirected DAV configuration before changing the mail identity or server".into()));
+        }
+        if a.config.pacc_dav_redirect_from.is_some()
+            && config.pacc_dav_redirect_from.is_none()
+            && let (Some(before), Some(after)) = (&a.config.dav, &config.dav)
+            && after.username.is_none()
+            && [&after.caldav, &after.carddav].into_iter().any(|url| !url.is_empty() && (url == &before.caldav || url == &before.carddav))
+        {
+            return Err(CmdError::Params("remove both redirected DAV addresses or give the DAV server its own sign-in".into()));
+        }
         let reconnect = !a.config.same_connection(&config) || password.is_some();
         if config.online_only && !config.can_be_online_only() {
             return Err(CmdError::Params("a POP account keeps its mail on this computer: it can't be online only".into()));

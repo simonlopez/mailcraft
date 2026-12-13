@@ -248,6 +248,10 @@ pub struct AccountConfig {
     /// Keep the TLS 1.3 and origin policy only while these addresses remain selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pacc_dav_tls13: Option<DavSettings>,
+    /// For an explicitly approved password DAV redirect, the exact incoming
+    /// PACC mail endpoint whose credentials the new DAV origin may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacc_dav_redirect_from: Option<ServerConfig>,
     /// The User-Agent its Exchange (EWS) requests name instead of MailCraft's (issue #9), for a
     /// server that lets in only the clients it knows. Checked by [`user_agent`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,6 +404,7 @@ impl AccountConfig {
             dav,
             jmap_dav_fallback,
             pacc_dav_tls13,
+            pacc_dav_redirect_from,
             user_agent,
             trusted_certificates,
             trusted_authorities,
@@ -408,7 +413,7 @@ impl AccountConfig {
             (email, username, imap, smtp, pop, pacc_mail_tls13),
             (jmap, jmap_tls13, public_jmap_pim, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
             (pop_delete, pop_keep_days, pop_delete_with_trash, shared_mailboxes, online_only, (check_every, check_by_hand)),
-            (dav, jmap_dav_fallback, pacc_dav_tls13, user_agent, trusted_certificates, trusted_authorities),
+            (dav, jmap_dav_fallback, pacc_dav_tls13, pacc_dav_redirect_from, user_agent, trusted_certificates, trusted_authorities),
         )
     }
 }

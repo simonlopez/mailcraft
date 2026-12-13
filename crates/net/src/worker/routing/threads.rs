@@ -64,28 +64,66 @@ fn probe_pacc_mail(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&
 fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&str) -> crate::Result<(String, &'static str)>) {
     let c = &mut found.config;
     let mut results = std::collections::HashMap::<String, (Option<String>, &'static str)>::new();
-    for settings in [&mut c.pacc_dav_tls13, &mut c.jmap_dav_fallback].into_iter().flatten() {
-        for (name, address) in [("CalDAV", &mut settings.caldav), ("CardDAV", &mut settings.carddav)] {
+    let origin = |url: &str| crate::http::Url::parse(url).ok().filter(|u| u.https && u.port == 443).map(|u| u.origin());
+    // Resolve each distinct advertised front door only once, without any
+    // account credentials. Traditional and JMAP fallback policies differ.
+    for settings in [&c.pacc_dav_tls13, &c.jmap_dav_fallback].into_iter().flatten() {
+        for (name, address) in [("CalDAV", &settings.caldav), ("CardDAV", &settings.carddav)] {
             if address.is_empty() {
                 continue;
             }
-            let original = address.clone();
-            let (final_url, status) = results.entry(original.clone()).or_insert_with(|| match probe(&original) {
+            let (_, status) = results.entry(address.clone()).or_insert_with(|| match probe(address) {
                 Ok((url, status)) => (Some(url), status),
                 Err(_) => (None, "probe failed"),
             });
-            if let Some(url) = final_url {
-                *address = url.clone();
-            }
             found.source.push_str(&format!("; {name}: {status}"));
         }
     }
-    // Preserve the exact metadata match needed by the engine's TLS policy.
-    if let Some(dav) = &mut c.dav
-        && let Some(verified) = &c.pacc_dav_tls13
-    {
+    let resolve = |address: &str| results.get(address).and_then(|(url, _)| url.as_ref());
+    let mut traditional = c.pacc_dav_tls13.clone();
+    if let Some(settings) = &mut traditional {
+        let original = settings.clone();
+        for address in [&mut settings.caldav, &mut settings.carddav] {
+            if let Some(final_url) = resolve(address) {
+                *address = final_url.clone();
+            }
+        }
+        let changed_origin = [(&original.caldav, &settings.caldav), (&original.carddav, &settings.carddav)]
+            .into_iter()
+            .any(|(before, after)| !before.is_empty() && origin(before) != origin(after));
+        if changed_origin {
+            let incoming = if c.imap.host.is_empty() { c.pop.as_ref().unwrap_or(&c.imap) } else { &c.imap };
+            let mut origins = [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()).map(|a| origin(a));
+            let common = origins.next().flatten();
+            let valid = common.is_some()
+                && origins.all(|o| o == common)
+                && c.pacc_mail_tls13.contains(incoming)
+                && settings.username.is_none()
+                && c.dav.as_ref() == Some(&original);
+            if valid {
+                c.pacc_dav_redirect_from = Some(incoming.clone());
+                found.source.push_str("; DAV redirected: approve the final address");
+            } else {
+                *settings = original;
+                found.source.push_str("; DAV cross-origin redirect requires separate configuration");
+            }
+        }
+    }
+    if c.dav == c.pacc_dav_tls13 {
+        c.dav.clone_from(&traditional);
+    } else if let (Some(dav), Some(verified)) = (&mut c.dav, &traditional) {
         for (address, final_url) in [(&mut dav.caldav, &verified.caldav), (&mut dav.carddav, &verified.carddav)] {
-            if results.get(address).and_then(|(url, _)| url.as_ref()) == Some(final_url) {
+            if resolve(address) == Some(final_url) && origin(address) == origin(final_url) {
+                *address = final_url.clone();
+            }
+        }
+    }
+    c.pacc_dav_tls13 = traditional;
+    // The JMAP fallback has only Session-origin approval, never independent
+    // cross-origin approval. Retain the original path if the origin changed.
+    if let Some(settings) = &mut c.jmap_dav_fallback {
+        for address in [&mut settings.caldav, &mut settings.carddav] {
+            if let Some(final_url) = resolve(address).filter(|url| origin(address) == origin(url)) {
                 *address = final_url.clone();
             }
         }
@@ -446,6 +484,34 @@ mod pacc_tests {
         found.config.dav.as_mut().unwrap().caldav = "https://manual.example.org/cal/".into();
         probe_pacc_dav(&mut found, |_| Ok(("https://mail.example.org/other/".into(), "password available")));
         assert_eq!(found.config.dav.unwrap().caldav, "https://manual.example.org/cal/");
+    }
+
+    #[test]
+    fn cross_origin_password_dav_candidate_is_bound_to_mail_and_not_jmap_fallback() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        config.imap.host = "mail.example.org".into();
+        config.pacc_mail_tls13 = vec![config.imap.clone()];
+        let dav = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/cal/".into(),
+            carddav: "https://mail.example.org/card/".into(),
+            username: None,
+        };
+        config.dav = Some(dav.clone());
+        config.pacc_dav_tls13 = Some(dav.clone());
+        config.jmap_dav_fallback = Some(dav.clone());
+        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
+        probe_pacc_dav(&mut found, |url| Ok((url.replace("mail.example.org", "dav.example.org"), "password available")));
+        assert_eq!(found.config.pacc_dav_redirect_from, Some(config.imap.clone()));
+        assert_eq!(found.config.dav, found.config.pacc_dav_tls13);
+        assert_eq!(found.config.dav.as_ref().unwrap().caldav, "https://dav.example.org/cal/");
+        assert_eq!(found.config.jmap_dav_fallback, Some(dav.clone()));
+        let mut mixed = crate::autoconfig::Found { config, source: "PACC".into() };
+        probe_pacc_dav(&mut mixed, |url| {
+            let host = if url.ends_with("/cal/") { "dav.example.org" } else { "card.example.org" };
+            Ok((url.replace("mail.example.org", host), "password available"))
+        });
+        assert!(mixed.config.pacc_dav_redirect_from.is_none());
+        assert_eq!(mixed.config.dav, Some(dav));
     }
 
     #[test]

@@ -175,6 +175,11 @@ impl Dav {
     /// Check returned or cached hrefs before using or keeping them. In
     /// particular, multiget puts paths into XML, not HTTP destination URLs.
     fn check_href(&self, address: &str) -> Result<()> {
+        if let Some(origin) = &self.origin
+            && !Url::parse(address).is_ok_and(|u| u.https && &u.origin() == origin)
+        {
+            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved origin".into()));
+        }
         if let Auth::PublicClient { scope, .. } = &self.auth {
             scope.header_for(address)?;
         }
@@ -285,10 +290,11 @@ impl Dav {
     /// answering it (twice at most: once more for a nonce gone stale, or another realm a redirect
     /// led to); refused again, it's the password.
     fn send(&self, req: &Request) -> Result<Response> {
-        if let Some(origin) = &self.origin
-            && !Url::parse(&req.url).is_ok_and(|u| u.https && &u.origin() == origin)
-        {
-            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved origin".into()));
+        self.check_href(&req.url)?;
+        for (name, value) in &req.headers {
+            if name.eq_ignore_ascii_case("Destination") {
+                self.check_href(value)?;
+            }
         }
         match &self.auth {
             Auth::Bearer(b) => match b.for_url(&req.url) {

@@ -155,6 +155,24 @@ server version, MailCraft SHA, chosen services and the failed stage if any.
 Never attach raw OAuth responses, authorization URLs, SASL exchanges,
 credentials or keychain dumps.
 
+## Password-based PACC DAV redirects
+
+For a traditional IMAP/POP account, a digest-verified DAV front door can
+resolve anonymously to another HTTPS origin on port 443. The final
+destination must advertise compatible password authentication, and all
+selected DAV addresses must share that final origin. The wizard asks
+approval of the exact addresses before connecting; the engine requires
+the matching approvals and original verified incoming mail endpoint.
+The saved account retains that binding and TLS 1.3. Changing the mail
+identity or endpoint requires removing the redirected configuration first.
+No additional DAV service is discovered at the new origin automatically.
+Authenticated requests and their destinations stay within the approved
+origin; a later cross-origin redirect is refused.
+
+Separate CalDAV and CardDAV password origins, cross-origin JMAP password
+fallbacks and redirects revealed only after authentication still need
+independent explicit configuration. They are not silently approved.
+
 ## Deterministic quality gates
 
 ```sh

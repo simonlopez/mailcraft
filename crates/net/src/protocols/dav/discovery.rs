@@ -7,7 +7,7 @@ use super::*;
 /// credentials, cookies or a user-specific resource. The final path is still a
 /// candidate; authenticated discovery checks the actual principal and home.
 pub(crate) fn probe_pacc(address: &str) -> Result<(String, &'static str)> {
-    probe_pacc_with(address, http::send_pacc)
+    probe_pacc_with(address, http::send_pacc_once)
 }
 
 fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Response>) -> Result<(String, &'static str)> {
@@ -31,8 +31,8 @@ fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Respo
         };
         let response = send(&req)?;
         if let Some(next) = http::next_hop(&url, &response)? {
-            if next.origin() != origin || !next.https {
-                return Err(NetError::Refused("PACC DAV redirect requires a new origin to be approved".into()));
+            if !next.https || next.port != 443 || next.path.contains(['?', '#', '\\']) {
+                return Err(NetError::Refused("PACC DAV redirect requires a safe HTTPS address on port 443".into()));
             }
             url = next;
             continue;
@@ -49,6 +49,9 @@ fn probe_pacc_with(address: &str, mut send: impl FnMut(&Request) -> Result<Respo
             207 => "anonymous DAV response",
             _ => return Err(NetError::No(format!("DAV probe answered HTTP {}", response.status))),
         };
+        if url.origin() != origin && status != "password available" {
+            return Err(NetError::Refused("redirected DAV destination did not advertise compatible password authentication".into()));
+        }
         return Ok((address, status));
     }
     Err(NetError::Protocol("too many DAV discovery redirects".into()))
@@ -270,8 +273,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_origins_and_bounds_redirects() {
-        for target in ["https://other.example.org/dav/", "https://mail.example.org:8443/dav/", "http://mail.example.org/dav/"] {
+    fn rejects_unsafe_redirects_and_bounds_redirects() {
+        for target in ["https://mail.example.org:8443/dav/", "http://mail.example.org/dav/", "https://other.example.org/dav/?secret=1"] {
             let mut asked = 0;
             assert!(
                 probe_pacc_with("https://mail.example.org/dav/", |_| {
@@ -283,6 +286,30 @@ mod tests {
             assert_eq!(asked, 1);
         }
         assert!(probe_pacc_with("https://mail.example.org/dav/", |_| Ok(redirect("/loop"))).is_err());
+    }
+
+    #[test]
+    fn cross_origin_probe_remains_anonymous_until_final_password_challenge() {
+        let start = "https://mail.example.org/.well-known/caldav";
+        let target = "https://dav.example.org/cal/";
+        let mut asked = Vec::new();
+        let resolved = probe_pacc_with(start, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            assert!(req.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("Authorization") && !k.eq_ignore_ascii_case("Cookie")));
+            asked.push(req.url.clone());
+            Ok(if req.url == start {
+                redirect(target)
+            } else {
+                Response { status: 401, headers: vec![("WWW-Authenticate".into(), "Basic realm=\"dav\"".into())], ..Default::default() }
+            })
+        })
+        .unwrap();
+        assert_eq!(asked, [start, target]);
+        assert_eq!(resolved, (target.into(), "password available"));
+        assert!(probe_pacc_with(start, |req| {
+            Ok(if req.url == start { redirect(target) } else { Response { status: 207, ..Default::default() } })
+        })
+        .is_err());
     }
 
     #[test]

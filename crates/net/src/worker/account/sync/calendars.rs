@@ -409,7 +409,20 @@ impl Worker {
             carddav: carddav.as_deref(),
             mails: !self.acc.is_calendar_only(),
         };
-        let sync = crate::dav::sync_selected(&dav, &at, pim, now(), system_zone(), (!prefer.0, !prefer.1));
+        let services = if self.acc.pacc_dav_redirect_from.is_some() {
+            // A redirected password origin is not permission to discover an
+            // additional service there. Leave any old homes untouched.
+            let selected = (!prefer.0 && caldav.is_some(), !prefer.1 && carddav.is_some());
+            if (!selected.0 && pim.caldav_home.as_ref().is_some_and(|h| !h.is_empty()))
+                || (!selected.1 && pim.carddav_home.as_ref().is_some_and(|h| !h.is_empty()))
+            {
+                return Err(NetError::Refused("redirected DAV setup conflicts with existing unselected DAV homes".into()));
+            }
+            selected
+        } else {
+            (!prefer.0, !prefer.1)
+        };
+        let sync = crate::dav::sync_selected(&dav, &at, pim, now(), system_zone(), services);
         self.dav_digest = dav.digest();
         sync
     }
@@ -510,13 +523,28 @@ impl Worker {
 
 /// Keep the automatic DAV addresses on the selected mail server's HTTPS origin.
 fn pacc_mail_dav_origin(account: &AccountConfig) -> Result<Option<String>> {
-    let Some(settings) = account.pacc_dav_tls13.as_ref().filter(|s| account.dav.as_ref() == Some(*s)) else { return Ok(None) };
-    let mail = account.pop.as_ref().unwrap_or(&account.imap);
     let refused = || NetError::Refused("automatic DAV addresses no longer match the selected mail server".into());
+    let Some(settings) = account.pacc_dav_tls13.as_ref().filter(|s| account.dav.as_ref() == Some(*s)) else {
+        return if account.pacc_dav_redirect_from.is_some() { Err(refused()) } else { Ok(None) };
+    };
+    let mail = account.pop.as_ref().unwrap_or(&account.imap);
+    let redirected = if let Some(original) = &account.pacc_dav_redirect_from {
+        if original != mail || !account.pacc_mail_tls13.contains(mail) || account.oauth.is_some() || account.is_api() {
+            return Err(refused());
+        }
+        true
+    } else {
+        false
+    };
     let mut origin = None;
     for address in [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()) {
         let url = crate::http::Url::parse(address)?;
-        if !url.https || url.port != 443 || !url.host.eq_ignore_ascii_case(&mail.host) || mail.host.is_empty() || settings.username.is_some() {
+        if !url.https
+            || url.port != 443
+            || (!redirected && !url.host.eq_ignore_ascii_case(&mail.host))
+            || mail.host.is_empty()
+            || settings.username.is_some()
+        {
             return Err(refused());
         }
         let here = url.origin();
@@ -524,6 +552,9 @@ fn pacc_mail_dav_origin(account: &AccountConfig) -> Result<Option<String>> {
             return Err(refused());
         }
         origin = Some(here);
+    }
+    if redirected && origin.is_none() {
+        return Err(refused());
     }
     Ok(origin)
 }
@@ -616,6 +647,29 @@ mod tests {
         assert!(pacc_mail_dav_origin(&account).is_err());
         account.pacc_dav_tls13 = None;
         assert!(pacc_mail_dav_origin(&account).unwrap().is_none());
+    }
+
+    #[test]
+    fn password_redirect_requires_exact_incoming_provenance_and_one_final_origin() {
+        let mut account = AccountConfig::guess("alice@example.org");
+        account.imap.host = "mail.example.org".into();
+        account.pacc_mail_tls13 = vec![account.imap.clone()];
+        let settings = mailcraft_model::DavSettings {
+            caldav: "https://dav.example.org/cal/".into(),
+            carddav: "https://dav.example.org/card/".into(),
+            username: None,
+        };
+        account.dav = Some(settings.clone());
+        account.pacc_dav_tls13 = Some(settings);
+        assert!(pacc_mail_dav_origin(&account).is_err());
+        account.pacc_dav_redirect_from = Some(account.imap.clone());
+        assert_eq!(pacc_mail_dav_origin(&account).unwrap().as_deref(), Some("https://dav.example.org"));
+        account.imap.port = 143;
+        assert!(pacc_mail_dav_origin(&account).is_err());
+        account.imap = account.pacc_dav_redirect_from.clone().unwrap();
+        account.dav.as_mut().unwrap().carddav = "https://other.example.org/card/".into();
+        account.pacc_dav_tls13.clone_from(&account.dav);
+        assert!(pacc_mail_dav_origin(&account).is_err());
     }
 
     #[test]

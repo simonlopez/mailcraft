@@ -545,7 +545,7 @@ impl Discovery {
     /// accepted, even when the issuer lists a broader protected resource.
     pub fn selection(&self, account: &mailcraft_model::AccountConfig) -> crate::Result<Selection> {
         let denied = || NetError::Refused("selected OAuth service no longer matches the PACC advertisement".into());
-        if account.graph.is_some() || account.ews.is_some() {
+        if account.graph.is_some() || account.ews.is_some() || account.pacc_dav_redirect_from.is_some() {
             return Err(denied());
         }
         let mut endpoints = Vec::new();

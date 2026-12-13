@@ -180,3 +180,37 @@ fn public_client_start_always_uses_current_discovery_rules() {
     }
     assert!(matches!(&jobs[2], Job::SignInPublic { account: a, rules, approval } if a == &account && rules == &current && approval == "reviewed"));
 }
+
+#[test]
+fn redirected_pacc_dav_requires_exact_approval_and_selected_mail_server() {
+    let mut s = Session::blank();
+    let email = "alice@example.org";
+    let mut found = mailcraft_model::AccountConfig::guess(email);
+    found.imap.host = "imap.example.org".into();
+    found.pacc_mail_tls13 = vec![found.imap.clone()];
+    let dav = mailcraft_model::DavSettings {
+        caldav: "https://dav.example.org/cal/".into(),
+        carddav: "https://dav.example.org/card/".into(),
+        username: None,
+    };
+    found.dav = Some(dav.clone());
+    found.pacc_dav_tls13 = Some(dav.clone());
+    found.pacc_dav_redirect_from = Some(found.imap.clone());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
+    let mut args = json!({
+        "email": email, "password": "pw", "imapHost": found.imap.host, "imapPort": found.imap.port,
+        "imapSecurity": found.imap.security.code(), "caldav": dav.caldav, "carddav": dav.carddav
+    });
+    assert!(s.run("account.add", &args).is_err());
+    args["paccDavApproved"] = json!([dav.caldav]);
+    assert!(s.run("account.add", &args).is_err());
+    args["paccDavApproved"] = json!([dav.caldav, dav.carddav]);
+    args["imapHost"] = json!("unapproved.example.org");
+    assert!(s.run("account.add", &args).is_err());
+    args["imapHost"] = json!(found.imap.host);
+    let id = s.run("account.add", &args).unwrap()["account"].as_str().unwrap().to_string();
+    let saved = &s.account(&id).unwrap().config;
+    assert_eq!(saved.pacc_dav_redirect_from, found.pacc_dav_redirect_from);
+    assert_eq!(saved.pacc_dav_tls13, Some(dav));
+    assert!(s.run("account.update", &json!({"account": id, "imapHost": "unapproved.example.org"})).is_err());
+}

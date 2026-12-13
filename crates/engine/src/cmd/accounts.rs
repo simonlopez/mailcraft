@@ -3,6 +3,7 @@
 use super::*;
 
 mod checking;
+mod pacc_dav;
 
 pub(super) fn commands() -> Vec<CommandSpec> {
     let mut all = checking::commands();
@@ -497,6 +498,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         },
         jmap_dav_fallback,
         pacc_dav_tls13: if plain { None } else { discovered.and_then(|c| c.pacc_dav_tls13.clone()) },
+        pacc_dav_redirect_from: None,
         user_agent,
         root_folder,
         trusted_certificates: Vec::new(),
@@ -525,6 +527,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     if config.pacc_dav_tls13 != config.dav {
         config.pacc_dav_tls13 = None;
     }
+    pacc_dav::approve_redirect(v, discovered, &mut config)?;
     sign_in_methods(v, &mut config)?;
     let smtp_password = smtp_sign_in(v, &mut config, true)?;
     // `pst`: an existing data file whose mail comes into the account first. Checked before the

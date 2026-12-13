@@ -382,6 +382,13 @@ impl AccountForm {
             {
                 p["caldav"] = json!(self.found_caldav);
                 p["carddav"] = json!(self.found_carddav);
+                let approved: Vec<&str> = self
+                    .pacc_dav_approved
+                    .iter()
+                    .filter(|(email, _)| email.eq_ignore_ascii_case(self.email.trim()))
+                    .map(|(_, url)| url.as_str())
+                    .collect();
+                p["paccDavApproved"] = json!(approved);
             }
         }
         p
