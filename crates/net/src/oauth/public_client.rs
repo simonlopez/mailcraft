@@ -10,8 +10,10 @@ use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
+mod http_bearer;
 mod sasl;
 mod saved;
+pub(crate) use http_bearer::HttpBearer;
 pub(crate) use sasl::bearer_refused;
 pub use saved::SavedGrant;
 

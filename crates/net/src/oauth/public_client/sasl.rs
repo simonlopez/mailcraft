@@ -30,14 +30,18 @@ impl Grant {
     }
 }
 
-/// GS2 authzid escapes comma and equals; RFC 6750 credentials use b64token.
+/// RFC 6750 Bearer credentials use b64token, with padding only at the end.
+pub(super) fn valid_bearer(token: &str) -> bool {
+    let value = token.trim_end_matches('=');
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+}
+
+/// GS2 authzid escapes comma and equals.
 /// Never allow control characters or another SASL key/value pair in the response.
 fn initial_response(user: &str, token: &str, host: &str, port: u16) -> Result<String> {
-    let value = token.trim_end_matches('=');
     if user.is_empty()
         || !user.bytes().all(|b| (b'!'..=b'~').contains(&b))
-        || value.is_empty()
-        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+        || !valid_bearer(token)
         || host.is_empty()
         || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
     {

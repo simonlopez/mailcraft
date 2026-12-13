@@ -17,7 +17,9 @@ use mailcraft_model::ical::{self, CalEvent};
 use mailcraft_model::pim::{BookInfo, CalendarInfo, DavSync, LOCAL, Pim, StoredCard, StoredEvent, StoredTask, TaskList};
 use mailcraft_model::vcard;
 
+use crate::autoconfig::oauth_public::{CALENDARS, CONTACTS};
 use crate::http::{self, Request, Response, Url};
+use crate::oauth::public_client::{Grant, HttpBearer};
 use crate::{NetError, Result};
 
 /// Largest answer read.
@@ -108,6 +110,8 @@ enum Auth {
     Password { user: String, password: String, basic: String },
     /// An OAuth access token, and the hosts it may go to.
     Bearer(bearer::Bearer),
+    /// A native public-client token, confined to its approved HTTPS resource.
+    PublicClient(HttpBearer),
 }
 
 /// PACC discovery uses the same initial property as DAV bootstrapping, but without
@@ -254,6 +258,22 @@ impl Dav {
         }
     }
 
+    /// Open an explicitly approved DAV resource using the verified public-client
+    /// grant for that service. Unlike legacy provider sessions, no unsigned
+    /// fallback or authenticated redirects are allowed.
+    pub fn oauthbearer(kind: Kind, address: &str, grant: &Grant) -> Result<Dav> {
+        let required = match kind {
+            Kind::Calendars => CALENDARS,
+            Kind::Contacts => CONTACTS,
+        };
+        Ok(Dav {
+            auth: Auth::PublicClient(grant.http_bearer(address, required)?),
+            digest: std::sync::Mutex::default(),
+            guard: std::sync::Mutex::default(),
+            origin: None,
+        })
+    }
+
     /// Scope a DAV session to the approved HTTPS origin. All DAV methods,
     /// returned hrefs and authenticated redirects must stay within that origin.
     pub(crate) fn with_origin(mut self, origin: String) -> Dav {
@@ -349,6 +369,7 @@ impl Dav {
                 Some(token) => self.send_on_transport(&req.clone().header("Authorization", token)),
                 None => self.send_on_transport(req),
             },
+            Auth::PublicClient(scope) => scope.send(req),
             Auth::Password { user, password, basic } => self.send_with_password(req, user, password, basic),
         }
     }

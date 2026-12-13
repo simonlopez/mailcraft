@@ -7,6 +7,8 @@ use mailcraft_store::Store;
 
 pub use mailcraft_jmap::{FOUND_MAX, Mailbox, State, VALIDITY, block_on, folders, name_special, session_url, utc_date};
 
+use crate::autoconfig::oauth_public::MAIL;
+use crate::oauth::public_client::{Grant, HttpBearer};
 use crate::sync::{SyncOptions, SyncReport};
 use crate::{NetError, Result, http};
 
@@ -49,12 +51,17 @@ impl From<NetError> for mailcraft_jmap::Error {
 /// This crate's HTTP client, for the portable transport.
 pub struct Blocking {
     tls13: bool,
+    scope: Option<HttpBearer>,
 }
 
 impl mailcraft_jmap::Http for Blocking {
     async fn send(&self, req: mailcraft_jmap::Request) -> mailcraft_jmap::Result<mailcraft_jmap::Response> {
         let r = http::Request { method: req.method, url: req.url, headers: req.headers, body: req.body, max: req.max };
-        let resp = if self.tls13 { http::send_pacc(&r) } else { http::send_jmap(&r) }?;
+        let resp = match &self.scope {
+            Some(scope) => scope.send(&r),
+            None if self.tls13 => http::send_pacc(&r),
+            None => http::send_jmap(&r),
+        }?;
         Ok(mailcraft_jmap::Response { status: resp.status, body: resp.body })
     }
 }
@@ -70,7 +77,20 @@ impl Client {
 
     /// The authenticated transport must retain the TLS policy of discovery.
     pub fn connect_with_tls(url: &str, user: &str, secret: &str, bearer: bool, tls13: bool) -> Result<Client> {
-        Ok(Client(block_on(mailcraft_jmap::Client::connect(Blocking { tls13 }, url, user, secret, bearer))?, tls13))
+        Ok(Client(block_on(mailcraft_jmap::Client::connect(Blocking { tls13, scope: None }, url, user, secret, bearer))?, tls13))
+    }
+
+    /// Open an explicitly approved JMAP session with a verified public-client grant.
+    /// All API and blob requests, and push, retain the selected resource boundary.
+    pub fn connect_oauthbearer(url: &str, grant: &Grant) -> Result<Client> {
+        let session = session_url(url);
+        let scope = grant.http_bearer(&session, MAIL)?;
+        let auth = scope.header_for(&session)?.to_owned();
+        let client = block_on(mailcraft_jmap::Client::connect_as(Blocking { tls13: true, scope: Some(scope) }, &session, auth))?;
+        if !client.username().is_empty() && grant.tokens().user.as_deref() != Some(client.username()) {
+            return Err(NetError::Auth("the JMAP session belongs to a different OAuth identity".into()));
+        }
+        Ok(Client(client, true))
     }
 
     /// Capabilities and account permissions advertised by the authenticated JMAP server.
@@ -286,7 +306,9 @@ impl Client {
         Ok(block_on(self.0.service_get(kind, account, ids))?)
     }
 
-    /// Carry a new OAuth access token from now on.
+    /// Carry a new legacy-provider OAuth access token from now on. A public-client
+    /// session must be reopened with its refreshed verified grant; changing only
+    /// the header cannot bypass the scoped transport.
     pub fn set_bearer(&mut self, token: &str) {
         self.0.set_bearer(token);
     }
@@ -295,6 +317,11 @@ impl Client {
     /// server doesn't push.
     pub fn events(&self) -> Result<Option<http::EventStream<crate::stream::Stream>>> {
         let Some(url) = self.0.events_url() else { return Ok(None) };
+        if let Some(scope) = &self.0.http().scope
+            && scope.header_for(&url)? != self.0.authorization()
+        {
+            return Err(NetError::Refused("JMAP OAuth grant must be renewed before opening push".into()));
+        }
         let headers = [("Authorization", self.0.authorization())];
         if self.1 { http::open_events_tls13(&url, &headers) } else { http::open_events(&url, &headers) }.map(Some)
     }
