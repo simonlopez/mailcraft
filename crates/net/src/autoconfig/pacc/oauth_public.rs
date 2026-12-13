@@ -31,10 +31,7 @@ fn metadata_urls(issuer: &str) -> Option<[String; 2]> {
     let url = https(issuer, true)?;
     let path = url.path.strip_suffix('/').unwrap_or(&url.path);
     let origin = url.origin();
-    Some([
-        format!("{origin}/.well-known/oauth-authorization-server{path}"),
-        format!("{origin}{path}/.well-known/openid-configuration"),
-    ])
+    Some([format!("{origin}/.well-known/oauth-authorization-server{path}"), format!("{origin}{path}/.well-known/openid-configuration")])
 }
 
 fn strings<'a>(document: &'a Value, key: &str) -> Option<Vec<&'a str>> {
@@ -118,11 +115,7 @@ mod tests {
     }
 
     fn response(value: &Value) -> http::Response {
-        http::Response {
-            status: 200,
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: value.to_string().into_bytes(),
-        }
+        http::Response { status: 200, headers: vec![("Content-Type".into(), "application/json".into())], body: value.to_string().into_bytes() }
     }
 
     #[test]
