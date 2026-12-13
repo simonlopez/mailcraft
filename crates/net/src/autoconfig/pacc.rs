@@ -373,7 +373,23 @@ mod tests {
             assert_eq!(found.config.pop.is_some(), pop);
             assert_eq!(!found.config.smtp.host.is_empty(), smtp);
             assert_eq!(found.config.pacc_mail_tls13.len(), 1);
-            let original = Found { config: AccountConfig::guess(email), source: "DNS".into() };
+            // An existing complete pair stays intact. A matching advertised
+            // endpoint still acquires the stricter verified PACC TLS policy.
+            let mut original = Found { config: AccountConfig::guess(email), source: "DNS".into() };
+            let merged = merge(email, Some(original.clone()), &settings, true).unwrap();
+            if imap {
+                original.config.pacc_mail_tls13.push(original.config.imap.clone());
+            }
+            if smtp {
+                original.config.pacc_mail_tls13.push(original.config.smtp.clone());
+            }
+            assert_eq!(merged, original);
+
+            // A different existing provider's endpoints must not be changed
+            // or acquire PACC provenance from a partial advertisement.
+            original.config.imap.host = "imap.other.example".into();
+            original.config.smtp.host = "smtp.other.example".into();
+            original.config.pacc_mail_tls13.clear();
             assert_eq!(merge(email, Some(original.clone()), &settings, true).unwrap(), original);
         }
         let body = br#"{"protocols":{"submit":{"host":"mail.example.org"}}}"#;
