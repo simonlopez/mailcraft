@@ -46,6 +46,33 @@ fn a_new_account_is_checked_as_it_would_be_added() {
     assert!(s.run("account.check", &json!({"email": "riley@studio.example"})).is_err());
 }
 
+/// A partial PACC advertisement must not cause an implicit guess through the
+/// command API, even when the caller bypasses the account form.
+#[test]
+fn partial_pacc_requires_explicit_mail_endpoints_before_check_or_add() {
+    use mailcraft_model::{AccountConfig, Security, ServerConfig};
+    let mut s = Session::blank();
+    let email = "alice@example.org";
+    let mut found = AccountConfig::guess(email);
+    found.imap = ServerConfig { host: "mail.provider.example".into(), port: 993, security: Security::Tls };
+    found.smtp = ServerConfig::default();
+    found.pacc_mail_tls13 = vec![found.imap.clone()];
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found)), source: "PACC (partial)".into() });
+    let missing = json!({"email": email, "password": "pw", "imapHost": "mail.provider.example", "imapPort": 993});
+    assert!(s.run("account.check", &missing).is_err());
+    assert!(s.run("account.add", &missing).is_err());
+    assert!(s.accounts.is_empty());
+    assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::CheckAccount { .. } | Job::Start { .. })));
+    let explicit = json!({
+        "email": email, "password": "pw", "imapHost": "mail.provider.example", "imapPort": 993, "imapSecurity": "tls",
+        "smtpHost": "manual.example.org", "smtpPort": 465, "smtpSecurity": "tls",
+    });
+    s.run("account.check", &explicit).unwrap();
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::CheckAccount { account, .. }
+        if account.pacc_mail_tls13 == [account.imap.clone()] && account.smtp.host == "manual.example.org")));
+    assert!(s.run("account.add", &explicit).is_ok());
+}
+
 /// A server that may only be down for now can be added anyway; one checked fine passes.
 #[test]
 fn what_may_not_be_the_settings_can_be_added_anyway() {

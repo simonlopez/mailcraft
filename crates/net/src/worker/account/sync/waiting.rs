@@ -18,6 +18,10 @@ impl Worker {
     /// too where it offers NOTIFY; else poll.
     pub(crate) fn wait_for_mail(&mut self, rx: &Receiver<Job>) {
         self.working(false);
+        if !self.public_connection_current() {
+            self.conn = None;
+            return;
+        }
         // Whatever was asked to stop has stopped.
         self.cancel.store(false, Ordering::Relaxed);
         // Looking only when asked (issue #104): once it's been quiet a while, signed out until
@@ -58,6 +62,10 @@ impl Worker {
                 Ok(j) => push_job(&mut self.queue, j),
                 Err(RecvTimeoutError::Disconnected) => self.closed = true,
                 Err(RecvTimeoutError::Timeout) => {
+                    if !self.public_connection_current() {
+                        self.conn = None;
+                        return;
+                    }
                     if next_soon.is_some_and(|at| at <= Instant::now()) {
                         self.sync_soon_folders();
                     }
@@ -71,6 +79,8 @@ impl Worker {
         let Some(inbox) = inbox else { return };
         let poll = poll_every(&self.acc.id);
         let mut notifying = false;
+        let public = self.public_grant.clone();
+        let generation = self.public_generation;
         let result = (|| -> Result<bool> {
             let Some(Conn::Imap(c)) = self.conn.as_mut() else { return Err(NetError::Closed("not connected".into())) };
             // Told of every folder where the server can (NOTIFY, issue #232): mail its own rules
@@ -102,9 +112,16 @@ impl Worker {
                         }
                     }
                 }
-                !queue.is_empty() || *closed || aside.ended(filing)
+                !queue.is_empty()
+                    || *closed
+                    || aside.ended(filing)
+                    || public.as_ref().is_some_and(|grant| generation.is_none_or(|generation| !grant.is_current(generation)))
             })
         })();
+        if !self.public_connection_current() {
+            self.conn = None;
+            return;
+        }
         match result {
             Ok(changed) => {
                 if changed {
@@ -202,6 +219,10 @@ impl Worker {
             }
             Err(RecvTimeoutError::Disconnected) => self.closed = true,
             Err(RecvTimeoutError::Timeout) => {
+                if !self.public_connection_current() {
+                    self.conn = None;
+                    return;
+                }
                 self.sync_soon_folders();
                 // Every folder's turn: the Inbox with them, in the loop that called this.
                 if self.last_full.is_none_or(|t| t.elapsed() >= self.full_sync_every()) {
@@ -223,6 +244,10 @@ impl Worker {
     /// within a minute. Found out here it's nothing to report: the connection is let go, to be made
     /// again at `back_at` or by whatever needs it first, instead of failing what's asked of it next.
     pub(crate) fn dropped_while_quiet(&mut self, back_at: Instant) -> bool {
+        if !self.public_connection_current() {
+            self.conn = None;
+            return true;
+        }
         let Some(Conn::Imap(c)) = self.conn.as_mut() else { return false };
         let Err(e) = c.noop() else { return false };
         log::info!("{}: the server let a quiet connection go: {e}", self.acc.id);
@@ -286,6 +311,10 @@ impl Worker {
         let end = Instant::now() + IDLE_FOR;
         let mut changed = false;
         while Instant::now() < end && !changed {
+            if !self.public_connection_current() {
+                self.conn = None;
+                return true;
+            }
             self.drain(rx);
             if self.closed || !self.queue.is_empty() || self.kept.aside.ended(&self.filing) {
                 return true;

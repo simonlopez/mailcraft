@@ -94,7 +94,7 @@ fn real_vacation_sieve_scripts_are_compiled() {
         _ => panic!("MAILCRAFT_REAL_SIEVE_VACATION: host:port user password [alias]"),
     };
     let server = super::real_servers::at(addr);
-    let mut c = crate::sieve::Client::connect_trusting(&server, server.port, crate::stream::Trusted { certificates: &[], authorities: &[] }).unwrap();
+    let mut c = crate::sieve::Client::connect_trusting(&server, server.port, crate::stream::Trusted::default()).unwrap();
     c.login(user, password).unwrap();
     c.addresses = vec![user.to_string(), alias.to_string()];
     let away = Vacation {

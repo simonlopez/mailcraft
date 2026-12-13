@@ -19,6 +19,7 @@ mod labels;
 mod meeting;
 mod online_meeting;
 pub(crate) use online_meeting::labels as meeting_labels;
+pub(crate) mod jmap_text;
 mod pattern;
 mod reading;
 mod reminders;

@@ -5,6 +5,28 @@ use mailcraft_store::Store;
 use super::super::{Auth, Pool, SyncOptions, Worker};
 use super::*;
 
+#[test]
+fn public_grant_secret_is_separate_and_account_scoped() {
+    let store = MemoryCredentials::default();
+    let a = AccountConfig { id: "a1".into(), ..Default::default() };
+    let b = AccountConfig { id: "a2".into(), ..Default::default() };
+    let saved = SavedGrant::decode(
+        r#"{"version":1,"issuer":"https://auth.example.org","token_url":"https://auth.example.org/token",
+        "identity_url":"https://mail.example.org/jmap","client_id":"client","scope":"mail","resources":["https://mail.example.org/jmap"],
+        "username":"alice@example.org","refresh":"refresh-secret"}"#,
+    )
+    .unwrap();
+    store.set(&a, "ordinary-password").unwrap();
+    store.save_public_grant(&a, &saved).unwrap();
+    assert_eq!(store.get(&a).as_deref(), Some("ordinary-password"));
+    assert_eq!(store.load_public_grant(&a).unwrap().unwrap().refresh_token(), "refresh-secret");
+    assert!(store.load_public_grant(&b).unwrap().is_none());
+    store.delete_public_grant(&a);
+    assert!(store.load_public_grant(&a).unwrap().is_none());
+    assert_eq!(store.get(&a).as_deref(), Some("ordinary-password"));
+    assert!(store.save_public_grant(&AccountConfig::default(), &saved).is_err());
+}
+
 /// Found in review: the password just given was kept for signing in only when the account's lock
 /// on it could be had whole, unlike everywhere else it's taken: after a thread panicked holding
 /// it, the account signed in with no password, and nothing said why.

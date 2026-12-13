@@ -13,16 +13,23 @@ use mailcraft_model::UntrustedCertificate;
 pub struct Trusted<'a> {
     pub certificates: &'a [String],
     pub authorities: &'a [String],
+    /// PACC requires TLS 1.3 and does not permit account-specific exceptions.
+    pub tls13: bool,
 }
 
 impl<'a> Trusted<'a> {
     pub fn of(account: &'a mailcraft_model::AccountConfig) -> Trusted<'a> {
-        Trusted { certificates: &account.trusted_certificates, authorities: &account.trusted_authorities }
+        Trusted { certificates: &account.trusted_certificates, authorities: &account.trusted_authorities, tls13: false }
+    }
+
+    /// Select the strict policy only for the exact mail endpoint recorded by PACC.
+    pub fn for_server(account: &'a mailcraft_model::AccountConfig, server: &mailcraft_model::ServerConfig) -> Trusted<'a> {
+        Trusted { tls13: account.pacc_mail_tls13.contains(server), ..Self::of(account) }
     }
 
     /// Only certificates trusted by fingerprint.
     pub fn pinned(certificates: &'a [String]) -> Trusted<'a> {
-        Trusted { certificates, authorities: &[] }
+        Trusted { certificates, authorities: &[], tls13: false }
     }
 }
 

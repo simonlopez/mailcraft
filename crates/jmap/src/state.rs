@@ -12,6 +12,10 @@ pub struct State {
     pub(super) ids: HashMap<String, u32>,
     #[serde(default)]
     pub mailboxes: BTreeMap<String, String>,
+    /// Roles from the current JMAP mailbox listing, keyed by server ID. Do not infer junk
+    /// classification from translated names or reuse role information loaded from disk.
+    #[serde(skip)]
+    pub(super) mailbox_roles: HashMap<String, FolderRole>,
     /// Messages a search of the server found in each folder (issue #4), kept there past the
     /// newest window while the server has them there.
     #[serde(default)]

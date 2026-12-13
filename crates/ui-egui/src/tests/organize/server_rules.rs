@@ -358,3 +358,30 @@ fn a_rule_from_several_people_is_edited_with_all_of_them() {
     assert_eq!((&saved.conditions, saved.match_all), (&rule.conditions, false));
     assert_eq!(saved.actions, [RuleAction::MoveTo("Archive".into())]);
 }
+
+#[test]
+fn jmap_sieve_scripts_are_shown_without_rule_editing_controls() {
+    use mailcraft_engine::model::organize::SieveScriptSummary;
+
+    let (mut a, _) = app("jmap-sieve-rules");
+    let ctx = egui::Context::default();
+    let id = a
+        .session
+        .run("account.add", &json!({"email": "me@studio.example", "password": "pw", "jmap": "https://mail.example/jmap"}))
+        .unwrap()["account"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.session.take_jobs();
+    let scripts = vec![
+        SieveScriptSummary { id: "S1".into(), name: Some("managed".into()), is_active: true },
+        SieveScriptSummary { id: "S2".into(), name: Some("Personal".into()), is_active: false },
+    ];
+    let rules = ServerRules { sieve_scripts: Some(scripts), ..Default::default() };
+    a.session.apply(MailEvent::ServerRules { account: id, rules: Some(rules), error: None });
+    let texts = drawn(&ctx, &mut a);
+    assert!(texts.iter().any(|t| t.contains("Sieve") && t.contains("read-only")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "managed"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Personal"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "New rule on the server…"), "{texts:?}");
+}

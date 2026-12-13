@@ -2,6 +2,18 @@
 //! Authentication, issue #123), or an OAuth token (XOAUTH2); and the extensions turned on after.
 
 use super::*;
+use crate::oauth::public_client::{Grant, bearer_refused};
+
+impl Client<Stream> {
+    /// Open an explicitly approved PACC IMAP endpoint using a verified OAuth grant.
+    /// No password fallback or account-specific certificate exceptions.
+    pub fn connect_oauthbearer(server: &ServerConfig, grant: &Grant) -> Result<Self> {
+        let ir = grant.mail_bearer(server, 993)?;
+        let mut client = Self::connect_trusting(server, stream::Trusted { tls13: true, ..Default::default() })?;
+        client.login_oauthbearer(&ir)?;
+        Ok(client)
+    }
+}
 
 /// A sign-in the server refused (`NO`, `BAD`) as a refused sign-in, in the server's words, or in
 /// `unsaid` when it gave none.
@@ -33,6 +45,50 @@ impl<S: Read + Write> Client<S> {
             SignInMethod::Automatic if self.has("AUTH=NTLM") && !self.has("AUTH=PLAIN") => self.login_ntlm(user, pass),
             _ => self.login(user, pass),
         }
+    }
+
+    /// Discover password support without authenticating.
+    pub(crate) fn pacc_password_available(&mut self, method: mailcraft_model::SignInMethod) -> Result<bool> {
+        use mailcraft_model::SignInMethod;
+        if self.caps.is_empty() {
+            self.capability()?;
+        }
+        if self.caps.is_empty() {
+            return Err(NetError::Protocol("missing IMAP capabilities".into()));
+        }
+        let plain = self.has("AUTH=PLAIN") || !self.has("LOGINDISABLED");
+        Ok(match method {
+            SignInMethod::Automatic => plain || self.has("AUTH=NTLM"),
+            SignInMethod::Password => plain,
+            SignInMethod::Ntlm => self.has("AUTH=NTLM"),
+            SignInMethod::None => false,
+        })
+    }
+
+    /// PACC password setup must negotiate an advertised mechanism before sending
+    /// credentials. This also handles PLAIN when the server does not offer SASL-IR.
+    pub(crate) fn login_pacc(&mut self, user: &str, pass: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
+        use mailcraft_model::SignInMethod;
+        if !self.pacc_password_available(method)? {
+            return Err(NetError::Auth("the PACC IMAP server does not advertise a compatible password sign-in".into()));
+        }
+        if method == SignInMethod::Ntlm {
+            return self.login_ntlm(user, pass);
+        }
+        if self.has("AUTH=PLAIN") {
+            if self.has("SASL-IR") {
+                return self.login(user, pass);
+            }
+            let tag = self.conn.next_tag();
+            let mut collected = Vec::new();
+            self.conn.send(format!("{tag} AUTHENTICATE PLAIN\r\n").as_bytes())?;
+            self.conn.wait_continue(&tag, &mut collected).map_err(|e| auth_error(e, "PLAIN sign-in refused"))?;
+            let token = mailcraft_model::base64::encode(format!("\0{user}\0{pass}").as_bytes());
+            self.conn.send(format!("{token}\r\n").as_bytes())?;
+            let rs = self.conn.finish(&tag, collected).map_err(|e| auth_error(e, "PLAIN sign-in refused"))?;
+            return self.after_login(&rs);
+        }
+        self.login_as(user, pass, method)
     }
 
     /// The sign-in methods the server names (`AUTH=…`), for saying what it offers.
@@ -161,6 +217,51 @@ impl<S: Read + Write> Client<S> {
                 Ok(Response::Data { status: Status::Bye, outcome }) => return Err(NetError::Closed(info(&outcome))),
                 Ok(other) => collected.push(other),
                 Err(raw) => check_unknown(&tag, &raw).map_err(|e| auth_error(e, TOKEN_REFUSED))?,
+            }
+        }
+        self.after_login(&collected)
+    }
+
+    /// RFC 7628 with IMAP SASL-IR when advertised. Only the strict TLS entry
+    /// point above supplies this encoded response in production.
+    pub(super) fn login_oauthbearer(&mut self, ir: &str) -> Result<()> {
+        if self.caps.is_empty() {
+            self.capability()?;
+        }
+        if !self.has("AUTH=OAUTHBEARER") {
+            return Err(bearer_refused());
+        }
+        let tag = self.conn.next_tag();
+        self.conn.begin();
+        let mut collected = Vec::new();
+        if self.has("SASL-IR") {
+            self.conn.send(format!("{tag} AUTHENTICATE OAUTHBEARER {ir}\r\n").as_bytes())?;
+        } else {
+            self.conn.send(format!("{tag} AUTHENTICATE OAUTHBEARER\r\n").as_bytes())?;
+            loop {
+                match self.conn.read().map_err(|_| bearer_refused())? {
+                    Ok(Response::Continue(outcome)) if info(&outcome).trim().is_empty() => break,
+                    Ok(Response::Capabilities(_)) => {}
+                    _ => return Err(bearer_refused()),
+                }
+            }
+            self.conn.send(format!("{ir}\r\n").as_bytes())?;
+        }
+        loop {
+            match self.conn.read().map_err(|_| bearer_refused())? {
+                Ok(Response::Continue(_)) => {
+                    // RFC 7628: acknowledge the error with a single SOH, not
+                    // XOAUTH2's empty line. Even an unexpected OK cannot authenticate it.
+                    self.conn.send(b"AQ==\r\n")?;
+                    let _ = self.conn.read();
+                    return Err(bearer_refused());
+                }
+                Ok(Response::Done { tag: t, status: Status::Ok, outcome }) if t.0 == tag => {
+                    collected.push(Response::Done { tag: t, status: Status::Ok, outcome });
+                    break;
+                }
+                Ok(Response::Capabilities(_)) => {}
+                _ => return Err(bearer_refused()),
             }
         }
         self.after_login(&collected)

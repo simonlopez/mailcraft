@@ -18,6 +18,8 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::SecureRandom;
+
+pub mod public_client;
 use serde_json::Value;
 
 use crate::http::{Request, form, pct};
@@ -185,7 +187,11 @@ const GRAPH_SHARED_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite.Sha
 
 /// The providers with a registration, so sign-in can be offered.
 pub fn available() -> Vec<String> {
-    ["google", "microsoft"].into_iter().filter(|id| provider(id).is_some()).map(str::to_string).collect()
+    ["google", "microsoft", public_client::PROVIDER]
+        .into_iter()
+        .filter(|id| *id == public_client::PROVIDER || provider(id).is_some())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Base64url without padding (RFC 4648 §5), as PKCE wants.

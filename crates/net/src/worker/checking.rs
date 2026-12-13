@@ -18,6 +18,14 @@ impl Pool {
             let failed = || Checked::Failed { error: why.into(), at: CheckedAt::Other, certificate: None };
             return self.sink.emit(Event::AccountChecked { check, incoming: failed(), outgoing: failed() });
         }
+        if public_oauth::is_public(&account) {
+            let failed = || Checked::Failed {
+                error: "public-client OAuth settings require an explicitly approved authorization check".into(),
+                at: CheckedAt::Other,
+                certificate: None,
+            };
+            return self.sink.emit(Event::AccountChecked { check, incoming: failed(), outgoing: Checked::Skipped });
+        }
         let password = password.map(|p| p.0).or_else(|| self.creds.get(&account)).unwrap_or_default();
         let smtp_password = smtp_password.map(|p| p.0).or_else(|| self.creds.get_smtp(&account));
         let sink = self.sink.clone();
@@ -50,7 +58,7 @@ pub(crate) fn settings(account: &AccountConfig, password: &str, smtp_password: O
             None => (account.login_name(), password),
         };
         let sign_in = crate::smtp::SignIn { user, password: secret, oauth: false, method: account.smtp_sign_in };
-        checked(crate::smtp::sign_in_only(&account.smtp, sign_in, crate::stream::Trusted::of(account)))
+        checked(crate::smtp::sign_in_only(&account.smtp, sign_in, crate::stream::Trusted::for_server(account, &account.smtp)))
     };
     (incoming, outgoing)
 }
@@ -69,11 +77,16 @@ fn incoming(acc: &AccountConfig, secret: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(url) = &acc.jmap {
-        jmap::Client::connect(url, user, secret, false)?;
+        jmap::Client::connect_with_tls(url, user, secret, false, acc.jmap_tls13)?;
         return Ok(());
     }
-    let mut c = Client::connect_trusting(&acc.imap, crate::stream::Trusted::of(acc))?;
-    c.login_as(user, secret, acc.sign_in)?;
+    let trusted = crate::stream::Trusted::for_server(acc, &acc.imap);
+    let mut c = Client::connect_trusting(&acc.imap, trusted)?;
+    if trusted.tls13 {
+        c.login_pacc(user, secret, acc.sign_in)?;
+    } else {
+        c.login_as(user, secret, acc.sign_in)?;
+    }
     c.logout();
     Ok(())
 }

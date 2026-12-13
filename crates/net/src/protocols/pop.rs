@@ -152,9 +152,20 @@ fn proto(m: impl Into<String>) -> NetError {
 }
 
 impl Client<Stream> {
+    /// Open an explicitly approved PACC POP endpoint using a verified OAuth grant.
+    pub fn connect_oauthbearer(server: &ServerConfig, grant: &crate::oauth::public_client::Grant) -> Result<Self> {
+        let ir = grant.mail_bearer(server, 995)?;
+        let mut client = Self::connect_trusting(server, stream::Trusted { tls13: true, ..Default::default() })?;
+        client.login_oauthbearer(&ir)?;
+        Ok(client)
+    }
+
     /// Connect as the server settings say (no sign-in yet): `trusted` is what the account trusts
     /// besides the usual authorities ([`stream::tls_trusting`]).
     pub fn connect_trusting(cfg: &ServerConfig, trusted: stream::Trusted<'_>) -> Result<Client<Stream>> {
+        if trusted.tls13 && cfg.security != Security::Tls {
+            return Err(NetError::Tls("PACC POP requires implicit TLS 1.3".into()));
+        }
         let sock = stream::tcp(&cfg.host, cfg.port)?;
         match cfg.security {
             Security::Tls => Client::greet(stream::tls_trusting(sock, &cfg.host, trusted)?),
@@ -267,6 +278,54 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
+    /// The pre-authentication POP3 capability list, bounded like other multiline replies.
+    fn pacc_capabilities(&mut self) -> Result<(bool, Vec<String>)> {
+        self.ok("CAPA").map_err(|e| auth(&e))?;
+        let body = self.multi(64 << 10)?;
+        let text = String::from_utf8_lossy(&body);
+        let mut user_pass = false;
+        let mut sasl = Vec::new();
+        for line in text.lines() {
+            let mut words = line.split_ascii_whitespace();
+            match words.next().map(str::to_ascii_uppercase).as_deref() {
+                Some("USER") => user_pass = true,
+                Some("SASL") => sasl.extend(words.map(str::to_ascii_uppercase)),
+                _ => {}
+            }
+        }
+        Ok((user_pass, sasl))
+    }
+
+    /// Discover supported password mechanisms without sending USER, PASS or AUTH.
+    pub(crate) fn pacc_password_available(&mut self) -> Result<bool> {
+        let (user_pass, sasl) = self.pacc_capabilities()?;
+        Ok(user_pass || sasl.iter().any(|name| name == "PLAIN" || name == "NTLM"))
+    }
+
+    /// Ask for capabilities over the secured PACC connection, then use an advertised
+    /// password mechanism. No fallback after an authentication attempt fails.
+    fn login_pacc(&mut self, user: &str, password: &str, method: mailcraft_model::SignInMethod) -> Result<()> {
+        use mailcraft_model::SignInMethod;
+        let (user_pass, sasl) = self.pacc_capabilities()?;
+        let has = |mechanism: &str| sasl.iter().any(|name| name == mechanism);
+        if method == SignInMethod::Ntlm && has("NTLM") {
+            return self.login_ntlm(user, password);
+        }
+        if matches!(method, SignInMethod::Automatic | SignInMethod::Password) {
+            if has("PLAIN") {
+                let token = mailcraft_model::base64::encode(format!("\0{user}\0{password}").as_bytes());
+                return self.ok(&format!("AUTH PLAIN {token}")).map(drop).map_err(|e| auth(&e));
+            }
+            if user_pass {
+                return self.login(user, password);
+            }
+            if method == SignInMethod::Automatic && has("NTLM") {
+                return self.login_ntlm(user, password);
+            }
+        }
+        Err(NetError::Auth("the PACC POP server does not advertise a compatible password sign-in".into()))
+    }
+
     /// NTLM's messages through RFC 5034's `AUTH` exchange (as [MS-POP3] has it): the server's
     /// challenge answered, the password never sent.
     fn login_ntlm(&mut self, user: &str, password: &str) -> Result<()> {
@@ -298,7 +357,36 @@ impl<S: Read + Write> Client<S> {
         if l.starts_with("+OK") { Ok(()) } else { Err(refused(&l)) }
     }
 
-    /// Sign in with an OAuth token (`AUTH XOAUTH2`).
+    /// RFC 5034/7628: CAPA must advertise OAUTHBEARER. Use a separate
+    /// initial response if it would exceed the 255-octet AUTH command limit.
+    fn login_oauthbearer(&mut self, ir: &str) -> Result<()> {
+        use crate::oauth::public_client::bearer_refused;
+        let (_, sasl) = self.pacc_capabilities()?;
+        if !sasl.iter().any(|name| name == "OAUTHBEARER") {
+            return Err(bearer_refused());
+        }
+        let cmd = format!("AUTH OAUTHBEARER {ir}");
+        if cmd.len() + 2 <= 255 {
+            self.send(&cmd)?;
+        } else {
+            self.send("AUTH OAUTHBEARER")?;
+            if self.line().map_err(|_| bearer_refused())?.trim_end() != "+" {
+                return Err(bearer_refused());
+            }
+            self.send(ir)?;
+        }
+        let reply = self.line().map_err(|_| bearer_refused())?;
+        if reply == "+OK" || reply.starts_with("+OK ") {
+            return Ok(());
+        }
+        if reply.starts_with("+ ") || reply == "+" {
+            self.send("AQ==")?;
+            let _ = self.line();
+        }
+        Err(bearer_refused())
+    }
+
+    /// Sign in with an OAuth token (AUTH XOAUTH2).
     pub fn login_xoauth2(&mut self, user: &str, token: &str) -> Result<()> {
         self.ok(&format!("AUTH XOAUTH2 {}", crate::oauth::xoauth2(user, token))).map(drop).map_err(|e| auth(&e))
     }
@@ -381,9 +469,12 @@ fn auth(e: &NetError) -> NetError {
 pub fn open(acc: &AccountConfig, secret: &str) -> Result<Client<Stream>> {
     let cfg = acc.pop.as_ref().ok_or_else(|| proto("not a POP account"))?;
     let user = acc.login_name();
-    let mut c = Client::connect_trusting(cfg, stream::Trusted::of(acc))?;
+    let trusted = stream::Trusted::for_server(acc, cfg);
+    let mut c = Client::connect_trusting(cfg, trusted)?;
     if acc.oauth.is_some() {
         c.login_xoauth2(user, secret)?;
+    } else if trusted.tls13 {
+        c.login_pacc(user, secret, acc.sign_in)?;
     } else {
         c.login_as(user, secret, acc.sign_in)?;
     }

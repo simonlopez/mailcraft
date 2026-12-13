@@ -3,12 +3,8 @@
 //! `qop=auth`; a nonce the server says is stale is answered again with the new one.
 
 use crate::hex;
+pub(crate) use crate::http::auth::challenges;
 use md5::{Digest, Md5};
-
-/// The longest `WWW-Authenticate` value read, and the most parameters kept from it: a server's
-/// headers are hostile like the rest of what it sends.
-const MAX_HEADER: usize = 4096;
-const MAX_PARAMS: usize = 32;
 
 /// A server's Digest challenge, and how many requests have answered its nonce (`nc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,70 +20,6 @@ pub(crate) struct Challenge {
     /// The nonce was refused only for being old: the same password, with the new nonce.
     pub stale: bool,
     pub count: u32,
-}
-
-/// The challenges in one `WWW-Authenticate` value: each scheme with its parameters (names lower
-/// case, quoted values unquoted). `Basic realm="a", Digest realm="b", nonce="c"` is two.
-pub(crate) fn challenges(value: &str) -> Vec<(String, Vec<(String, String)>)> {
-    let s: Vec<char> = value.chars().take(MAX_HEADER).collect();
-    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    let mut i = 0;
-    while i < s.len() {
-        while s.get(i).is_some_and(|c| *c == ',' || c.is_whitespace()) {
-            i += 1;
-        }
-        let start = i;
-        while s.get(i).is_some_and(|c| !matches!(c, ',' | '=') && !c.is_whitespace()) {
-            i += 1;
-        }
-        let token: String = s.get(start..i).unwrap_or_default().iter().collect();
-        if token.is_empty() {
-            // A stray `=`: past it.
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while s.get(j).is_some_and(|c| c.is_whitespace()) {
-            j += 1;
-        }
-        if s.get(j) != Some(&'=') {
-            out.push((token.to_ascii_lowercase(), Vec::new()));
-            continue;
-        }
-        i = j + 1;
-        while s.get(i).is_some_and(|c| c.is_whitespace()) {
-            i += 1;
-        }
-        let mut value = String::new();
-        if s.get(i) == Some(&'"') {
-            i += 1;
-            while let Some(&c) = s.get(i) {
-                i += 1;
-                match c {
-                    '"' => break,
-                    '\\' => {
-                        if let Some(&n) = s.get(i) {
-                            value.push(n);
-                            i += 1;
-                        }
-                    }
-                    c => value.push(c),
-                }
-            }
-        } else {
-            while let Some(&c) = s.get(i).filter(|c| **c != ',') {
-                value.push(c);
-                i += 1;
-            }
-            value = value.trim().to_string();
-        }
-        if let Some((_, params)) = out.last_mut()
-            && params.len() < MAX_PARAMS
-        {
-            params.push((token.to_ascii_lowercase(), value));
-        }
-    }
-    out
 }
 
 /// The strongest Digest challenge in a response's `WWW-Authenticate` headers (SHA-256 before
@@ -224,8 +156,6 @@ mod tests {
         for v in ["", "=", "Digest", "Digest ,,,", "Digest realm=\"", "Digest realm=\"\\", "Digest =x, nonce", "Digest a=\"b\\\"c\", nonce=n"] {
             let _ = challenge(&headers(v));
         }
-        let long = format!("Digest nonce=\"n\", {}", "x=y, ".repeat(10_000));
-        assert!(challenges(&long).first().is_some_and(|(_, p)| p.len() <= MAX_PARAMS));
         let mut c = challenge(&headers(r#"Digest realm="r", nonce="n", qop=auth"#)).unwrap();
         assert!(c.answer("a\"b\\c", "p", "GET", "/", "c").contains(r#"username="a\"b\\c""#));
     }

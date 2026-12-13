@@ -370,6 +370,55 @@ impl Write for Talk {
     }
 }
 
+#[test]
+fn oauthbearer_pop_negotiation_and_error_acknowledgement() {
+    for (caps, verdict, expected, ok) in [
+        ("SASL OAUTHBEARER", "+OK signed in\r\n", "CAPA\r\nAUTH OAUTHBEARER dG9rZW4=\r\n", true),
+        ("SASL OAUTHBEARER", "+ e30=\r\n-ERR token-secret\r\n", "CAPA\r\nAUTH OAUTHBEARER dG9rZW4=\r\nAQ==\r\n", false),
+        ("SASL XOAUTH2 PLAIN", "", "CAPA\r\n", false),
+    ] {
+        let input = format!("+OK ready\r\n+OK caps\r\n{caps}\r\n.\r\n{verdict}");
+        let mut c = Client::greet(Talk { input: std::io::Cursor::new(input.into_bytes()), written: Vec::new() }).unwrap();
+        let result = c.login_oauthbearer("dG9rZW4=");
+        assert_eq!(result.is_ok(), ok);
+        if let Err(e) = result {
+            assert!(!e.to_string().contains("token-secret"));
+        }
+        assert_eq!(c.r.into_inner().written, expected.as_bytes());
+    }
+    let ir = "a".repeat(256);
+    let input = b"+OK ready\r\n+OK caps\r\nSASL OAUTHBEARER\r\n.\r\n+ \r\n+OK signed in\r\n";
+    let mut c = Client::greet(Talk { input: std::io::Cursor::new(input.to_vec()), written: Vec::new() }).unwrap();
+    c.login_oauthbearer(&ir).unwrap();
+    assert_eq!(c.r.into_inner().written, format!("CAPA\r\nAUTH OAUTHBEARER\r\n{ir}\r\n").as_bytes());
+}
+
+#[test]
+fn pacc_pop_capability_probe_does_not_send_credentials() {
+    for (caps, available) in [("SASL PLAIN OAUTHBEARER", true), ("SASL OAUTHBEARER", false), ("USER", true)] {
+        let response = format!("+OK ready\r\n+OK caps\r\n{caps}\r\n.\r\n");
+        let mut c = Client::greet(Talk { input: std::io::Cursor::new(response.into_bytes()), written: Vec::new() }).unwrap();
+        assert_eq!(c.pacc_password_available().unwrap(), available);
+        assert_eq!(c.r.into_inner().written, b"CAPA\r\n");
+    }
+}
+
+#[test]
+fn pacc_pop_uses_advertised_password_mechanisms_only() {
+    use mailcraft_model::SignInMethod;
+    for (response, expected, ok) in [
+        ("+OK ready\r\n+OK caps\r\nSASL OAUTHBEARER PLAIN\r\n.\r\n+OK signed in\r\n", "CAPA\r\nAUTH PLAIN AHUAcA==\r\n", true),
+        ("+OK ready\r\n+OK caps\r\nUSER\r\n.\r\n+OK user\r\n+OK pass\r\n", "CAPA\r\nUSER u\r\nPASS p\r\n", true),
+        ("+OK ready\r\n+OK caps\r\nSASL OAUTHBEARER\r\n.\r\n", "CAPA\r\n", false),
+        ("+OK ready\r\n-ERR not supported\r\n", "CAPA\r\n", false),
+        ("+OK ready\r\n+OK caps\r\nUSER\r\nSASL PLAIN\r\n.\r\n-ERR refused\r\n", "CAPA\r\nAUTH PLAIN AHUAcA==\r\n", false),
+    ] {
+        let mut c = Client::greet(Talk { input: std::io::Cursor::new(response.as_bytes().to_vec()), written: Vec::new() }).unwrap();
+        assert_eq!(c.login_pacc("u", "p", SignInMethod::Automatic).is_ok(), ok);
+        assert_eq!(c.r.into_inner().written, expected.as_bytes());
+    }
+}
+
 /// Issue #123: NTLM (Outlook's Secure Password Authentication) over POP, when chosen: the
 /// server's challenge answered, the password never sent. Left to MailCraft, `USER` and `PASS`.
 #[test]

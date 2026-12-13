@@ -15,6 +15,8 @@ pub mod work_hours;
 
 mod colors;
 mod groups;
+mod jmap_edits;
+pub use jmap_edits::{JmapEdit, JmapEditAck, JmapEditField, JmapEditPlan, JmapEditStatus, MAX_JMAP_EDITS, jmap_text_write_allowed};
 mod kept_file;
 mod task;
 pub use colors::server_color;
@@ -265,6 +267,12 @@ pub struct Tombstone {
 /// An account's calendars and address books.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pim {
+    /// Raw JMAP object snapshots, committed with the derived read-only previews.
+    #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
+    pub jmap_raw: JmapRawPim,
+    /// Explicit local edit intents; retained across restart and conflicts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jmap_edits: Vec<JmapEdit>,
     #[serde(default)]
     pub calendars: Vec<CalendarInfo>,
     #[serde(default)]
@@ -430,6 +438,159 @@ pub struct HeldInvite {
     pub from: String,
 }
 
+/// Raw objects and the corresponding opaque JMAP object state, saved together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapRawService {
+    pub endpoint: String,
+    pub login: String,
+    pub principal: String,
+    pub account: String,
+    pub state: String,
+    pub objects: std::collections::BTreeMap<String, serde_json::Value>,
+    /// IDs whose account and every collection explicitly allowed full-object writes.
+    /// Old caches deserialize with no write rights until the next successful refresh.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub writable_ids: std::collections::BTreeSet<String>,
+}
+
+impl JmapRawService {
+    pub fn matches(&self, endpoint: &str, login: &str, principal: &str, account: &str) -> bool {
+        self.endpoint == endpoint && self.login == login && self.principal == principal && self.account == account && !self.state.is_empty()
+    }
+}
+
+/// Each service has an independent state. An absent service in a sync result
+/// means that its cache must not advance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapRawPim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendars: Option<JmapRawService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<JmapRawService>,
+}
+
+impl JmapRawPim {
+    pub fn is_empty(&self) -> bool {
+        self.calendars.is_none() && self.contacts.is_none()
+    }
+}
+
+/// A read-only JMAP preview, independently complete for each supplied service.
+/// None means that service was not read; Some(empty) means it was read and is empty.
+/// Only namespaced JMAP entries may be replaced by this result, never DAV or local data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapPreview {
+    pub calendars: Option<(Vec<CalendarInfo>, Vec<StoredEvent>)>,
+    pub contacts: Option<(Vec<BookInfo>, Vec<StoredCard>)>,
+}
+
+pub fn is_jmap_collection(id: &str) -> bool {
+    id.starts_with("jmap:")
+}
+
+impl Pim {
+    /// Keep a writable DAV backend in preference to a read-only JMAP preview. A
+    /// cached remote collection or pending remote work also prevents switching.
+    pub fn jmap_calendar_preview_allowed(&self) -> bool {
+        !self.caldav_home.as_deref().is_some_and(|h| !h.is_empty())
+            && !self.calendars.iter().any(|c| is_server_calendar(&c.id) && !is_jmap_collection(&c.id))
+            && self.task_lists.is_empty()
+            && !self.events.iter().any(|e| e.dirty && e.calendar != LOCAL)
+            && !self.deleted.iter().any(|e| e.calendar != LOCAL && !is_jmap_collection(&e.calendar))
+            && self.notices.is_empty()
+    }
+
+    pub fn jmap_contact_preview_allowed(&self) -> bool {
+        !self.carddav_home.as_deref().is_some_and(|h| !h.is_empty())
+            && !self.books.iter().any(|b| b.id != LOCAL && !is_jmap_collection(&b.id))
+            && !self.cards.iter().any(|c| c.dirty && c.book != LOCAL)
+    }
+
+    /// Apply a preview and its raw state together, only for services that can be
+    /// accepted by the current local model. Failed/omitted services stay unchanged.
+    pub fn merge_jmap_raw_preview(&mut self, preview: &JmapPreview, raw: &JmapRawPim, endpoint: &str, login: &str) {
+        let scoped = |cache: &JmapRawService| cache.endpoint == endpoint && cache.login == login && !cache.state.is_empty();
+        let calendars = preview.calendars.is_some() && self.jmap_calendar_preview_allowed() && raw.calendars.as_ref().is_some_and(scoped);
+        let contacts = preview.contacts.is_some() && self.jmap_contact_preview_allowed() && raw.contacts.as_ref().is_some_and(scoped);
+        if !calendars && !contacts {
+            return;
+        }
+        let accepted = JmapPreview {
+            calendars: if calendars { preview.calendars.clone() } else { None },
+            contacts: if contacts { preview.contacts.clone() } else { None },
+        };
+        self.merge_jmap_preview(&accepted);
+        if calendars {
+            self.jmap_raw.calendars = raw.calendars.clone();
+        }
+        if contacts {
+            self.jmap_raw.contacts = raw.contacts.clone();
+        }
+    }
+
+    /// Merge independently complete service previews. Preserve local edits and DAV
+    /// collections, and keep a writable local default. Preview IDs are never DAV URLs.
+    pub fn merge_jmap_preview(&mut self, preview: &JmapPreview) {
+        use std::collections::HashSet;
+        if self.jmap_calendar_preview_allowed()
+            && let Some((calendars, events)) = &preview.calendars
+        {
+            let ids: HashSet<_> = calendars.iter().filter(|c| is_jmap_collection(&c.id) && c.read_only).map(|c| c.id.as_str()).collect();
+            // The preview may not overwrite a local appointment or a dirty cached copy.
+            let retained: HashSet<_> = self
+                .events
+                .iter()
+                .filter(|e| !is_jmap_collection(&e.calendar) || e.dirty)
+                .map(|e| (e.event.uid.clone(), e.event.recurrence_id))
+                .collect();
+            let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
+            self.calendars.retain(|c| !is_jmap_collection(&c.id));
+            self.events.retain(|e| !is_jmap_collection(&e.calendar) || e.dirty);
+            self.calendars.extend(calendars.iter().filter(|c| ids.contains(c.id.as_str())).cloned());
+            self.events.extend(
+                events
+                    .iter()
+                    .filter(|e| {
+                        ids.contains(e.calendar.as_str())
+                            && is_jmap_collection(&e.href)
+                            && !e.dirty
+                            && !deleted.contains(e.href.as_str())
+                            && !retained.contains(&(e.event.uid.clone(), e.event.recurrence_id))
+                    })
+                    .cloned(),
+            );
+            if !self.calendars.iter().any(|c| c.id == LOCAL) {
+                self.calendars.insert(0, CalendarInfo::local());
+            }
+        }
+        if self.jmap_contact_preview_allowed()
+            && let Some((books, cards)) = &preview.contacts
+        {
+            let ids: HashSet<_> = books.iter().filter(|b| is_jmap_collection(&b.id) && b.read_only).map(|b| b.id.as_str()).collect();
+            let retained: HashSet<_> = self.cards.iter().filter(|c| !is_jmap_collection(&c.book) || c.dirty).map(|c| c.card.uid.clone()).collect();
+            let deleted: HashSet<_> = self.deleted.iter().map(|d| d.href.as_str()).collect();
+            self.books.retain(|b| !is_jmap_collection(&b.id));
+            self.cards.retain(|c| !is_jmap_collection(&c.book) || c.dirty);
+            self.books.extend(books.iter().filter(|b| ids.contains(b.id.as_str())).cloned());
+            self.cards.extend(
+                cards
+                    .iter()
+                    .filter(|c| {
+                        ids.contains(c.book.as_str())
+                            && is_jmap_collection(&c.href)
+                            && !c.dirty
+                            && !deleted.contains(c.href.as_str())
+                            && !retained.contains(&c.card.uid)
+                    })
+                    .cloned(),
+            );
+            if !self.books.iter().any(|b| b.id == LOCAL) {
+                self.books.insert(0, BookInfo::local());
+            }
+        }
+    }
+}
+
 /// What a CalDAV / CardDAV sync found, for the engine to merge into its [`Pim`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DavSync {
@@ -531,6 +692,16 @@ pub struct DavSync {
     /// the last of the syncs since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homes_kept: bool,
+    /// DAV did not complete (or was not needed); leave its discovery state untouched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dav_skipped: bool,
+    /// Optional read-only collaboration result, merged independently of DAV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jmap_preview: Option<Box<JmapPreview>>,
+    #[serde(default, skip_serializing_if = "JmapRawPim::is_empty")]
+    pub jmap_raw: JmapRawPim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jmap_edit_acks: Vec<JmapEditAck>,
 }
 
 impl Pim {
@@ -567,6 +738,10 @@ impl Pim {
     /// Calendars subscribed to by their links aren't the server's: they stay. Where the homes are
     /// is looked for again.
     pub fn leave_server(&mut self) {
+        self.jmap_raw = JmapRawPim::default();
+        for edit in &mut self.jmap_edits {
+            edit.status = JmapEditStatus::ScopeChanged;
+        }
         let mut kept_any = false;
         let stays = |calendar: &str| calendar == LOCAL || calendar.starts_with(SHARED) || is_web_calendar(calendar);
         self.events.retain_mut(|e| {
@@ -749,3 +924,6 @@ mod default_calendar_tests;
 mod shared_uid_tests;
 #[cfg(test)]
 mod web_calendar_tests;
+
+#[cfg(test)]
+mod jmap_preview_tests;

@@ -110,7 +110,9 @@ pub fn name_special(found: &mut [(Folder, String)], boxes: &[Mailbox]) {
 
 /// Refresh the folder list (and the mailbox ids behind it).
 pub async fn list_folders<H: Http>(c: &Client<H>, st: &mut State, account: &str) -> Result<Vec<Folder>> {
+    st.mailbox_roles.clear();
     let found = folders(account, &c.mailboxes().await?);
     st.mailboxes = found.iter().map(|(f, id)| (f.path.clone(), id.clone())).collect();
+    st.mailbox_roles = found.iter().map(|(f, id)| (id.clone(), f.role)).collect();
     Ok(found.into_iter().map(|(f, _)| f).collect())
 }

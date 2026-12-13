@@ -40,6 +40,7 @@ impl Pool {
             Job::StopIndex { account } => self.indexer.stop(&account),
             Job::CheckUpdates => self.check_updates(),
             Job::SignIn { account } => self.sign_in(account),
+            Job::SignInPublic { account, rules, approval } => self.sign_in_public(account, rules, approval),
             Job::AllowDirectory { account } => self.allow_directory(account),
             Job::Discover { email, rules } => self.discover(email, rules),
             Job::CheckAccount { check, account, password, smtp_password } => self.check_account(check, account, password, smtp_password),
@@ -77,6 +78,15 @@ impl Pool {
             Job::SetSync { messages, offline } => self.set_sync(messages, offline),
             Job::WorkOffline { on } => self.work_offline(on),
             Job::CancelTransfers { account } => self.cancel_transfers(&account),
+            Job::StartPublic { account, rules } => {
+                self.public_rules.insert(account.id.clone(), rules);
+                if self.offline || account.check_by_hand {
+                    self.stop(&account.id);
+                    self.start_when_online(account, None);
+                } else {
+                    self.start(account, None);
+                }
+            }
             Job::Start { account, password } if self.offline => self.start_when_online(account, password),
             // Looking only when asked (issue #104): not signed in until something is (one set so
             // while it ran stops looking now).
@@ -207,6 +217,9 @@ impl Pool {
             Job::WorkTime { account, request, .. } if !running => {
                 self.sink.emit(Event::WorkTime { account, request, work: None, error: Some(OFFLINE.into()), written: false });
             }
+            Job::GetSieveSource { account, request, id } if mail_offline => {
+                self.sink.emit(Event::SieveSource { account, request, id, source: None, error: Some(OFFLINE.into()) });
+            }
             Job::GetServerRules { account } | Job::SetServerRules { account, .. } if mail_offline => {
                 self.sink.emit(Event::ServerRules { account, rules: None, error: Some(OFFLINE.into()) });
             }
@@ -313,6 +326,7 @@ impl Pool {
     fn work_offline(&mut self, on: bool) {
         self.offline = on;
         if on {
+            self.cancel_public_authorizations();
             let ids: Vec<String> = self.workers.keys().cloned().collect();
             for id in ids {
                 self.stop(&id);
@@ -329,7 +343,9 @@ impl Pool {
     /// An account started while working offline: remembered (and its password kept) for when
     /// that's turned off.
     fn start_when_online(&mut self, account: AccountConfig, password: Option<Secret>) {
-        if let Some(p) = &password
+        let _ = self.public_for(&account);
+        if !public_oauth::is_public(&account)
+            && let Some(p) = &password
             && let Err(e) = self.creds.set(&account, &p.0)
         {
             self.sink.not_kept(&account.id, "the password", &e);
@@ -352,7 +368,7 @@ impl Pool {
                 true
             }
             Job::ExpandGroups { .. } => true,
-            Job::GetServerRules { .. } | Job::SetServerRules { .. } | Job::FreeBusy { .. } => true,
+            Job::GetServerRules { .. } | Job::GetSieveSource { .. } | Job::SetServerRules { .. } | Job::FreeBusy { .. } => true,
             Job::FindIdentities { .. } => true,
             Job::FetchBody { key } => self.store.read_body(key).is_none(),
             _ => false,
@@ -367,6 +383,8 @@ impl Pool {
     fn remove_account(&mut self, account: &str) {
         self.forget_saves(account);
         self.stop(account);
+        self.retire_public(account);
+        self.public_rules.remove(account);
         self.indexer.stop(account);
         // An import into it is thrown away, its data file with it.
         self.stop_import(account, mailcraft_model::job::StopHow::Discard);
@@ -378,6 +396,7 @@ impl Pool {
             pgp::forget_all(self.creds.as_ref(), &c);
             self.creds.delete_secret(&c, DAV_SECRET);
             self.creds.delete_secret(&c, DIRECTORY_SECRET);
+            self.creds.delete_public_grant(&c);
         }
     }
 

@@ -1,5 +1,8 @@
 # Microsoft and Google sign-in
 
+For native PACC-discovered public-client OAuth and the live Stalwart test matrix,
+see [Stalwart OAuth interoperability](oauth-stalwart.md).
+
 A build of MailCraft offers **Sign in with Microsoft** and **Sign in with Google** only when it
 carries a registered app. This page is for whoever builds or ships MailCraft, for users adding a
 Gmail or Google Workspace account, for users whose Outlook.com account won't connect, and for
@@ -22,7 +25,7 @@ program from taking over the sign-in.
 - `release.yml` passes the repository secrets with these names to the build.
 - `release-artcraft.yml` (the ArtCraft suite's shared release, unused) would need a step added
   to pass them through.
-- Without them, only passwords work, so an Outlook.com account can't be added.
+- Without them, the registered Microsoft/Google flows are unavailable. Native PACC public-client OAuth does not require these build variables.
 
 ## Register the app with Microsoft
 

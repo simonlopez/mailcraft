@@ -142,10 +142,30 @@ mod tests {
         assert_eq!(copy.parent(), Some(copies.as_path()));
         assert_eq!(std::fs::read(&copy).unwrap(), b"RIFF one");
         assert_eq!(playable(&mine, mail, Some(&copies), media), Some(copy.clone()), "the same file, the same copy");
-        // Windows reads it: app packages are let into the folder.
-        let acl = Command::new("icacls").arg(&copy).output().unwrap();
-        let acl = String::from_utf8_lossy(&acl.stdout);
-        assert!(acl.contains("ALL APPLICATION PACKAGES") || acl.contains("S-1-15-2-1"), "{acl}");
+        // Inspect inherited allow rules by SID and rights, not icacls' localized account names.
+        // Pass the path as data (not PowerShell source), including non-ASCII names.
+        let acl = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:MAILCRAFT_TEST_SOUND_COPY
+$rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+foreach ($rule in $acl.GetAccessRules($false, $true, [System.Security.Principal.SecurityIdentifier])) {
+    if ($rule.IdentityReference.Value -eq 'S-1-15-2-1' -and
+        $rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+        ($rule.FileSystemRights -band $rx) -eq $rx) {
+        exit 0
+    }
+}
+Write-Error 'Missing inherited read/execute allow rule for S-1-15-2-1'
+exit 1"#,
+            ])
+            .env("MAILCRAFT_TEST_SOUND_COPY", &copy)
+            .output()
+            .unwrap();
+        assert!(acl.status.success(), "ACL check failed: {}", String::from_utf8_lossy(&acl.stderr));
 
         let gong = dir.join("gong.wav");
         std::fs::write(&gong, b"RIFF gong").unwrap();

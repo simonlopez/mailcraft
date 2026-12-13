@@ -24,6 +24,8 @@ impl Session {
             provider_servers: HashMap::new(),
             account_check: None,
             checks: 0,
+            sieve_view: None,
+            sieve_requests: 0,
             asked_password: HashSet::new(),
             remembered: HashSet::new(),
             list: Vec::new(),

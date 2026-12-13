@@ -46,15 +46,19 @@ impl Session {
         // The answers given here to invitations put on this computer, before the server's copy
         // of the same meeting (CalDAV scheduling) takes their place (issue #30).
         let answered = self.answered_here(account);
+        let jmap_scope = self.account(account).and_then(|a| a.config.jmap.as_ref().map(|endpoint| (endpoint.clone(), a.config.username.clone())));
         let p = self.pim_mut(account);
+        let fresh_preview = sync.pass == 0 || sync.pass > p.dav_pass;
         // Taken in: the next sync may start (it waits for this, saved below).
         p.dav_pass = p.dav_pass.max(sync.pass);
         // Task lists asked for, tried (made, and read with the others; or said why not).
         p.new_task_lists.retain(|n| !sync.made_task_lists.contains(n));
-        p.caldav_home = sync.caldav_home.clone().or_else(|| Some(String::new()));
-        p.carddav_home = sync.carddav_home.clone().or_else(|| Some(String::new()));
-        if !sync.homes_kept || p.dav_checked.is_none() {
-            p.dav_checked = Some(sync.checked);
+        if !sync.dav_skipped {
+            p.caldav_home = sync.caldav_home.clone().or_else(|| Some(String::new()));
+            p.carddav_home = sync.carddav_home.clone().or_else(|| Some(String::new()));
+            if !sync.homes_kept || p.dav_checked.is_none() {
+                p.dav_checked = Some(sync.checked);
+            }
         }
         if let Some(schedules) = sync.auto_schedule {
             p.auto_schedule = schedules;
@@ -285,6 +289,36 @@ impl Session {
                 p.cards.extend(taken.into_iter().rev().cloned());
             }
             p.books = list;
+        }
+        // A real DAV collection takes precedence during the read-only migration.
+        // Never keep a JMAP cursor after that service switches to DAV.
+        if sync.caldav_home.as_deref().is_some_and(|h| !h.is_empty()) || sync.calendars.is_some() {
+            p.jmap_raw.calendars = None;
+        }
+        if sync.carddav_home.as_deref().is_some_and(|h| !h.is_empty()) || sync.books.is_some() {
+            p.jmap_raw.contacts = None;
+        }
+        if fresh_preview
+            && let Some(preview) = &sync.jmap_preview
+            && let Some((endpoint, login)) = &jmap_scope
+        {
+            if sync.jmap_raw.is_empty() {
+                // Older preview events (and existing fixtures) carry no raw state.
+                p.merge_jmap_preview(preview);
+                if preview.calendars.is_some() {
+                    p.jmap_raw.calendars = None;
+                }
+                if preview.contacts.is_some() {
+                    p.jmap_raw.contacts = None;
+                }
+            } else {
+                p.merge_jmap_raw_preview(preview, &sync.jmap_raw, endpoint, login);
+            }
+        }
+        if fresh_preview {
+            for ack in &sync.jmap_edit_acks {
+                p.acknowledge_jmap_edit(ack);
+            }
         }
         p.ensure_defaults();
         for e in sync.errors.iter().take(3) {

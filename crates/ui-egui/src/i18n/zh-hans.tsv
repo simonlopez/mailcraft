@@ -2713,3 +2713,11 @@ count	occurrences	次
 	Work time	工作时间
 	Write to a mailto: link	写信给 mailto: 链接
 	Your details for your organisation's signature	用于组织签名的你的信息
+	JMAP edit pending	JMAP 修改待同步
+	JMAP edit conflicts with the server	JMAP 修改与服务器冲突
+	JMAP edit refused by the server	服务器拒绝了 JMAP 修改
+	JMAP edit belongs to a previous connection	JMAP 修改属于先前的连接
+	No published IMAP/SMTP settings: check the server names under Server settings.	没有公开的 IMAP/SMTP 设置：请在服务器设置中检查服务器名称。
+	Only use this server if you trust it with your password.	只有在信任此服务器并愿意向其发送密码时才使用它。
+	Possible JMAP server: {url}	可能的 JMAP 服务器：{url}
+	Use this JMAP server	使用此 JMAP 服务器

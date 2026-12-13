@@ -21,6 +21,114 @@ thread_local! {
     pub(in crate::worker) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Probe here rather than from autoconfig: protocol clients already depend on
+/// discovery, and the worker must not introduce a reverse module dependency.
+fn probe_password(protocol: &str, server: &mailcraft_model::ServerConfig) -> crate::Result<bool> {
+    let trust = crate::stream::Trusted { tls13: true, ..Default::default() };
+    match protocol {
+        "IMAP" => {
+            let mut client = crate::imap::Client::connect_trusting(server, trust)?;
+            let available = client.pacc_password_available(mailcraft_model::SignInMethod::Automatic);
+            client.logout();
+            available
+        }
+        "POP3" => {
+            let mut client = crate::pop::Client::connect_trusting(server, trust)?;
+            let available = client.pacc_password_available();
+            client.quit()?;
+            available
+        }
+        "SMTP" => crate::smtp::probe_pacc_password(server),
+        _ => Err(crate::NetError::Protocol("unknown PACC mail protocol".into())),
+    }
+}
+
+/// Record the result of anonymous probes in the discovery source, without copying
+/// untrusted server replies into the UI/log. Retain the advertised candidates so
+/// a temporary outage cannot be mistaken for an instruction to guess another host.
+fn probe_pacc_mail(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&str, &mailcraft_model::ServerConfig) -> crate::Result<bool>) {
+    let c = &found.config;
+    let endpoints = [("IMAP", Some(&c.imap)), ("POP3", c.pop.as_ref()), ("SMTP", Some(&c.smtp))];
+    for (protocol, endpoint) in endpoints {
+        let Some(server) = endpoint.filter(|server| c.pacc_mail_tls13.contains(server)) else { continue };
+        let status = match probe(protocol, server) {
+            Ok(true) => "password available",
+            Ok(false) => "no compatible password",
+            Err(_) => "probe failed",
+        };
+        found.source.push_str(&format!("; {protocol}: {status}"));
+    }
+}
+
+/// Probe the actual PACC DAV candidates, not guessed/manual addresses.
+fn probe_pacc_dav(found: &mut crate::autoconfig::Found, mut probe: impl FnMut(&str) -> crate::Result<(String, &'static str)>) {
+    let c = &mut found.config;
+    let mut results = std::collections::HashMap::<String, (Option<String>, &'static str)>::new();
+    let origin = |url: &str| crate::http::Url::parse(url).ok().filter(|u| u.https && u.port == 443).map(|u| u.origin());
+    // Resolve each distinct advertised front door only once, without any
+    // account credentials. Traditional and JMAP fallback policies differ.
+    for settings in [&c.pacc_dav_tls13, &c.jmap_dav_fallback].into_iter().flatten() {
+        for (name, address) in [("CalDAV", &settings.caldav), ("CardDAV", &settings.carddav)] {
+            if address.is_empty() {
+                continue;
+            }
+            let (_, status) = results.entry(address.clone()).or_insert_with(|| match probe(address) {
+                Ok((url, status)) => (Some(url), status),
+                Err(_) => (None, "probe failed"),
+            });
+            found.source.push_str(&format!("; {name}: {status}"));
+        }
+    }
+    let resolve = |address: &str| results.get(address).and_then(|(url, _)| url.as_ref());
+    let mut traditional = c.pacc_dav_tls13.clone();
+    if let Some(settings) = &mut traditional {
+        let original = settings.clone();
+        for address in [&mut settings.caldav, &mut settings.carddav] {
+            if let Some(final_url) = resolve(address) {
+                *address = final_url.clone();
+            }
+        }
+        let changed_origin = [(&original.caldav, &settings.caldav), (&original.carddav, &settings.carddav)]
+            .into_iter()
+            .any(|(before, after)| !before.is_empty() && origin(before) != origin(after));
+        if changed_origin {
+            let incoming = if c.imap.host.is_empty() { c.pop.as_ref().unwrap_or(&c.imap) } else { &c.imap };
+            let same_origin = {
+                let mut origins = [&settings.caldav, &settings.carddav].into_iter().filter(|a| !a.is_empty()).map(|a| origin(a));
+                let common = origins.next().flatten();
+                common.is_some() && origins.all(|o| o == common)
+            };
+            let valid = same_origin && c.pacc_mail_tls13.contains(incoming) && settings.username.is_none() && c.dav.as_ref() == Some(&original);
+            if valid {
+                c.pacc_dav_redirect_from = Some(incoming.clone());
+                found.source.push_str("; DAV redirected: approve the final address");
+            } else {
+                *settings = original;
+                found.source.push_str("; DAV cross-origin redirect requires separate configuration");
+            }
+        }
+    }
+    if c.dav == c.pacc_dav_tls13 {
+        c.dav.clone_from(&traditional);
+    } else if let (Some(dav), Some(verified)) = (&mut c.dav, &traditional) {
+        for (address, final_url) in [(&mut dav.caldav, &verified.caldav), (&mut dav.carddav, &verified.carddav)] {
+            if resolve(address) == Some(final_url) && origin(address) == origin(final_url) {
+                *address = final_url.clone();
+            }
+        }
+    }
+    c.pacc_dav_tls13 = traditional;
+    // The JMAP fallback has only Session-origin approval, never independent
+    // cross-origin approval. Retain the original path if the origin changed.
+    if let Some(settings) = &mut c.jmap_dav_fallback {
+        for address in [&mut settings.caldav, &mut settings.carddav] {
+            if let Some(final_url) = resolve(address).filter(|url| origin(address) == origin(url)) {
+                *address = final_url.clone();
+            }
+        }
+    }
+}
+
 impl Pool {
     /// Browser sign-in for an OAuth account, on its own thread: the page opens through the UI
     /// (`Event::OpenUrl`), the refresh token goes to the keychain, then the account starts.
@@ -290,7 +398,19 @@ impl Pool {
     pub(super) fn discover(&self, email: String, rules: mailcraft_model::DiscoverRules) {
         let (sink, asked) = (self.sink.clone(), email.clone());
         let spawned = spawn("mail-discover", move || {
-            let found = crate::autoconfig::discover_by(&email, &rules);
+            // Prefer a verified native public-client candidate, without
+            // probing it with a password or guessing additional services.
+            if let Ok(discovery) = crate::autoconfig::oauth_public::Discovery::discover(&email, &rules)
+                && let Ok(found) = discovery.candidate(&email)
+            {
+                sink.emit(Event::Discovered { email, config: Some(Box::new(found.config)), source: found.source });
+                return;
+            }
+            let mut found = crate::autoconfig::discover_all(&email, &rules);
+            if let Some(f) = &mut found {
+                probe_pacc_mail(f, probe_password);
+                probe_pacc_dav(f, crate::dav::probe_pacc);
+            }
             let (config, source) = match found {
                 Some(f) => (Some(Box::new(f.config)), f.source),
                 None => (None, String::new()),
@@ -324,5 +444,89 @@ impl Pool {
             let (account, host) = asked;
             self.sink.emit(Event::ProviderServers { account, host, imap: None, pop: None, smtp: None });
         }
+    }
+}
+
+#[cfg(test)]
+mod pacc_tests {
+    use super::*;
+
+    #[test]
+    fn dav_probe_updates_matching_candidates_without_changing_manual_settings() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        let dav = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/.well-known/caldav".into(),
+            carddav: "https://mail.example.org/.well-known/carddav".into(),
+            username: None,
+        };
+        config.dav = Some(dav.clone());
+        config.pacc_dav_tls13 = Some(dav.clone());
+        config.jmap_dav_fallback = Some(dav);
+        let mut found = crate::autoconfig::Found { config, source: "PACC".into() };
+        let mut asked = Vec::new();
+        probe_pacc_dav(&mut found, |url| {
+            asked.push(url.to_string());
+            if url.ends_with("/caldav") {
+                Ok(("https://mail.example.org/dav/cal/".into(), "password available"))
+            } else {
+                Err(crate::NetError::Tls("refused".into()))
+            }
+        });
+        assert_eq!(asked.len(), 2);
+        let c = &found.config;
+        assert_eq!(c.dav, c.pacc_dav_tls13);
+        assert_eq!(c.dav, c.jmap_dav_fallback);
+        assert_eq!(c.dav.as_ref().unwrap().caldav, "https://mail.example.org/dav/cal/");
+        assert_eq!(c.dav.as_ref().unwrap().carddav, "https://mail.example.org/.well-known/carddav");
+        assert!(found.source.contains("CardDAV: probe failed"));
+
+        found.config.dav.as_mut().unwrap().caldav = "https://manual.example.org/cal/".into();
+        probe_pacc_dav(&mut found, |_| Ok(("https://mail.example.org/other/".into(), "password available")));
+        assert_eq!(found.config.dav.unwrap().caldav, "https://manual.example.org/cal/");
+    }
+
+    #[test]
+    fn cross_origin_password_dav_candidate_is_bound_to_mail_and_not_jmap_fallback() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        config.imap.host = "mail.example.org".into();
+        config.pacc_mail_tls13 = vec![config.imap.clone()];
+        let dav = mailcraft_model::DavSettings {
+            caldav: "https://mail.example.org/cal/".into(),
+            carddav: "https://mail.example.org/card/".into(),
+            username: None,
+        };
+        config.dav = Some(dav.clone());
+        config.pacc_dav_tls13 = Some(dav.clone());
+        config.jmap_dav_fallback = Some(dav.clone());
+        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
+        probe_pacc_dav(&mut found, |url| Ok((url.replace("mail.example.org", "dav.example.org"), "password available")));
+        assert_eq!(found.config.pacc_dav_redirect_from, Some(config.imap.clone()));
+        assert_eq!(found.config.dav, found.config.pacc_dav_tls13);
+        assert_eq!(found.config.dav.as_ref().unwrap().caldav, "https://dav.example.org/cal/");
+        assert_eq!(found.config.jmap_dav_fallback, Some(dav.clone()));
+        let mut mixed = crate::autoconfig::Found { config, source: "PACC".into() };
+        probe_pacc_dav(&mut mixed, |url| {
+            let host = if url.ends_with("/cal/") { "dav.example.org" } else { "card.example.org" };
+            Ok((url.replace("mail.example.org", host), "password available"))
+        });
+        assert!(mixed.config.pacc_dav_redirect_from.is_none());
+        assert_eq!(mixed.config.dav, Some(dav));
+    }
+
+    #[test]
+    fn only_verified_mail_endpoints_are_probed_and_failures_do_not_change_settings() {
+        let mut config = AccountConfig::guess("alice@example.org");
+        config.pacc_mail_tls13 = vec![config.imap.clone()];
+        let mut found = crate::autoconfig::Found { config: config.clone(), source: "PACC".into() };
+        probe_pacc_mail(&mut found, |protocol, server| {
+            assert_eq!(protocol, "IMAP");
+            assert_eq!(server, &config.imap);
+            Ok(false)
+        });
+        assert_eq!(found.source, "PACC; IMAP: no compatible password");
+        assert_eq!(found.config, config);
+        probe_pacc_mail(&mut found, |_, _| Err(crate::NetError::Tls("certificate refused".into())));
+        assert!(found.source.ends_with("; IMAP: probe failed"));
+        assert_eq!(found.config, config);
     }
 }

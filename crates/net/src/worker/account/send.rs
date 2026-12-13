@@ -290,6 +290,12 @@ impl Worker {
     /// refresh token and the message tried once more.
     pub(crate) fn deliver(&mut self, raw: &[u8], from: &str, recipients: &[String], sent_folder: Option<&str>) -> Result<()> {
         match self.deliver_once(raw, from, recipients, sent_folder) {
+            Err(NetError::Auth(m)) if super::super::public_oauth::is_public(&self.acc) => {
+                // Renew for the next job, but do not immediately replay a public-client
+                // submission that might already have made a server-side change.
+                self.failed(NetError::Auth(m.clone()));
+                Err(NetError::Auth(m))
+            }
             Err(NetError::Auth(m)) if self.acc.oauth.is_some() => {
                 log::info!("{}: sending: token refused ({m}); refreshing it", self.acc.id);
                 self.renew_token()?;
@@ -322,6 +328,9 @@ impl Worker {
             let Some(Conn::Jmap(c)) = &self.conn else { return Err(NetError::Closed("not connected".into())) };
             return jmap::send(c, &self.jstate, sent.as_deref(), raw, from, recipients);
         }
+        if super::super::public_oauth::is_public(&self.acc) {
+            return self.send_public_smtp(from, recipients, raw);
+        }
         let (user, secret) = match self.acc.smtp_username.as_deref().map(str::trim).filter(|u| !u.is_empty() && self.acc.oauth.is_none()) {
             // The outgoing server's own sign-in (issue #3: its user name differs from the
             // incoming server's), with its own password.
@@ -336,7 +345,8 @@ impl Worker {
             None => (self.acc.login_name().to_string(), self.secret()?),
         };
         let sign_in = smtp::SignIn { user: &user, password: &secret, oauth: self.acc.oauth.is_some(), method: self.acc.smtp_sign_in };
-        let sent = smtp::send_trusting(&self.acc.smtp, sign_in, from, recipients, raw, crate::stream::Trusted::of(&self.acc));
+        let trusted = crate::stream::Trusted::for_server(&self.acc, &self.acc.smtp);
+        let sent = smtp::send_trusting(&self.acc.smtp, sign_in, from, recipients, raw, trusted);
         sent.map_err(|e| match e {
             NetError::Auth(m) if self.acc.oauth.as_deref() == Some("microsoft") => NetError::Auth(microsoft_refusal(&m, &self.granted())),
             e => e,

@@ -94,6 +94,8 @@ pub enum Job {
     /// Start (or restart) the worker for an account. `password` is set when the user just typed
     /// it (the app stores it in the system keychain); otherwise the keychain is asked.
     Start { account: AccountConfig, password: Option<Secret> },
+    /// Resume a previously approved native OAuth account under current discovery policy.
+    StartPublic { account: AccountConfig, rules: crate::DiscoverRules },
     /// Keep the outgoing server's own password (an account whose SMTP sign-in isn't the incoming
     /// server's: `smtp_username`), in the system keychain apart from the account's password.
     SmtpPassword { account: AccountConfig, password: Secret },
@@ -165,6 +167,8 @@ pub enum Job {
     CheckAccount { check: u64, account: AccountConfig, password: Option<Secret>, smtp_password: Option<Secret> },
     /// Sign an OAuth account in through the browser; it starts once signed in.
     SignIn { account: AccountConfig },
+    /// Start native OAuth after explicit approval of the fresh discovery candidate.
+    SignInPublic { account: AccountConfig, rules: crate::DiscoverRules, approval: String },
     /// Work offline (every account's connection closed, changes and mail kept to send later), or
     /// connect again.
     WorkOffline { on: bool },
@@ -185,6 +189,8 @@ pub enum Job {
     /// Read the mailbox's rules on its server (Exchange's, issue #139; Sieve's, issue #243); answered by
     /// [`Event::ServerRules`].
     GetServerRules { account: String },
+    /// Download one explicitly selected JMAP Sieve script, without writing it.
+    GetSieveSource { account: String, request: u64, id: String },
     /// Change them, then read them again; `drop_outlook_list`: remove Outlook's own copy of the
     /// rules, which the server won't change them beside.
     /// `keywords`: each category's keyword by its name, for rules written as Sieve (issue #243).
@@ -390,9 +396,11 @@ pub enum PgpSignature {
 impl Job {
     pub fn account(&self) -> &str {
         match self {
-            Job::Start { account, .. } | Job::SmtpPassword { account, .. } | Job::DavPassword { account, .. } | Job::Remember { account, .. } => {
-                &account.id
-            }
+            Job::Start { account, .. }
+            | Job::StartPublic { account, .. }
+            | Job::SmtpPassword { account, .. }
+            | Job::DavPassword { account, .. }
+            | Job::Remember { account, .. } => &account.id,
             Job::FetchBody { key } => &key.account,
             Job::Remove { account }
             | Job::SyncAll { account }
@@ -409,6 +417,7 @@ impl Job {
             | Job::SetVacation { account, .. }
             | Job::WorkTime { account, .. }
             | Job::GetServerRules { account }
+            | Job::GetSieveSource { account, .. }
             | Job::SetServerRules { account, .. }
             | Job::SyncDav { account }
             | Job::ReadShared { account, .. }
@@ -447,6 +456,7 @@ impl Job {
             | Job::CheckRevocation { .. }
             | Job::FindHeldKeys { .. } => "",
             Job::SignIn { account }
+            | Job::SignInPublic { account, .. }
             | Job::AllowDirectory { account }
             | Job::ImportIdentity { account, .. }
             | Job::ForgetIdentity { account }

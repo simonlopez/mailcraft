@@ -169,3 +169,67 @@ fn an_imap_servers_rules_are_offered_unless_it_keeps_none() {
     assert_eq!(*s.server_rules(&id), ServerRulesState::NotOffered);
     assert!(s.server_rule_accounts().is_empty());
 }
+
+#[test]
+fn jmap_sieve_scripts_are_read_without_enabling_legacy_rule_mutations() {
+    use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, SieveScriptSummary};
+
+    let mut s = Session::open(Some(temp("jmap-server-rules")), mailcraft_model::dates::Clock::new(NOW, 0));
+    let id = s.run("account.add", &json!({"email": "me@studio.example", "password": "pw", "jmap": "https://mail.example/jmap"})).unwrap()["account"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.take_jobs();
+    assert_eq!(s.server_rule_accounts(), std::slice::from_ref(&id));
+    s.load_server_rules(&id).unwrap();
+    assert!(matches!(s.take_jobs().as_slice(), [Job::GetServerRules { .. }]));
+    let script = SieveScriptSummary { id: "S1".into(), name: Some("managed".into()), is_active: true };
+    let rules = ServerRules { sieve_scripts: Some(vec![script]), ..Default::default() };
+    s.apply(Event::ServerRules { account: id.clone(), rules: Some(rules), error: None });
+    let read = s.server_rules_json(&id);
+    assert_eq!(read["rules"]["sieveScripts"][0]["name"], "managed");
+    assert_eq!(read["rules"]["sieveScripts"][0]["isActive"], true);
+    assert!(s.save_server_rule(&id, None, rule("Bills", "bill"), false).is_err());
+    assert!(s.resume_server_rules(&id).is_err());
+    assert!(s.switch_server_rule(&id, "S1", false, false).is_err());
+    assert!(s.delete_server_rule(&id, "S1", false).is_err());
+    assert!(s.move_server_rule(&id, "S1", true, false).is_err());
+    assert!(s.take_jobs().is_empty());
+    s.apply(Event::ServerRules { account: id.clone(), rules: None, error: Some(NO_JMAP_SERVER_RULES.into()) });
+    assert!(s.server_rule_accounts().is_empty());
+    s.jmap_only = true;
+    s.load_server_rules(&id).unwrap();
+    assert!(matches!(s.take_jobs().as_slice(), [Job::GetServerRules { .. }]));
+}
+
+#[test]
+fn sieve_source_is_explicit_correlated_and_cleared_on_close() {
+    use mailcraft_model::job::Secret;
+    use mailcraft_model::organize::SieveScriptSummary;
+
+    let mut s = Session::open(None, mailcraft_model::dates::Clock::new(NOW, 0));
+    let params = json!({"email": "me@studio.example", "password": "pw", "jmap": "https://mail.example/jmap"});
+    let account = s.run("account.add", &params).unwrap()["account"].as_str().unwrap().to_string();
+    s.take_jobs();
+    assert!(s.load_sieve_source(&account, "S1").is_err());
+    let scripts = vec![SieveScriptSummary { id: "S1".into(), name: Some("managed".into()), is_active: true }];
+    let rules = ServerRules { sieve_scripts: Some(scripts), ..Default::default() };
+    s.apply(Event::ServerRules { account: account.clone(), rules: Some(rules), error: None });
+    assert!(s.load_sieve_source(&account, "unknown").is_err());
+    assert!(s.take_jobs().is_empty());
+    s.load_sieve_source(&account, "S1").unwrap();
+    let jobs = s.take_jobs();
+    let [Job::GetSieveSource { request, .. }] = jobs.as_slice() else { panic!("{jobs:?}") };
+    let reply =
+        |request| Event::SieveSource { account: account.clone(), request, id: "S1".into(), source: Some(Secret("keep;".into())), error: None };
+    s.apply(reply(request.saturating_add(1)));
+    assert!(s.sieve_source(&account, "S1").unwrap().result.is_none());
+    let event = reply(*request);
+    assert!(!format!("{event:?}").contains("keep;"));
+    s.apply(event.clone());
+    assert_eq!(s.sieve_source(&account, "S1").unwrap().result.as_ref().unwrap().as_ref().unwrap().0, "keep;");
+    assert!(!s.server_rules_json(&account).to_string().contains("keep;"));
+    s.close_sieve_source();
+    s.apply(event);
+    assert!(s.sieve_source(&account, "S1").is_none());
+}

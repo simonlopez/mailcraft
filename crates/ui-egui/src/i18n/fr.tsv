@@ -2708,3 +2708,11 @@ count	occurrences	occurrences
 	Work time	Horaires de travail
 	Write to a mailto: link	Écrire à un lien mailto:
 	Your details for your organisation's signature	Vos coordonnées pour la signature de votre organisation
+	JMAP edit pending	Modification JMAP en attente
+	JMAP edit conflicts with the server	Modification JMAP en conflit avec le serveur
+	JMAP edit refused by the server	Modification JMAP refusée par le serveur
+	JMAP edit belongs to a previous connection	Modification JMAP liée à une connexion précédente
+	No published IMAP/SMTP settings: check the server names under Server settings.	Aucun paramètre IMAP/SMTP publié : vérifiez les noms des serveurs dans les paramètres du serveur.
+	Only use this server if you trust it with your password.	N’utilisez ce serveur que si vous lui faites confiance pour lui transmettre votre mot de passe.
+	Possible JMAP server: {url}	Serveur JMAP possible : {url}
+	Use this JMAP server	Utiliser ce serveur JMAP

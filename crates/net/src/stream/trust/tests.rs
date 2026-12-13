@@ -11,10 +11,14 @@ type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 /// A TLS handshake, in memory, between `client` and `mail.corp.test` presenting `identity`.
 /// The client's verdict on the server's certificates, as the error it gives.
 fn handshake(client: Arc<ClientConfig>, identity: Identity) -> Result<(), String> {
+    handshake_versions(client, identity, &[&rustls::version::TLS13, &rustls::version::TLS12])
+}
+
+fn handshake_versions(client: Arc<ClientConfig>, identity: Identity, versions: &[&'static rustls::SupportedProtocolVersion]) -> Result<(), String> {
     let provider = super::ring_provider();
     let (chain, key) = identity;
     let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(chain, key)
@@ -199,4 +203,16 @@ fn a_refusal_names_the_server_and_the_certificate() {
     assert_eq!(refused.status(), SyncStatus::Error { error: said, kind });
     assert!(refused.is_fatal() && refused.is_retryable());
     assert!(mailcraft_model::is_certificate_fingerprint(&print) && !mailcraft_model::is_certificate_fingerprint("zz"));
+}
+
+#[test]
+fn pacc_tls13_refuses_tls12_and_keeps_certificate_validation() {
+    let strict = || super::client_config_tls13(check(vec![internal_ca()], &[])).unwrap();
+    let tls12 = &[&rustls::version::TLS12];
+    let tls13 = &[&rustls::version::TLS13];
+    assert!(handshake_versions(strict(), server_identity(), tls12).is_err());
+    assert_eq!(handshake_versions(config(vec![internal_ca()], &[]), server_identity(), tls12), Ok(()));
+    assert_eq!(handshake_versions(strict(), server_identity(), tls13), Ok(()));
+    let untrusted = super::client_config_tls13(check(vec![], &[])).unwrap();
+    assert!(handshake_versions(untrusted, server_identity(), tls13).is_err());
 }

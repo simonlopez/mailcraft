@@ -17,7 +17,9 @@ use mailcraft_model::ical::{self, CalEvent};
 use mailcraft_model::pim::{BookInfo, CalendarInfo, DavSync, LOCAL, Pim, StoredCard, StoredEvent, StoredTask, TaskList};
 use mailcraft_model::vcard;
 
+use crate::autoconfig::oauth_public::{CALENDARS, CONTACTS};
 use crate::http::{self, Request, Response, Url};
+use crate::oauth::public_client::{Grant, HttpBearer};
 use crate::{NetError, Result};
 
 /// Largest answer read.
@@ -108,6 +110,8 @@ enum Auth {
     Password { user: String, password: String, basic: String },
     /// An OAuth access token, and the hosts it may go to.
     Bearer(bearer::Bearer),
+    /// A native public-client token, confined to its approved HTTPS resource.
+    PublicClient { kind: Kind, scope: HttpBearer },
 }
 
 /// A signed-in DAV session: Basic sign-in, or Digest once the server asks for it, or Bearer token.
@@ -119,6 +123,8 @@ pub struct Dav {
     /// Set while the account's server is being looked for: who may have the password then.
     /// Only for Password auth.
     guard: std::sync::Mutex<Option<guard::Guard>>,
+    /// For automatic PACC DAV: the already approved HTTPS origin.
+    origin: Option<String>,
 }
 
 impl Dav {
@@ -128,13 +134,86 @@ impl Dav {
             auth: Auth::Password { user: user.into(), password: password.into(), basic },
             digest: std::sync::Mutex::default(),
             guard: std::sync::Mutex::default(),
+            origin: None,
         }
     }
 
     /// A session that signs in with an OAuth access token (Google's CalDAV and CardDAV), sent
     /// over https to `hosts` alone.
     pub fn bearer(token: &str, hosts: &[&str]) -> Dav {
-        Dav { auth: Auth::Bearer(bearer::Bearer::new(token, hosts)), digest: std::sync::Mutex::default(), guard: std::sync::Mutex::default() }
+        Dav {
+            auth: Auth::Bearer(bearer::Bearer::new(token, hosts)),
+            digest: std::sync::Mutex::default(),
+            guard: std::sync::Mutex::default(),
+            origin: None,
+        }
+    }
+
+    /// Open an explicitly approved DAV resource using the verified public-client
+    /// grant for that service. Unlike legacy provider sessions, no unsigned
+    /// fallback or authenticated redirects are allowed.
+    pub fn oauthbearer(kind: Kind, address: &str, grant: &Grant) -> Result<Dav> {
+        let required = match kind {
+            Kind::Calendars => CALENDARS,
+            Kind::Contacts => CONTACTS,
+        };
+        Ok(Dav {
+            auth: Auth::PublicClient { kind, scope: grant.http_bearer(address, required)? },
+            digest: std::sync::Mutex::default(),
+            guard: std::sync::Mutex::default(),
+            origin: None,
+        })
+    }
+
+    pub(super) fn public_kind(&self) -> Option<Kind> {
+        match &self.auth {
+            Auth::PublicClient { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Check returned or cached hrefs before using or keeping them. In
+    /// particular, multiget puts paths into XML, not HTTP destination URLs.
+    fn check_href(&self, address: &str) -> Result<()> {
+        if let Some(origin) = &self.origin
+            && !Url::parse(address).is_ok_and(|u| u.https && &u.origin() == origin)
+        {
+            return Err(NetError::Refused("the automatic DAV endpoint is outside the approved origin".into()));
+        }
+        if let Auth::PublicClient { scope, .. } = &self.auth {
+            scope.header_for(address)?;
+        }
+        Ok(())
+    }
+
+    fn check_member(&self, collection: &str, href: &str) -> Result<()> {
+        self.check_href(collection)?;
+        self.check_href(href)?;
+        if self.public_kind().is_some() {
+            let (c, h) = (Url::parse(collection)?, Url::parse(href)?);
+            if c.origin() != h.origin() || !h.path.strip_prefix(c.path.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')) {
+                return Err(NetError::Refused("DAV href is outside the approved collection".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_kind(&self, kind: Kind) -> Result<()> {
+        if self.public_kind().is_some_and(|approved| approved != kind) {
+            return Err(NetError::Refused("OAuth grant is bound to another DAV service".into()));
+        }
+        Ok(())
+    }
+
+    /// Scope a DAV session to the approved HTTPS origin. All DAV methods,
+    /// returned hrefs and authenticated redirects must stay within that origin.
+    pub(crate) fn with_origin(mut self, origin: String) -> Dav {
+        self.origin = Some(origin);
+        self
+    }
+
+    fn send_on_transport(&self, req: &Request) -> Result<Response> {
+        if self.origin.is_some() { http::send_pacc(req) } else { http::send(req) }
     }
 
     /// Why Google refused this session's access token (a 403 for a permission it lacks, or the
@@ -179,7 +258,7 @@ impl Dav {
                 Some(_) => {}
             }
         }
-        let resp = http::send(req)?;
+        let resp = self.send_on_transport(req)?;
         let mut held = self.guard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match held.as_mut() {
             Some(g) if resp.status == 401 && g.own(&host) && guard::asks_for_password(&resp.headers) => {
@@ -211,11 +290,18 @@ impl Dav {
     /// answering it (twice at most: once more for a nonce gone stale, or another realm a redirect
     /// led to); refused again, it's the password.
     fn send(&self, req: &Request) -> Result<Response> {
+        self.check_href(&req.url)?;
+        for (name, value) in &req.headers {
+            if name.eq_ignore_ascii_case("Destination") {
+                self.check_href(value)?;
+            }
+        }
         match &self.auth {
             Auth::Bearer(b) => match b.for_url(&req.url) {
-                Some(token) => http::send(&req.clone().header("Authorization", token)),
-                None => http::send(req),
+                Some(token) => self.send_on_transport(&req.clone().header("Authorization", token)),
+                None => self.send_on_transport(req),
             },
+            Auth::PublicClient { scope, .. } => scope.send(req),
             Auth::Password { user, password, basic } => self.send_with_password(req, user, password, basic),
         }
     }
@@ -235,7 +321,7 @@ impl Dav {
                     None => (basic.to_string(), None),
                 }
             };
-            let resp = http::send(&req.clone().header("Authorization", &auth))?;
+            let resp = self.send_on_transport(&req.clone().header("Authorization", &auth))?;
             if resp.status != 401 || tries >= 2 {
                 return Ok(resp);
             }
@@ -304,134 +390,6 @@ impl Dav {
         Ok((multistatus(&String::from_utf8_lossy(&resp.body)), at))
     }
 
-    /// The home of the user's calendars or address books, found from the account's domain.
-    pub fn discover(&self, kind: Kind, email: &str, imap_host: &str) -> Result<Option<String>> {
-        let domain = email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()).unwrap_or_default();
-        let srv = if domain.is_empty() {
-            None
-        } else {
-            let name = format!("{}.{domain}", kind.srv());
-            crate::dns::srv(&name).map(|(host, port)| (host, port, crate::dns::txt_path(&name)))
-        };
-        let mut starts = srv_starts(kind, srv);
-        let service = if kind == Kind::Calendars { "caldav" } else { "carddav" };
-        for host in [domain.clone(), format!("{service}.{domain}"), imap_host.replacen("imap.", &format!("{service}."), 1), imap_host.to_string()] {
-            if !host.is_empty() && !host.contains(['/', ' ']) {
-                let u = format!("https://{host}{}", kind.well_known());
-                if !starts.contains(&u) {
-                    starts.push(u);
-                }
-            }
-        }
-        // A refused sign-in while looking (Google's servers want OAuth) means "not here".
-        self.looking_for(email, imap_host);
-        let home = starts.iter().find_map(|start| self.home_from(kind, start).ok().flatten());
-        self.found();
-        Ok(home)
-    }
-
-    /// The home at an address the user gave: the server's own address (its principal found from
-    /// there or its `/.well-known/` one), the home itself, or one calendar or address book in it
-    /// (Posteo's settings give `https://posteo.de:8443/calendars/<user>/default`), whose parent is
-    /// the home. A refused sign-in is said; an address that holds none says so too.
-    pub fn home_given(&self, kind: Kind, given: &str) -> Result<String> {
-        let start = given_url(given).ok_or_else(|| NetError::No(format!("`{}` isn't an https:// address", given.trim())))?;
-        let mut tries = vec![start.clone()];
-        if let Ok(u) = Url::parse(&start)
-            && (u.path.is_empty() || u.path == "/")
-        {
-            tries.push(format!("{}{}", u.origin(), kind.well_known()));
-        }
-        // A server that answers but has nothing there says `No`; anything else (no connection, a
-        // timeout, a certificate refused) is said as it is, and tried again at the next sync.
-        // What it answered at the address itself (a 403 or 404 where it didn't let these
-        // credentials look) is said with the `No`: "no calendars were found" alone didn't say
-        // why (#147).
-        let mut failed = None;
-        let mut answered: Option<String> = None;
-        for t in &tries {
-            match self.home_from(kind, t) {
-                Ok(Some(h)) => return Ok(h),
-                Err(e @ NetError::Auth(_)) => return Err(e),
-                Ok(None) => {}
-                Err(NetError::No(e)) => {
-                    log::info!("no principal at {t}: {e}");
-                    if t == &start {
-                        answered.get_or_insert(e);
-                    }
-                }
-                Err(e) => failed = Some(e),
-            }
-        }
-        // The address is a home, or a collection in one.
-        let mut holds = |url: &str| match self.collections(kind, url) {
-            Ok(c) => !c.is_empty(),
-            Err(NetError::No(e)) => {
-                log::info!("no collections at {url}: {e}");
-                if url == start {
-                    answered.get_or_insert(e);
-                }
-                false
-            }
-            Err(e) => {
-                failed.get_or_insert(e);
-                false
-            }
-        };
-        if holds(&start) {
-            return Ok(start);
-        }
-        if let Some(parent) = parent_of(&start)
-            && holds(&parent)
-        {
-            return Ok(parent);
-        }
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        let what = if kind == Kind::Calendars { "calendars" } else { "address books" };
-        Err(NetError::No(match answered {
-            Some(a) => format!("no {what} were found at {start} ({a})"),
-            None => format!("no {what} were found at {start}"),
-        }))
-    }
-
-    /// From a starting address: the principal, then its home.
-    pub fn home_from(&self, kind: Kind, start: &str) -> Result<Option<String>> {
-        let (items, at) = self.propfind(start, "0", "<d:current-user-principal/>")?;
-        let Some(principal) = items.iter().find_map(|i| i.hrefs.get("current-user-principal").and_then(|h| h.first())).cloned() else {
-            return Ok(None);
-        };
-        let principal = absolute(&at, &principal)?;
-        let prop = if kind == Kind::Calendars { "<c:calendar-home-set/>" } else { "<card:addressbook-home-set/>" };
-        let (items, at) = self.propfind(&principal, "0", prop)?;
-        let home = items.iter().find_map(|i| i.hrefs.get(kind.home()).and_then(|h| h.first())).cloned();
-        home.map(|h| absolute(&at, &h)).transpose()
-    }
-
-    /// The collections in a home (calendars that hold events, or address books). One whose
-    /// `owner` is known and is neither the home's owner nor the signed-in user is marked
-    /// someone else's (SOGo lists the calendars subscribed to in the user's home, issue #30).
-    pub fn collections(&self, kind: Kind, home: &str) -> Result<Vec<Item>> {
-        let all = self.all_collections(kind, home)?;
-        Ok(all.into_iter().filter(|i| kind != Kind::Calendars || holds_events(i)).collect())
-    }
-
-    /// Every collection of a kind in a home: for calendars, those of events and the task lists
-    /// alike (issue #201), each to be taken as what it holds ([`holds_events`], [`holds_tasks`]).
-    pub fn all_collections(&self, kind: Kind, home: &str) -> Result<Vec<Item>> {
-        let props = "<d:resourcetype/><d:displayname/><cs:getctag/><d:sync-token/><a:calendar-color/><c:supported-calendar-component-set/><d:current-user-privilege-set/><d:owner/><d:current-user-principal/>";
-        let (mut items, at) = self.propfind(home, "1", props)?;
-        let want = if kind == Kind::Calendars { "calendar" } else { "addressbook" };
-        mark_foreign(&mut items, &at, home);
-        let mut out = Vec::new();
-        for mut i in items.into_iter().filter(|i| i.kinds.iter().any(|k| k == want)) {
-            i.href = absolute(&at, &i.href)?;
-            out.push(i);
-        }
-        Ok(out)
-    }
-
     /// Whether the server sends meeting invitations and answers itself as events are stored
     /// (RFC 6638 §2: `calendar-auto-schedule` in the `DAV` header of its `OPTIONS` answer).
     pub fn schedules(&self, url: &str) -> Result<bool> {
@@ -469,13 +427,20 @@ impl Dav {
                 continue;
             }
             let Some(etag) = i.props.get("getetag") else { continue };
-            out.push((absolute(&at, &i.href)?, etag.clone()));
+            let href = absolute(&at, &i.href)?;
+            self.check_member(collection, &href)?;
+            out.push((href, etag.clone()));
         }
         Ok(out)
     }
 
     /// The data of items (`calendar-data` or `address-data`), by absolute href.
     pub fn multiget(&self, kind: Kind, collection: &str, hrefs: &[String]) -> Result<Vec<(String, String, String)>> {
+        self.check_kind(kind)?;
+        self.check_href(collection)?;
+        for href in hrefs {
+            self.check_member(collection, href)?;
+        }
         let mut out = Vec::new();
         for chunk in hrefs.chunks(BATCH) {
             let refs: String = chunk.iter().map(|h| format!("<d:href>{}</d:href>", crate::xml::esc(&path_of(h)))).collect();
@@ -494,7 +459,12 @@ impl Dav {
             let field = if kind == Kind::Calendars { "calendar-data" } else { "address-data" };
             for i in multistatus(&String::from_utf8_lossy(&resp.body)) {
                 if let Some(data) = i.props.get(field) {
-                    out.push((absolute(&at, &i.href)?, i.props.get("getetag").cloned().unwrap_or_default(), data.clone()));
+                    let href = absolute(&at, &i.href)?;
+                    self.check_member(collection, &href)?;
+                    if self.public_kind().is_some() && !chunk.contains(&href) {
+                        return Err(NetError::Refused("DAV multiget returned an unrequested href".into()));
+                    }
+                    out.push((href, i.props.get("getetag").cloned().unwrap_or_default(), data.clone()));
                 }
             }
         }
@@ -709,41 +679,10 @@ pub fn holds_tasks(c: &Item) -> bool {
     c.comps.iter().any(|x| x == "VTODO")
 }
 
-/// Mark the collections of a home listing (read at `at`) that are someone else's: an `owner`
-/// that is neither the home's owner nor the signed-in user (`current-user-principal`). Nothing
-/// is marked when the server names neither.
-fn mark_foreign(items: &mut [Item], at: &str, home: &str) {
-    let path = |h: &str| absolute(at, h).map(|u| path_of(&u).trim_end_matches('/').to_string()).unwrap_or_default();
-    let home_path = path(home);
-    let mut mine: Vec<String> = items.iter().flat_map(|i| i.hrefs.get("current-user-principal").into_iter().flatten()).map(|h| path(h)).collect();
-    mine.extend(items.iter().filter(|i| path(&i.href) == home_path).flat_map(|i| i.hrefs.get("owner").into_iter().flatten()).map(|h| path(h)));
-    mine.retain(|m| !m.is_empty());
-    for i in items.iter_mut().filter(|i| path(&i.href) != home_path) {
-        let owner = i.hrefs.get("owner").and_then(|o| o.first()).map(|h| path(h)).filter(|o| !o.is_empty());
-        i.foreign = !mine.is_empty() && owner.is_some_and(|o| !mine.contains(&o));
-    }
-}
-
 /// An href (absolute, or a path) made absolute against the address it came from.
 fn absolute(base: &str, href: &str) -> Result<String> {
     let u = Url::parse(base)?.join(href.trim())?;
     Ok(format!("{}{}", u.origin(), u.path))
-}
-
-/// Where to look first for a service its SRV record names (`host`, `port`, and its TXT record's
-/// path): that path, its `/.well-known/` address, then the server's own root (Posteo publishes
-/// `path=/` on port 8443, where `/.well-known/caldav` isn't found).
-fn srv_starts(kind: Kind, srv: Option<(String, u16, Option<String>)>) -> Vec<String> {
-    let Some((host, port, path)) = srv else { return Vec::new() };
-    let base = if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") };
-    let mut starts: Vec<String> = Vec::new();
-    for p in [path.as_deref(), Some(kind.well_known()), Some("/")].into_iter().flatten() {
-        let u = format!("{base}{p}");
-        if !starts.contains(&u) {
-            starts.push(u);
-        }
-    }
-    starts
 }
 
 /// An address the user typed, as one to ask: `posteo.de:8443` and `https://posteo.de:8443/` both
@@ -763,16 +702,6 @@ pub fn given_url(given: &str) -> Option<String> {
     Some(format!("{}{}", u.origin(), if u.path.is_empty() { "/" } else { &u.path }))
 }
 
-/// The collection an address is in (`…/calendars/me/default` → `…/calendars/me/`); none above a
-/// server's root.
-fn parent_of(url: &str) -> Option<String> {
-    let u = Url::parse(url).ok()?;
-    let trimmed = u.path.trim_end_matches('/');
-    let cut = trimmed.rfind('/')?;
-    let parent = trimmed.get(..=cut)?;
-    (!parent.is_empty() && parent != u.path).then(|| format!("{}{parent}", u.origin()))
-}
-
 /// The path of an absolute address (multiget names items by path).
 fn path_of(url: &str) -> String {
     Url::parse(url).map(|u| u.path).unwrap_or_else(|_| url.to_string())
@@ -781,6 +710,10 @@ fn path_of(url: &str) -> String {
 mod availability;
 mod bearer;
 pub(crate) mod digest;
+mod discovery;
+pub(crate) use discovery::probe_pacc;
+#[cfg(test)]
+use discovery::{mark_foreign, parent_of, srv_starts};
 mod free_busy;
 pub use free_busy::schedule_answers;
 pub(crate) mod guard;
@@ -791,6 +724,7 @@ mod syncing;
 pub use syncing::sync;
 #[cfg(test)]
 use syncing::{NAME_KEEP, resource_name};
+pub(crate) use syncing::{sync_public, sync_selected};
 
 #[cfg(test)]
 mod tests;

@@ -23,6 +23,9 @@ use mailcraft_model::{AccountConfig, DavSettings, DiscoverRules, Security, Serve
 
 use crate::xml::{self, El};
 
+mod pacc;
+pub use pacc::oauth_public;
+
 /// Largest configuration file read.
 const MAX_XML: usize = 256 << 10;
 
@@ -135,10 +138,7 @@ pub fn discover_with(email: &str, l: &mut Lookups<'_>) -> Option<Found> {
 /// file first, then each way it hasn't turned off.
 pub fn discover_ruled(email: &str, l: &mut Lookups<'_>, rules: &DiscoverRules) -> Option<Found> {
     let email = email.trim();
-    let domain = email.rsplit_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()).filter(|d| d.contains('.'))?;
-    if !domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
-        return None;
-    }
+    let domain = jmap_host(email.rsplit_once('@')?.1)?;
     let enc = crate::http::pct(email);
     let try_url = |l: &mut Lookups<'_>, url: &str| (l.fetch)(url).and_then(|x| parse_config(&x, email));
     // The organisation's own file, asked about the address.
@@ -258,6 +258,535 @@ pub fn discover(email: &str) -> Option<Found> {
 /// [`discover`] the ways `rules` allow.
 pub fn discover_by(email: &str, rules: &DiscoverRules) -> Option<Found> {
     live(|l| discover_ruled(email, l, rules))
+}
+
+/// Discover both traditional settings and a JMAP candidate for the account wizard.
+/// Preserve the traditional servers when both protocols are available. An unauthenticated
+/// JMAP result is never itself an instruction to connect or persist an account.
+pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
+    let traditional = discover_by(email, rules);
+    let legacy = traditional.is_some();
+    let mut document = None;
+    let jmap = discover_jmap_cached(email, rules, &mut document, traditional.as_ref());
+    let found = with_jmap_candidate(email, traditional, jmap);
+    match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut |url| fetch_json(url, true))) {
+        Some(settings) => pacc::merge(email, found, &settings, legacy),
+        None => found,
+    }
+}
+
+fn with_jmap_candidate(email: &str, traditional: Option<Found>, jmap: Option<JmapCandidate>) -> Option<Found> {
+    let Some(candidate) = jmap else { return traditional };
+    let mut found = traditional.unwrap_or_else(|| Found { config: AccountConfig::guess(email), source: "guessed IMAP/SMTP settings".into() });
+    found.config.jmap_tls13 = candidate.source == "JMAP PACC";
+    found.config.jmap = Some(candidate.session_url);
+    found.source = format!("{}; {}", found.source, candidate.source);
+    Some(found)
+}
+
+/// An unauthenticated JMAP discovery result (RFC 8620 §2.2). This is only a candidate:
+/// the account must still be checked with the JMAP client, and the user must approve the
+/// destination before any password or token is sent. A 401 is not proof of JMAP support.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JmapCandidate {
+    pub session_url: String,
+    pub source: &'static str,
+    pub requires_authentication: bool,
+}
+
+const JMAP_WELL_KNOWN: &str = "/.well-known/jmap";
+const MAX_JMAP_SESSION: usize = 1 << 20;
+const MAX_JMAP_TARGETS: usize = 4;
+#[cfg(test)]
+const JMAP_CORE: &str = "urn:ietf:params:jmap:core";
+#[cfg(test)]
+const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
+
+/// Only DNS host names, never a URL, user info, path or port supplied by a DNS answer.
+/// Accept a trailing root label, but not an empty name (the SRV service-unavailable marker).
+fn jmap_host(name: &str) -> Option<String> {
+    let host = mailcraft_jmap::url::ascii_hostname(name)?;
+    let valid = host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then_some(host)
+}
+
+fn jmap_well_known(host: &str, port: u16) -> String {
+    if port == 443 { format!("https://{host}{JMAP_WELL_KNOWN}") } else { format!("https://{host}:{port}{JMAP_WELL_KNOWN}") }
+}
+
+/// A random choice from 0 through max, inclusive. Failure to obtain randomness must not
+/// prevent discovery; the first eligible target can still be tried.
+fn jmap_draw(max: u32) -> u32 {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 4];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        return 0;
+    }
+    u32::from_le_bytes(bytes) % (max + 1)
+}
+
+/// SRV ordering follows RFC 2782: lower priority first, weighted selection within a
+/// priority group without replacement. Bound the number of hosts tried over the network.
+fn jmap_targets(records: Vec<crate::dns::Record>, draw: &mut impl FnMut(u32) -> u32) -> Vec<String> {
+    let mut targets: Vec<_> = records
+        .into_iter()
+        .take(64)
+        .filter_map(|record| match record {
+            crate::dns::Record::Srv { priority, weight, port, target } if port != 0 => Some((priority, weight, port, jmap_host(&target)?)),
+            _ => None,
+        })
+        .collect();
+    targets.sort();
+    let mut urls = Vec::new();
+    while !targets.is_empty() && urls.len() < MAX_JMAP_TARGETS {
+        let priority = targets[0].0;
+        let count = targets.iter().take_while(|t| t.0 == priority).count();
+        let sum: u32 = targets.iter().take(count).map(|t| u32::from(t.1)).sum();
+        let index = if sum == 0 {
+            usize::try_from(draw(u32::try_from(count.saturating_sub(1)).unwrap_or(0))).unwrap_or(0).min(count - 1)
+        } else {
+            let choice = draw(sum).min(sum);
+            let mut running = 0u32;
+            targets
+                .iter()
+                .take(count)
+                .position(|t| {
+                    running += u32::from(t.1);
+                    running >= choice
+                })
+                .unwrap_or(0)
+        };
+        let (_, _, port, host) = targets.remove(index);
+        let url = jmap_well_known(&host, port);
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// Probe a Session resource without credentials. A valid-looking public Session or a
+/// challenge with WWW-Authenticate is a candidate; an arbitrary web page is not.
+/// Follow at most the HTTP layer's redirect limit, retaining the final destination so
+/// a caller can show the actual host and port before authenticating.
+fn probe_jmap(
+    start: &str,
+    source: &'static str,
+    require_basic: bool,
+    fetch: &mut impl FnMut(&str) -> Option<crate::http::Response>,
+) -> Option<JmapCandidate> {
+    let mut url = crate::http::Url::parse(start).ok()?;
+    for _ in 0..=crate::http::MAX_REDIRECTS {
+        if !url.https || (require_basic && url.port != 443) {
+            return None;
+        }
+        url.host = jmap_host(&url.host)?;
+        let address = format!("{}{}", url.origin(), url.path);
+        if address.len() > 2048 {
+            return None;
+        }
+        let response = fetch(&address)?;
+        if let Some(next) = crate::http::next_hop(&url, &response).ok()? {
+            url = next;
+            continue;
+        }
+        // PACC's password flow must not select a server advertising only OAuth or
+        // Digest: the current JMAP client can send Basic or a pre-existing bearer token.
+        let requires_authentication = response.status == 401
+            && response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("WWW-Authenticate")).any(|(_, value)| {
+                if require_basic {
+                    crate::http::auth::challenges(value).iter().any(|(scheme, _)| scheme == "basic")
+                } else {
+                    !value.trim().is_empty()
+                }
+            });
+        let looks_like_session = response.ok() && mailcraft_jmap::discovery::looks_like_mail_session(&response.body);
+        return (requires_authentication || looks_like_session).then_some(JmapCandidate { session_url: address, source, requires_authentication });
+    }
+    None
+}
+
+/// Discover a JMAP candidate separately from traditional autoconfiguration. The organisation's
+/// DNS and domain switches apply. No username, password, cookie or bearer token is sent, and
+/// a failure leaves the existing IMAP/POP/Exchange discovery paths untouched.
+pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate> {
+    discover_jmap_cached(email, rules, &mut None, None)
+}
+
+fn fetch_json(url: &str, pacc: bool) -> Option<crate::http::Response> {
+    let request = crate::http::Request::get(url, MAX_JMAP_SESSION).header("Accept", "application/json").header("Accept-Encoding", "identity");
+    let mut conn = if pacc { crate::http::Conn::open_tls13(url) } else { crate::http::Conn::open(url) }.ok()?;
+    conn.send(&request).ok()
+}
+
+fn discover_jmap_cached(
+    email: &str,
+    rules: &DiscoverRules,
+    document: &mut Option<Option<pacc::Settings>>,
+    provider: Option<&Found>,
+) -> Option<JmapCandidate> {
+    discover_jmap_with(email, rules, &mut crate::dns::lookup, &mut fetch_json, &mut jmap_draw, document, provider)
+}
+
+fn discover_jmap_with(
+    email: &str,
+    rules: &DiscoverRules,
+    lookup: &mut impl FnMut(&str, u16) -> Vec<crate::dns::Record>,
+    fetch: &mut impl FnMut(&str, bool) -> Option<crate::http::Response>,
+    draw: &mut impl FnMut(u32) -> u32,
+    document: &mut Option<Option<pacc::Settings>>,
+    provider: Option<&Found>,
+) -> Option<JmapCandidate> {
+    let (local, domain) = email.trim().rsplit_once('@')?;
+    if local.is_empty() || local.contains('@') {
+        return None;
+    }
+    let domain = jmap_host(domain)?;
+    if rules.dns {
+        let records = lookup(&format!("_jmap._tcp.{domain}"), crate::dns::SRV);
+        // DNS represents the root target as an empty string. An explicit no-service
+        // answer must not be interpreted as a server on the email domain.
+        if records.iter().any(|r| matches!(r, crate::dns::Record::Srv { target, .. } if target.is_empty() || target == ".")) {
+            return None;
+        }
+        for address in jmap_targets(records, draw) {
+            if let Some(candidate) = probe_jmap(&address, "JMAP DNS (SRV records)", false, &mut |url| fetch(url, false)) {
+                return Some(candidate);
+            }
+        }
+    }
+    if rules.domain {
+        if let Some(candidate) = probe_jmap(&jmap_well_known(&domain, 443), "JMAP well-known", false, &mut |url| fetch(url, false)) {
+            return Some(candidate);
+        }
+        let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, &mut |url| fetch(url, true)));
+        if let Some(url) = settings.as_ref().and_then(|settings| settings.jmap.as_deref()) {
+            return probe_jmap(url, "JMAP PACC", true, &mut |url| fetch(url, true));
+        }
+        // Some providers serve all protocols on the same host but publish only
+        // traditional autoconfig for the email domain. Probe the actual encrypted
+        // mail hosts, not guessed names or arbitrary MX servers. Never send credentials.
+        // An explicit no-service SRV answer has already returned above.
+        if let Some(found) = provider {
+            let config = &found.config;
+            let mut tried = vec![domain];
+            for server in std::iter::once(&config.imap).chain(config.pop.iter()).chain(std::iter::once(&config.smtp)) {
+                if server.security == Security::None {
+                    continue;
+                }
+                let Some(host) = jmap_host(&server.host) else { continue };
+                if tried.contains(&host) {
+                    continue;
+                }
+                let address = jmap_well_known(&host, 443);
+                tried.push(host);
+                if let Some(candidate) = probe_jmap(&address, "JMAP discovered mail host", false, &mut |url| fetch(url, false)) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod jmap_discovery_tests {
+    use super::*;
+    use crate::{dns::Record, http::Response};
+
+    fn srv(priority: u16, weight: u16, port: u16, target: &str) -> Record {
+        Record::Srv { priority, weight, port, target: target.into() }
+    }
+
+    fn challenge() -> Response {
+        Response { status: 401, headers: vec![("WWW-Authenticate".into(), "Basic realm=\"JMAP\"".into())], ..Response::default() }
+    }
+
+    fn redirect(location: &str) -> Response {
+        Response { status: 302, headers: vec![("Location".into(), location.into())], ..Response::default() }
+    }
+
+    #[test]
+    fn jmap_candidate_preserves_traditional_settings() {
+        let email = "alice@example.org";
+        let mut traditional = AccountConfig::guess(email);
+        traditional.imap.host = "imap.provider.example".into();
+        traditional.smtp.host = "smtp.provider.example".into();
+        let found = Found { config: traditional.clone(), source: "ISP".into() };
+        assert_eq!(with_jmap_candidate(email, Some(found.clone()), None), Some(found.clone()));
+        let candidate = JmapCandidate {
+            session_url: "https://jmap.provider.example/.well-known/jmap".into(),
+            source: "JMAP DNS (SRV records)",
+            requires_authentication: true,
+        };
+        let merged = with_jmap_candidate(email, Some(found), Some(candidate.clone())).unwrap();
+        assert_eq!(merged.config.imap, traditional.imap);
+        assert_eq!(merged.config.smtp, traditional.smtp);
+        assert_eq!(merged.config.jmap.as_deref(), Some(candidate.session_url.as_str()));
+        assert!(!merged.config.jmap_tls13);
+        let pacc = JmapCandidate { source: "JMAP PACC", ..candidate.clone() };
+        assert!(with_jmap_candidate(email, None, Some(pacc)).unwrap().config.jmap_tls13);
+        let only = with_jmap_candidate(email, None, Some(candidate)).unwrap();
+        assert_eq!(only.config.imap, AccountConfig::guess(email).imap);
+        assert!(only.source.contains("guessed IMAP/SMTP"));
+        assert!(with_jmap_candidate(email, None, None).is_none());
+    }
+
+    #[test]
+    fn jmap_srv_priority_weight_port_and_https_redirect() {
+        let mut asked = Vec::new();
+        let candidate = discover_jmap_with(
+            "alice@example.org",
+            &DiscoverRules::default(),
+            &mut |name, kind| {
+                assert_eq!(kind, crate::dns::SRV);
+                assert_eq!(name, "_jmap._tcp.example.org");
+                vec![srv(10, 100, 443, "backup.example.org"), srv(0, 0, 443, "low.example.org"), srv(0, 5, 8443, "mail.example.org.")]
+            },
+            &mut |url, strict| {
+                assert!(!strict, "SRV remains compatible with TLS 1.2");
+                asked.push(url.to_string());
+                match url {
+                    "https://mail.example.org:8443/.well-known/jmap" => Some(redirect("/jmap/session")),
+                    "https://mail.example.org:8443/jmap/session" => Some(challenge()),
+                    _ => None,
+                }
+            },
+            &mut |max| max,
+            &mut None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(candidate.session_url, "https://mail.example.org:8443/jmap/session");
+        assert!(candidate.requires_authentication);
+        assert_eq!(candidate.source, "JMAP DNS (SRV records)");
+        assert_eq!(asked.len(), 2);
+    }
+
+    #[test]
+    fn jmap_falls_back_to_domain_and_checks_public_session() {
+        let mut asked = Vec::new();
+        let candidate = discover_jmap_with(
+            "alice@Example.ORG",
+            &DiscoverRules::default(),
+            &mut |_, _| vec![srv(0, 1, 443, "bad.example.org")],
+            &mut |url, strict| {
+                assert!(!strict);
+                asked.push(url.to_string());
+                let body = if url.contains("bad.example.org") {
+                    b"<html>not JMAP</html>".to_vec()
+                } else {
+                    serde_json::json!({
+                        "capabilities": { (JMAP_CORE): {}, (JMAP_MAIL): {} },
+                        "apiUrl": "/jmap",
+                        "primaryAccounts": { (JMAP_MAIL): "mail" }
+                    })
+                    .to_string()
+                    .into_bytes()
+                };
+                Some(Response { status: 200, body, ..Response::default() })
+            },
+            &mut |_| 0,
+            &mut None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(asked, ["https://bad.example.org/.well-known/jmap", "https://example.org/.well-known/jmap"]);
+        assert_eq!(candidate.session_url, "https://example.org/.well-known/jmap");
+        assert!(!candidate.requires_authentication);
+    }
+
+    #[test]
+    fn jmap_rejects_bad_targets_downgrades_and_redirect_loops() {
+        for host in ["evil.example/path", "user@evil.example", "evil.example:443", "-bad.example", "bad..example"] {
+            assert!(jmap_targets(vec![srv(0, 1, 443, host)], &mut |_| 0).is_empty());
+        }
+        let start = "https://example.org/.well-known/jmap";
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(redirect("http://example.org/jmap"))).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(redirect(start))).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(Response { status: 401, ..Response::default() })).is_none());
+        assert!(probe_jmap(start, "test", false, &mut |_| Some(Response { status: 200, body: b"{}".to_vec(), ..Response::default() })).is_none());
+        // Discovery retains a cross-domain destination only as an untrusted candidate.
+        let found = probe_jmap(start, "test", false, &mut |url| {
+            if url == start { Some(redirect("https://provider.example/jmap")) } else { Some(challenge()) }
+        })
+        .unwrap();
+        assert_eq!(found.session_url, "https://provider.example/jmap");
+        assert!(found.requires_authentication);
+    }
+
+    #[test]
+    fn discovery_uses_ascii_dns_names_for_idn_addresses() {
+        let found = discover_jmap_with(
+            "alice@bücher.example",
+            &DiscoverRules::default(),
+            &mut |name, kind| {
+                assert_eq!((name, kind), ("_jmap._tcp.xn--bcher-kva.example", crate::dns::SRV));
+                vec![srv(0, 1, 443, "bücher.example")]
+            },
+            &mut |url, strict| {
+                assert_eq!(url, "https://xn--bcher-kva.example/.well-known/jmap");
+                assert!(!strict);
+                Some(challenge())
+            },
+            &mut |_| 0,
+            &mut None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found.session_url, "https://xn--bcher-kva.example/.well-known/jmap");
+    }
+
+    #[test]
+    fn pacc_jmap_probe_requires_supported_password_authentication() {
+        let start = "https://mail.example.org/jmap/session";
+        let probe = |headers: Vec<(String, String)>| {
+            probe_jmap(start, "JMAP PACC", true, &mut |_| Some(Response { status: 401, headers: headers.clone(), ..Response::default() }))
+        };
+        let auth = |value: &str| ("WWW-Authenticate".into(), value.into());
+        assert!(probe(vec![auth("Bearer realm=\"mail\"")]).is_none());
+        assert!(probe(vec![auth("Digest realm=\"mail\", nonce=\"n\"")]).is_none());
+        assert!(probe(vec![auth("Bearer realm=\"Basic\"")]).is_none());
+        assert!(probe(vec![auth("Bearer realm=\"mail\""), auth("Basic realm=\"mail\"")]).is_some());
+        assert!(probe(vec![auth("Bearer realm=\"mail\", bAsIc realm=\"mail\"")]).is_some());
+        assert!(probe_jmap(start, "JMAP PACC", true, &mut |_| Some(redirect("https://mail.example.org:8443/session"))).is_none());
+    }
+
+    fn pacc_record(body: &[u8]) -> Record {
+        let digest = mailcraft_model::base64::encode(ring::digest::digest(&ring::digest::SHA256, body).as_ref());
+        Record::Txt(vec!["v=UAAC1; a=sha256; ".into(), format!("d={digest}")])
+    }
+
+    #[test]
+    fn pacc_fallback_probes_the_advertised_session() {
+        let body = br#"{"protocols":{"jmap":{"url":"https://mail.example.org/jmap/session"}}}"#;
+        let mut asked = Vec::new();
+        let found = discover_jmap_with(
+            "alice@example.org",
+            &DiscoverRules::default(),
+            &mut |name, kind| match (name, kind) {
+                ("_jmap._tcp.example.org", crate::dns::SRV) => Vec::new(),
+                ("_ua-auto-config.example.org", crate::dns::TXT) => vec![pacc_record(body)],
+                _ => panic!("unexpected DNS query"),
+            },
+            &mut |url, strict| {
+                assert_eq!(strict, url != "https://example.org/.well-known/jmap");
+                asked.push(url.to_string());
+                match url {
+                    "https://ua-auto-config.example.org/.well-known/user-agent-configuration.json" => {
+                        Some(Response { status: 200, headers: vec![("Content-Type".into(), "application/json".into())], body: body.to_vec() })
+                    }
+                    "https://mail.example.org/jmap/session" => Some(challenge()),
+                    _ => None,
+                }
+            },
+            &mut |_| 0,
+            &mut None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found.session_url, "https://mail.example.org/jmap/session");
+        assert_eq!(found.source, "JMAP PACC");
+        assert!(found.requires_authentication);
+        assert_eq!(asked.len(), 3);
+    }
+
+    #[test]
+    fn discovers_jmap_on_the_configured_mail_host_after_domain_discovery_fails() {
+        let email = "alice@example.org";
+        let mut config = AccountConfig::guess(email);
+        config.imap = ServerConfig { host: "mail.provider.example".into(), port: 993, security: Security::Tls };
+        config.smtp = ServerConfig { host: "mail.provider.example".into(), port: 465, security: Security::Tls };
+        let provider = Found { config, source: "provider autoconfig".into() };
+        let body = serde_json::json!({"capabilities": {(JMAP_CORE): {}, (JMAP_MAIL): {}}}).to_string().into_bytes();
+        let mut asked = Vec::new();
+        let candidate = discover_jmap_with(
+            email,
+            &DiscoverRules::default(),
+            &mut |_, _| Vec::new(),
+            &mut |url, strict| {
+                assert!(!strict);
+                asked.push(url.to_string());
+                match url {
+                    "https://example.org/.well-known/jmap" => None,
+                    "https://mail.provider.example/.well-known/jmap" => Some(redirect("/jmap/session")),
+                    "https://mail.provider.example/jmap/session" => Some(Response { status: 200, body: body.clone(), ..Response::default() }),
+                    _ => panic!("unexpected probe"),
+                }
+            },
+            &mut |_| 0,
+            &mut None,
+            Some(&provider),
+        )
+        .unwrap();
+        assert_eq!(candidate.session_url, "https://mail.provider.example/jmap/session");
+        assert_eq!(candidate.source, "JMAP discovered mail host");
+        let merged = with_jmap_candidate(email, Some(provider.clone()), Some(candidate)).unwrap();
+        assert_eq!(merged.config.jmap.as_deref(), Some("https://mail.provider.example/jmap/session"));
+        assert_eq!(merged.config.imap, provider.config.imap);
+        assert_eq!(asked.len(), 3);
+
+        assert!(
+            discover_jmap_with(
+                email,
+                &DiscoverRules::default(),
+                &mut |_, _| vec![srv(0, 0, 0, "")],
+                &mut |_, _| panic!("explicit no-service must not probe the mail host"),
+                &mut |_| 0,
+                &mut None,
+                Some(&provider),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn jmap_respects_discovery_rules_and_no_service_record() {
+        let off = DiscoverRules { dns: false, domain: false, ..DiscoverRules::default() };
+        assert!(
+            discover_jmap_with(
+                "alice@example.org",
+                &off,
+                &mut |_, _| panic!("DNS disabled"),
+                &mut |_, _| panic!("domain disabled"),
+                &mut |_| 0,
+                &mut None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_jmap_with(
+                "alice@example.org",
+                &DiscoverRules::default(),
+                &mut |_, _| vec![srv(0, 0, 0, "")],
+                &mut |_, _| panic!("service explicitly unavailable"),
+                &mut |_| 0,
+                &mut None,
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_jmap_with(
+                "alice@bad.example/path",
+                &DiscoverRules::default(),
+                &mut |_, _| panic!("invalid domain"),
+                &mut |_, _| panic!("invalid domain"),
+                &mut |_| 0,
+                &mut None,
+                None,
+            )
+            .is_none()
+        );
+    }
 }
 
 /// `f` with the network's lookups.

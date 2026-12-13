@@ -128,7 +128,23 @@ impl Session {
     }
 
     /// Add an account (the password goes to the keychain through the `Start` job).
-    pub fn add_account(&mut self, mut config: AccountConfig, password: Option<String>) -> Result<String, CmdError> {
+    pub fn add_account(&mut self, config: AccountConfig, password: Option<String>) -> Result<String, CmdError> {
+        if config.oauth.as_deref() == Some("public-client") {
+            return Err(CmdError::Params("public-client OAuth requires explicit discovery approval".into()));
+        }
+        self.add_account_inner(config, password, None)
+    }
+
+    pub(crate) fn add_public_account(&mut self, config: AccountConfig, approval: String) -> Result<String, CmdError> {
+        self.add_account_inner(config, None, Some(approval))
+    }
+
+    fn add_account_inner(
+        &mut self,
+        mut config: AccountConfig,
+        password: Option<String>,
+        public_approval: Option<String>,
+    ) -> Result<String, CmdError> {
         config.email = config.email.trim().to_string();
         config.migrate_signature();
         if !addr::is_valid_email(&config.email) {
@@ -177,7 +193,10 @@ impl Session {
         self.move_to_sending_account();
         // Its domain may bring its organisation's profile in (several institutions in one).
         self.refresh_organisation();
-        if config.oauth.is_some() {
+        if let Some(approval) = public_approval {
+            let rules = self.discover_rules();
+            self.jobs.push(Job::SignInPublic { account: config, rules, approval });
+        } else if config.oauth.is_some() {
             self.jobs.push(Job::SignIn { account: config });
         } else if config.has_server() {
             self.jobs.push(Job::Start { account: config, password: password.map(Secret) });
@@ -646,6 +665,10 @@ impl Session {
 
     pub fn update_account(&mut self, mut config: AccountConfig, password: Option<String>) -> CmdResult {
         config.migrate_signature();
+        if config.pacc_dav_tls13 != config.dav {
+            config.pacc_dav_tls13 = None;
+            config.pacc_dav_redirect_from = None;
+        }
         if let Some(why) = self.org_refuses_servers(&config) {
             return Err(CmdError::Params(why.into()));
         }
@@ -657,6 +680,21 @@ impl Session {
             self.org_allows_account(&config.email).map_err(CmdError::Params)?;
         }
         let Some(a) = self.account_mut(&id) else { return Err(CmdError::Params(format!("no account `{id}`"))) };
+        if config.pacc_dav_redirect_from.is_some()
+            && (a.config.email != config.email
+                || a.config.username != config.username
+                || config.pacc_dav_redirect_from.as_ref() != Some(config.pop.as_ref().unwrap_or(&config.imap)))
+        {
+            return Err(CmdError::Params("remove the redirected DAV configuration before changing the mail identity or server".into()));
+        }
+        if a.config.pacc_dav_redirect_from.is_some()
+            && config.pacc_dav_redirect_from.is_none()
+            && let (Some(before), Some(after)) = (&a.config.dav, &config.dav)
+            && after.username.is_none()
+            && [&after.caldav, &after.carddav].into_iter().any(|url| !url.is_empty() && (url == &before.caldav || url == &before.carddav))
+        {
+            return Err(CmdError::Params("remove both redirected DAV addresses or give the DAV server its own sign-in".into()));
+        }
         let reconnect = !a.config.same_connection(&config) || password.is_some();
         if config.online_only && !config.can_be_online_only() {
             return Err(CmdError::Params("a POP account keeps its mail on this computer: it can't be online only".into()));

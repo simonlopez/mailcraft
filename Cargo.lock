@@ -4356,6 +4356,7 @@ dependencies = [
 name = "mailcraft-jmap"
 version = "0.46.0"
 dependencies = [
+ "idna",
  "log",
  "mailcraft-mime",
  "mailcraft-model",

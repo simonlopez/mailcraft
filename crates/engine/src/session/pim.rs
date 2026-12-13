@@ -691,3 +691,58 @@ pub fn parse_local(s: &str, clock: &Clock) -> Option<(i64, bool)> {
     }
     Some((clock.utc(day * 86_400 + h * 3600 + mi * 60), false))
 }
+
+impl Session {
+    /// Persist an explicit JMAP edit before asking the native worker to send it.
+    /// The normal calendar/contact forms stay read-only until their full mapping
+    /// and collection-level permissions have been implemented.
+    pub(crate) fn queue_jmap_text(&mut self, account: &str, id: &str, field: mailcraft_model::pim::JmapEditField, value: String) -> CmdResult {
+        if self.jmap_only || self.pim_unread.contains(account) || self.store.is_none() {
+            return Err(CmdError::Disabled("durable JMAP edits require a native, readable account cache".into()));
+        }
+        let (endpoint, login) = self
+            .account(account)
+            .and_then(|a| a.config.jmap.as_ref().map(|u| (u.clone(), a.config.username.clone())))
+            .ok_or_else(|| CmdError::Disabled("not a JMAP account".into()))?;
+        let p = self.pim.get_mut(account).ok_or_else(|| CmdError::Disabled("JMAP objects have not been synchronized".into()))?;
+        let queued = p.queue_jmap_edit(&endpoint, &login, id, field, value).map_err(|why| CmdError::Params(why.into()))?;
+        if !queued {
+            return Ok(serde_json::json!({"queued":false}));
+        }
+        let Some(store) = &self.store else {
+            let _ = p.jmap_edits.pop();
+            return Err(CmdError::Disabled("no account cache".into()));
+        };
+        if let Err(e) = store.save_account_doc(account, PIM_DOC, p) {
+            let _ = p.jmap_edits.pop();
+            return Err(CmdError::Failed(format!("JMAP edit could not be saved: {e}")));
+        }
+        let job = Job::SyncDav { account: account.into() };
+        if !self.jobs.contains(&job) {
+            self.jobs.push(job);
+        }
+        Ok(serde_json::json!({"queued":true,"objectId":id}))
+    }
+
+    /// Discard a blocked intent. A pending intent might already be in flight,
+    /// so the initial API deliberately cannot promise to cancel it.
+    pub(crate) fn discard_jmap_text(&mut self, account: &str, id: &str, field: mailcraft_model::pim::JmapEditField) -> CmdResult {
+        use mailcraft_model::pim::JmapEditStatus;
+        if self.pim_unread.contains(account) {
+            return Err(CmdError::Disabled("the account cache could not be read".into()));
+        }
+        let Some(store) = &self.store else { return Err(CmdError::Disabled("no account cache".into())) };
+        let p = self.pim.get_mut(account).ok_or_else(|| CmdError::Params("no JMAP edit queue".into()))?;
+        let index = p
+            .jmap_edits
+            .iter()
+            .position(|e| e.id == id && e.field == field && e.status != JmapEditStatus::Pending)
+            .ok_or_else(|| CmdError::Params("no blocked JMAP edit with this object and field".into()))?;
+        let removed = p.jmap_edits.remove(index);
+        if let Err(e) = store.save_account_doc(account, PIM_DOC, p) {
+            p.jmap_edits.insert(index, removed);
+            return Err(CmdError::Failed(format!("JMAP queue could not be saved: {e}")));
+        }
+        Ok(serde_json::json!({"discarded":true}))
+    }
+}

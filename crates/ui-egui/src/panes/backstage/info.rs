@@ -380,6 +380,19 @@ fn rules(s: &Session, t: &Tokens, ui: &mut Ui, a: &AccountState, acts: &mut Vec<
             }
             ServerRulesState::NotOffered => {}
             ServerRulesState::Loaded { rules, .. } => {
+                if let Some(scripts) = &rules.sieve_scripts {
+                    ui.label(note(t, &format!("Sieve · {}", tl!("read-only"))));
+                    if scripts.is_empty() {
+                        ui.label(note(t, tl!("None")));
+                    }
+                    for script in scripts.iter().take(SHOWN_RULES) {
+                        listed_rule(ui, t, script.name.as_deref().unwrap_or(&script.id), script.is_active);
+                    }
+                    if scripts.len() > SHOWN_RULES {
+                        ui.label(note(t, &tf!("and {n} more", n = scripts.len() - SHOWN_RULES)));
+                    }
+                    return;
+                }
                 if rules.not_running {
                     ui.label(RichText::new(tl!("These rules aren't running: another program made its own filters the ones that run. Run them again here, with that program's.")).color(t.warn).small());
                     if ui.button(tl!("Run my rules again")).clicked() {

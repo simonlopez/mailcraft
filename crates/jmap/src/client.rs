@@ -4,6 +4,127 @@
 
 use super::*;
 
+mod sieve;
+pub use sieve::SieveSource;
+
+/// Capability and account information from the authenticated Session (RFC 8620 §2).
+/// Retain extension values verbatim so standard and vendor-specific services can read their
+/// limits. A server-wide capability alone never grants access to an individual account.
+#[derive(Clone, Debug)]
+pub struct SessionCapabilities {
+    server: Map<String, Value>,
+    accounts: Map<String, Value>,
+    primary: Map<String, Value>,
+    // Older fixtures/servers did not include accounts. Only the existing mail transport
+    // can use the legacy primary-account fallback; new services must have explicit rights.
+    has_accounts: bool,
+}
+
+impl SessionCapabilities {
+    fn from_session(session: &Value) -> Self {
+        let map = |name| session.get(name).and_then(Value::as_object).cloned().unwrap_or_default();
+        Self {
+            server: map("capabilities"),
+            accounts: map("accounts"),
+            primary: map("primaryAccounts"),
+            has_accounts: session.get("accounts").is_some(),
+        }
+    }
+
+    /// The advertised server-wide settings for a capability, if they are an object.
+    pub fn server(&self, capability: &str) -> Option<&Map<String, Value>> {
+        self.server.get(capability)?.as_object()
+    }
+
+    /// All server-wide capability names, including extensions unknown to MailCraft.
+    pub fn advertised(&self) -> impl Iterator<Item = &str> {
+        self.server.iter().filter(|(_, value)| value.is_object()).map(|(name, _)| name.as_str())
+    }
+
+    /// Account-level settings, only when both the server and the account offer the capability.
+    pub fn account(&self, id: &str, capability: &str) -> Option<&Map<String, Value>> {
+        self.server(capability)?;
+        self.accounts.get(id)?.get("accountCapabilities")?.get(capability)?.as_object()
+    }
+
+    /// The account advertised as primary for this service, verified against its capabilities.
+    /// No implicit fallback to the mail account: calendars/contacts may have different IDs.
+    pub fn primary(&self, capability: &str) -> Option<&str> {
+        let id = self.primary.get(capability)?.as_str().filter(|id| !id.is_empty())?;
+        self.account(id, capability)?;
+        Some(id)
+    }
+
+    /// Accounts that explicitly offer this service (including shared accounts).
+    pub fn accounts_for<'a>(&'a self, capability: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.accounts.keys().filter(move |id| self.account(id, capability).is_some()).map(String::as_str)
+    }
+
+    /// True for read-only accounts; absent/malformed permission information is unknown,
+    /// not permission to write.
+    pub fn is_read_only(&self, id: &str) -> Option<bool> {
+        self.accounts.get(id)?.get("isReadOnly")?.as_bool()
+    }
+
+    fn legacy_mail_capability(&self, id: &str, capability: &str) -> bool {
+        if self.has_accounts { self.account(id, capability).is_some() } else { self.server(capability).is_some() }
+    }
+}
+
+/// A complete bounded read of a collection of JMAP objects. Keep the opaque states
+/// separately: the query state describes membership/order, the get state describes
+/// the objects. An empty collection has no get state until a /get has been made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub query_state: String,
+    pub state: Option<String>,
+    pub objects: Vec<Value>,
+}
+
+/// Metadata of a single stored Sieve script (RFC 9661).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SieveScript {
+    pub id: String,
+    pub name: Option<String>,
+    pub blob_id: String,
+    pub is_active: bool,
+}
+
+/// An explicit change to a reviewed, inactive script. Never changes activation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SieveEdit {
+    Rename(String),
+    ReplaceBlob(String),
+    Destroy,
+}
+
+/// A full script listing and the opaque state required for conditional writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SieveListing {
+    pub state: String,
+    pub scripts: Vec<SieveScript>,
+}
+
+pub(super) fn service_result<'a>(response: &'a [Value], account: &str) -> Result<&'a Value> {
+    let result = response.first().ok_or_else(|| Error::Protocol("missing JMAP service response".into()))?;
+    if result.get("accountId").and_then(Value::as_str) != Some(account) {
+        return Err(Error::Protocol("JMAP service response names another account".into()));
+    }
+    Ok(result)
+}
+
+fn remember_service_state(kept: &mut Option<String>, response: &Value, key: &str) -> Result<()> {
+    let value = response.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Error::Protocol(format!("missing JMAP {key}")))?;
+    if let Some(old) = kept {
+        if old.as_str() != value {
+            return Err(Error::Closed("JMAP collection changed during reading; retry the snapshot".into()));
+        }
+    } else {
+        *kept = Some(value.to_owned());
+    }
+    Ok(())
+}
+
 /// A signed-in JMAP session.
 pub struct Client<H> {
     pub(super) http: H,
@@ -21,6 +142,7 @@ pub struct Client<H> {
     pub(super) quota: bool,
     pub(super) vacation: bool,
     pub(super) max_get: usize,
+    capabilities: SessionCapabilities,
 }
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -77,25 +199,28 @@ impl<H: Http> Client<H> {
         let resp = http.send(Request::get(&session, 1 << 20).authorized(&auth).header("Accept", "application/json")).await?;
         check(&resp)?;
         let v = json_body(&resp)?;
-        let caps = v.get("capabilities").cloned().unwrap_or(Value::Null);
-        if caps.get(MAIL).is_none() {
+        let capabilities = SessionCapabilities::from_session(&v);
+        if capabilities.server(MAIL).is_none() {
             return Err(Error::Protocol("this JMAP server doesn't offer mail".into()));
         }
-        let account = v
-            .get("primaryAccounts")
-            .and_then(|p| p.get(MAIL))
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Protocol("no mail account in the JMAP session".into()))?;
+        let account = if capabilities.has_accounts {
+            capabilities.primary(MAIL)
+        } else {
+            // Preserve the established mail-only path for older incomplete Session responses.
+            capabilities.primary.get(MAIL).and_then(Value::as_str).filter(|id| !id.is_empty())
+        }
+        .ok_or_else(|| Error::Protocol("no usable primary mail account in the JMAP session".into()))?;
         let base = Url::parse(&session)?;
         let resolve = |key: &str| -> Result<String> {
             let u = base.join(str_at(&v, key)?)?;
-            // Never from HTTPS down to plain HTTP (the password goes with every request).
-            if base.https && !u.https {
-                return Err(Error::Tls(format!("the JMAP {key} isn't https")));
+            // The Session URL is the approved credential destination, not arbitrary
+            // origins supplied by its JSON response.
+            if base.origin() != u.origin() {
+                return Err(Error::Tls(format!("the JMAP {key} names an unapproved origin")));
             }
             Ok(u.full())
         };
-        let max_get = caps.get(CORE).and_then(|c| c.get("maxObjectsInGet")).and_then(Value::as_u64).unwrap_or(500);
+        let max_get = capabilities.server(CORE).and_then(|c| c.get("maxObjectsInGet")).and_then(Value::as_u64).unwrap_or(500);
         Ok(Client {
             api: resolve("apiUrl")?,
             // Templates keep their braces: resolve only the part before them.
@@ -103,14 +228,20 @@ impl<H: Http> Client<H> {
             upload: template_url(&base, str_at(&v, "uploadUrl")?)?,
             events: v.get("eventSourceUrl").and_then(Value::as_str).and_then(|t| template_url(&base, t).ok()),
             account: account.to_string(),
-            submission: caps.get(SUBMISSION).is_some(),
-            quota: caps.get(QUOTA).is_some(),
-            vacation: caps.get(VACATION).is_some(),
+            submission: capabilities.legacy_mail_capability(account, SUBMISSION),
+            quota: capabilities.legacy_mail_capability(account, QUOTA),
+            vacation: capabilities.legacy_mail_capability(account, VACATION),
             max_get: usize::try_from(max_get).unwrap_or(500).clamp(1, 1000),
             username: v.get("username").and_then(Value::as_str).map(|u| u.chars().take(320).collect()).unwrap_or_default(),
             auth,
             http,
+            capabilities,
         })
+    }
+
+    /// Service discovery information for this authenticated session. It contains no credentials.
+    pub fn capabilities(&self) -> &SessionCapabilities {
+        &self.capabilities
     }
 
     /// The `Authorization` header value every request carries (empty: none).
@@ -139,7 +270,7 @@ impl<H: Http> Client<H> {
     }
 
     /// Run a batch of method calls; the results in order. A method error fails the batch.
-    async fn call(&self, using: &[&str], calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+    pub(super) async fn call(&self, using: &[&str], calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
         let method_calls: Vec<Value> = calls.iter().enumerate().map(|(i, (name, args))| json!([name, args, format!("c{i}")])).collect();
         let body = json!({ "using": using, "methodCalls": method_calls });
         let bytes = serde_json::to_vec(&body).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -165,9 +296,120 @@ impl<H: Http> Client<H> {
                 let desc = args.get("description").and_then(Value::as_str).unwrap_or_default();
                 return Err(Error::No(format!("{kind} {desc}").trim().to_string()));
             }
+            // Collaboration responses must match the requested object type/method,
+            // not merely its call ID. Leave established mail batch behavior alone.
+            let strict = ["Calendar/", "CalendarEvent/", "AddressBook/", "ContactCard/", "SieveScript/", "x:"];
+            if let Some((method, _)) = calls.get(i)
+                && strict.iter().any(|prefix| method.starts_with(*prefix))
+                && name != *method
+            {
+                return Err(Error::Protocol("unexpected JMAP collaboration response method".into()));
+            }
             out.push(args);
         }
         Ok(out)
+    }
+
+    /// Read collections for a negotiated service. The account must explicitly advertise
+    /// the capability. No implicit reuse of the mail account, and no write operations.
+    async fn service_collections(&self, capability: &str, account: &str, method: &str) -> Result<Vec<Value>> {
+        if self.capabilities.server(CORE).is_none() || self.capabilities.account(account, capability).is_none() {
+            return Err(Error::No("the requested JMAP service is unavailable for this account".into()));
+        }
+        let response = self.call(&[CORE, capability], vec![(method, json!({"accountId": account, "ids": null}))]).await?;
+        let result = response.first().ok_or_else(|| Error::Protocol("missing JMAP collection response".into()))?;
+        if result.get("accountId").and_then(Value::as_str) != Some(account) {
+            return Err(Error::Protocol("JMAP collection response names another account".into()));
+        }
+        result.get("list").and_then(Value::as_array).cloned().ok_or_else(|| Error::Protocol("missing JMAP collection list".into()))
+    }
+
+    /// List calendars for a particular advertised calendar account (including read-only shares).
+    /// Raw objects preserve draft-dependent properties until the PIM mapping is implemented.
+    pub async fn calendars(&self, account: &str) -> Result<Vec<Value>> {
+        self.service_collections("urn:ietf:params:jmap:calendars", account, "Calendar/get").await
+    }
+
+    /// List address books for an advertised contacts account (RFC 9610).
+    pub async fn address_books(&self, account: &str) -> Result<Vec<Value>> {
+        self.service_collections("urn:ietf:params:jmap:contacts", account, "AddressBook/get").await
+    }
+
+    /// Fetch actual stored events, not synthetic recurrence instances. Recurrence rules,
+    /// exceptions, time zones and unknown JSCalendar properties remain in the raw objects.
+    pub async fn calendar_events(&self, account: &str) -> Result<ServiceSnapshot> {
+        self.service_snapshot("urn:ietf:params:jmap:calendars", account, "CalendarEvent/query", "CalendarEvent/get").await
+    }
+
+    /// Fetch all visible contact cards, preserving JSContact fields and memberships.
+    pub async fn contact_cards(&self, account: &str) -> Result<ServiceSnapshot> {
+        self.service_snapshot("urn:ietf:params:jmap:contacts", account, "ContactCard/query", "ContactCard/get").await
+    }
+
+    /// Read paginated /query and /get results before publishing any objects to the caller.
+    /// A concurrent change, incomplete response or resource limit returns an error rather
+    /// than a partial snapshot that a cache might mistake for remote deletions.
+    async fn service_snapshot(&self, capability: &str, account: &str, query: &str, get: &str) -> Result<ServiceSnapshot> {
+        const MAX_OBJECTS: usize = 10_000;
+        const MAX_BYTES: usize = 32 << 20;
+        const MAX_PAGES: usize = 512;
+        if self.capabilities.server(CORE).is_none() || self.capabilities.account(account, capability).is_none() {
+            return Err(Error::No("the requested JMAP service is unavailable for this account".into()));
+        }
+        let limit = self.max_get.min(100);
+        let mut objects = Vec::new();
+        let mut seen = HashSet::new();
+        let mut query_state: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut bytes = 0usize;
+        for _ in 0..MAX_PAGES {
+            let position = objects.len();
+            let response = self.call(&[CORE, capability], vec![(query, json!({"accountId": account, "position": position, "limit": limit}))]).await?;
+            let result = service_result(&response, account)?;
+            if result.get("position").and_then(Value::as_u64) != u64::try_from(position).ok() {
+                return Err(Error::Protocol("JMAP query returned an unexpected position".into()));
+            }
+            remember_service_state(&mut query_state, result, "queryState")?;
+            let ids = result.get("ids").and_then(Value::as_array).ok_or_else(|| Error::Protocol("missing JMAP query ids".into()))?;
+            if ids.is_empty() {
+                return Ok(ServiceSnapshot { query_state: query_state.unwrap_or_default(), state, objects });
+            }
+            if ids.len() > limit || position.saturating_add(ids.len()) > MAX_OBJECTS {
+                return Err(Error::Protocol("JMAP collaboration snapshot exceeds its object limit".into()));
+            }
+            let mut requested = HashSet::new();
+            for id in ids {
+                let id = id.as_str().filter(|id| !id.is_empty()).ok_or_else(|| Error::Protocol("invalid JMAP query id".into()))?;
+                if !seen.insert(id.to_owned()) || !requested.insert(id) {
+                    return Err(Error::Protocol("duplicate JMAP query id".into()));
+                }
+            }
+            let response = self.call(&[CORE, capability], vec![(get, json!({"accountId": account, "ids": ids}))]).await?;
+            let result = service_result(&response, account)?;
+            remember_service_state(&mut state, result, "state")?;
+            if !result.get("notFound").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                return Err(Error::Protocol("JMAP objects disappeared while reading the collection".into()));
+            }
+            let list = result.get("list").and_then(Value::as_array).ok_or_else(|| Error::Protocol("missing JMAP object list".into()))?;
+            for object in list {
+                let id = object.get("id").and_then(Value::as_str).ok_or_else(|| Error::Protocol("missing JMAP object id".into()))?;
+                if !requested.remove(id) {
+                    return Err(Error::Protocol("unexpected or duplicate JMAP object id".into()));
+                }
+                let size = serde_json::to_vec(object).map_err(|e| Error::Protocol(e.to_string()))?.len();
+                bytes = bytes.saturating_add(size);
+                if bytes > MAX_BYTES {
+                    return Err(Error::Protocol("JMAP collaboration snapshot exceeds its byte limit".into()));
+                }
+                objects.push(object.clone());
+            }
+            if !requested.is_empty() {
+                return Err(Error::Protocol("JMAP object list is incomplete".into()));
+            }
+            // Do not assume a short page means the end: the server may apply a smaller
+            // limit. Query again until an empty page confirms the same query state.
+        }
+        Err(Error::Protocol("too many JMAP collaboration query pages".into()))
     }
 
     async fn mail(&self, calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
@@ -498,13 +740,13 @@ impl<H: Http> Client<H> {
 
 /// A download or upload template resolved against the session URL, braces intact.
 pub(super) fn template_url(base: &Url, t: &str) -> Result<String> {
-    let cut = t.find('{').unwrap_or(t.len());
-    let (head, rest) = t.split_at(cut);
-    let u = base.join(head)?;
-    if base.https && !u.https {
-        return Err(Error::Tls("a JMAP address isn't https".into()));
+    // Resolve the complete template before expanding variables. Url retains braces
+    // in the path; a variable in the authority cannot match the approved origin.
+    let u = base.join(t)?;
+    if base.origin() != u.origin() {
+        return Err(Error::Tls("a JMAP address names an unapproved origin".into()));
     }
-    Ok(format!("{}{rest}", u.full()))
+    Ok(u.full())
 }
 
 impl<H: Http> Client<H> {

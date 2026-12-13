@@ -24,8 +24,27 @@ pub struct AccountForm {
     pub sign_in: SignInMethods,
     /// The kind of mail server: each kind uses its own fields below.
     pub kind: AccountKind,
-    /// JMAP: its session address.
+    /// Discovery may prefer JMAP only until the user chooses a protocol.
+    pub kind_chosen: bool,
+    /// JMAP: its session address, filled independently of IMAP/POP settings.
     pub jmap_url: String,
+    /// The email and endpoint last discovered; approval belongs to this exact pair.
+    pub jmap_candidate: Option<(String, String)>,
+    pub jmap_approved: bool,
+    /// Explicit approval of individual discovered PACC mail endpoints for this address.
+    pub pacc_approved: Vec<(String, mailcraft_engine::model::ServerConfig)>,
+    /// Explicit approval of PACC DAV URLs on a traditional mail account.
+    pub pacc_dav_approved: Vec<(String, String)>,
+    /// Optional public-client services, selected only for the current address.
+    pub public_for: Option<String>,
+    pub public_calendars: bool,
+    pub public_contacts: bool,
+    pub public_jmap_calendars: bool,
+    pub public_jmap_contacts: bool,
+    pub public_mail: String,
+    pub public_approval: String,
+    /// Keep the other protocol's user name when switching to or from JMAP.
+    pub other_username: String,
     /// EWS: the Exchange server's address or name (empty: Autodiscover finds it).
     pub ews_url: String,
     /// The User-Agent EWS requests name (issue #9); empty for MailCraft's.
@@ -278,6 +297,18 @@ impl PopKeep {
 }
 
 impl AccountForm {
+    /// Switch protocols without borrowing a traditional mail login for JMAP or losing it.
+    pub(super) fn select_kind(&mut self, kind: AccountKind) {
+        if self.kind != kind {
+            if (self.kind == AccountKind::Jmap) != (kind == AccountKind::Jmap) {
+                std::mem::swap(&mut self.username, &mut self.other_username);
+            }
+            self.kind = kind;
+            self.check = Check::default();
+            self.error = None;
+        }
+    }
+
     pub(crate) fn guess(&mut self) {
         let g = AccountConfig::guess(&self.email);
         self.imap_host = g.imap.host;
@@ -345,9 +376,19 @@ impl AccountForm {
             p["smtpSecurity"] = json!(self.smtp_security.code());
             self.smtp_sign_in.params(&mut p);
             self.sign_in.params(&mut p);
-            if !self.found_caldav.is_empty() || !self.found_carddav.is_empty() {
+            if !self.servers_edited
+                && self.found_for.as_deref().is_some_and(|email| email.eq_ignore_ascii_case(self.email.trim()))
+                && (!self.found_caldav.is_empty() || !self.found_carddav.is_empty())
+            {
                 p["caldav"] = json!(self.found_caldav);
                 p["carddav"] = json!(self.found_carddav);
+                let approved: Vec<&str> = self
+                    .pacc_dav_approved
+                    .iter()
+                    .filter(|(email, _)| email.eq_ignore_ascii_case(self.email.trim()))
+                    .map(|(_, url)| url.as_str())
+                    .collect();
+                p["paccDavApproved"] = json!(approved);
             }
         }
         p

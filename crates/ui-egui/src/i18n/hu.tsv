@@ -2708,3 +2708,11 @@ count	occurrences	előfordulás
 	Work time	Munkaidő
 	Write to a mailto: link	Levél írása mailto: hivatkozásból
 	Your details for your organisation's signature	Saját adatok a szervezet aláírásához
+	JMAP edit pending	JMAP-módosítás függőben
+	JMAP edit conflicts with the server	A JMAP-módosítás ütközik a kiszolgálóval
+	JMAP edit refused by the server	A kiszolgáló elutasította a JMAP-módosítást
+	JMAP edit belongs to a previous connection	A JMAP-módosítás egy korábbi kapcsolathoz tartozik
+	No published IMAP/SMTP settings: check the server names under Server settings.	Nincsenek közzétett IMAP/SMTP-beállítások: ellenőrizze a kiszolgálóneveket a kiszolgálóbeállításoknál.
+	Only use this server if you trust it with your password.	Csak akkor használja ezt a kiszolgálót, ha megbízik benne a jelszava megadásakor.
+	Possible JMAP server: {url}	Lehetséges JMAP-kiszolgáló: {url}
+	Use this JMAP server	E JMAP-kiszolgáló használata

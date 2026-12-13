@@ -74,9 +74,19 @@ impl Data {
     /// A request signed in: (status, body, content type).
     fn answer(&mut self, path: &str, body: &[u8]) -> (u16, Vec<u8>, &'static str) {
         if path == "/.well-known/jmap" {
-            let session = json!({
+            let mut session = json!({
                 "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": MAX_GET}, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}, "urn:ietf:params:jmap:quota": {}, "urn:ietf:params:jmap:vacationresponse": {}},
-                "accounts": {ACCOUNT: {"name": USER}},
+                "accounts": {ACCOUNT: {
+                    "name": USER,
+                    "isPersonal": true,
+                    "isReadOnly": false,
+                    "accountCapabilities": {
+                        "urn:ietf:params:jmap:mail": {},
+                        "urn:ietf:params:jmap:submission": {},
+                        "urn:ietf:params:jmap:quota": {},
+                        "urn:ietf:params:jmap:vacationresponse": {}
+                    }
+                }},
                 "primaryAccounts": {"urn:ietf:params:jmap:mail": ACCOUNT, "urn:ietf:params:jmap:submission": ACCOUNT},
                 "username": USER,
                 "apiUrl": "/api/",
@@ -85,6 +95,12 @@ impl Data {
                 "eventSourceUrl": "/events/?types={types}&closeafter={closeafter}&ping={ping}",
                 "state": "1",
             });
+            if self.sieve_scripts.is_some() {
+                let cap = "urn:ietf:params:jmap:sieve";
+                session["capabilities"][cap] = json!({});
+                session["accounts"][ACCOUNT]["accountCapabilities"][cap] = json!({});
+                session["primaryAccounts"][cap] = json!(ACCOUNT);
+            }
             (200, session.to_string().into_bytes(), "application/json")
         } else if path == "/api/" {
             (200, self.api(body).to_string().into_bytes(), "application/json")

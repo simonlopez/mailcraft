@@ -2707,3 +2707,11 @@ count	occurrences	apariții
 	Work time	Program de lucru
 	Write to a mailto: link	Scrie la un link mailto:
 	Your details for your organisation's signature	Datele tale pentru semnătura organizației tale
+	JMAP edit pending	Modificare JMAP în așteptare
+	JMAP edit conflicts with the server	Modificarea JMAP este în conflict cu serverul
+	JMAP edit refused by the server	Modificare JMAP refuzată de server
+	JMAP edit belongs to a previous connection	Modificarea JMAP aparține unei conexiuni anterioare
+	No published IMAP/SMTP settings: check the server names under Server settings.	Nu există setări IMAP/SMTP publicate: verifică numele serverelor în setările serverului.
+	Only use this server if you trust it with your password.	Folosește acest server doar dacă ai încredere să îi trimiți parola.
+	Possible JMAP server: {url}	Server JMAP posibil: {url}
+	Use this JMAP server	Folosește acest server JMAP

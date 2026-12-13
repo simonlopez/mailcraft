@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use crate::stream::{self, Stream};
 use crate::{NetError, Result};
 
+pub(crate) mod auth;
 mod body;
 mod streamed;
 pub use streamed::{exchange_into, get_into};
@@ -70,7 +71,8 @@ impl Url {
         } else {
             tail.to_string()
         };
-        Ok(Url { https, host: host.to_ascii_lowercase(), port, path: spaces_escaped(path) })
+        let host = mailcraft_jmap::url::url_hostname(&host).ok_or_else(bad)?;
+        Ok(Url { https, host, port, path: spaces_escaped(path) })
     }
 
     /// `Location` resolved against this URL.
@@ -178,6 +180,41 @@ impl Request {
 /// Send a request; GET and HEAD follow redirects.
 pub fn send(req: &Request) -> Result<Response> {
     send_to(req, false)
+}
+
+/// JMAP requests carrying credentials must not follow a redirect to a different origin.
+/// Discovery follows redirects without credentials and gives the user the final Session URL;
+/// a subsequent origin change needs a new, explicit choice rather than forwarding a secret.
+pub(crate) fn send_jmap(req: &Request) -> Result<Response> {
+    follow_jmap(req, |req, url| exchange(&mut connect(url, false)?, req, url))
+}
+
+/// A PACC request scoped to an approved origin; even an unsigned request cannot
+/// cross that boundary. TLS 1.3 and certificate validation apply on every hop.
+pub(crate) fn send_pacc_once(req: &Request) -> Result<Response> {
+    let url = Url::parse(&req.url)?;
+    exchange(&mut connect_tls13(&url)?, req, &url)
+}
+
+pub(crate) fn send_pacc(req: &Request) -> Result<Response> {
+    let origin = Url::parse(&req.url)?.origin();
+    follow(req, |req, url| {
+        if url.origin() != origin {
+            return Err(NetError::Refused("the PACC service redirected outside the approved origin".into()));
+        }
+        exchange(&mut connect_tls13(url)?, req, url)
+    })
+}
+
+fn follow_jmap(req: &Request, mut once: impl FnMut(&Request, &Url) -> Result<Response>) -> Result<Response> {
+    let origin = Url::parse(&req.url)?.origin();
+    let authenticated = req.headers.iter().any(|(name, _)| secret_header(name));
+    follow(req, |req, url| {
+        if authenticated && url.origin() != origin {
+            return Err(NetError::Refused("the JMAP server redirected to another origin; check the Session URL".into()));
+        }
+        once(req, url)
+    })
 }
 
 /// GET from the internet only ([`stream::tcp_public`]), every redirect included: what a message
@@ -309,6 +346,13 @@ fn connect(url: &Url, public_only: bool) -> Result<Stream> {
     if url.https { stream::tls(sock, &url.host) } else { Ok(Stream::Plain(sock)) }
 }
 
+fn connect_tls13(url: &Url) -> Result<Stream> {
+    if !url.https {
+        return Err(NetError::Tls("PACC requires HTTPS with TLS 1.3".into()));
+    }
+    stream::tls13(stream::tcp(&url.host, url.port)?, &url.host)
+}
+
 /// Write the request and read the response on an open connection.
 pub fn exchange<S: Read + Write>(s: &mut S, req: &Request, url: &Url) -> Result<Response> {
     write_request(s, req, url, false)?;
@@ -327,6 +371,12 @@ impl Conn {
     pub fn open(url: &str) -> Result<Conn> {
         let url = Url::parse(url)?;
         Ok(Conn { s: connect(&url, false)?, url, closing: false })
+    }
+
+    /// A PACC connection does not allow cleartext or TLS 1.2.
+    pub(crate) fn open_tls13(url: &str) -> Result<Conn> {
+        let url = Url::parse(url)?;
+        Ok(Conn { s: connect_tls13(&url)?, url, closing: false })
     }
 
     /// Whether this connection reaches `url`'s server.
@@ -484,8 +534,16 @@ pub struct EventStream<S> {
 
 /// Open an event stream: a GET that must answer 200 with `text/event-stream`.
 pub fn open_events(url: &str, headers: &[(&str, &str)]) -> Result<EventStream<Stream>> {
+    open_events_with_tls(url, headers, false)
+}
+
+pub(crate) fn open_events_tls13(url: &str, headers: &[(&str, &str)]) -> Result<EventStream<Stream>> {
+    open_events_with_tls(url, headers, true)
+}
+
+fn open_events_with_tls(url: &str, headers: &[(&str, &str)], tls13: bool) -> Result<EventStream<Stream>> {
     let u = Url::parse(url)?;
-    let mut s = connect(&u, false)?;
+    let mut s = if tls13 { connect_tls13(&u)? } else { connect(&u, false)? };
     let mut req = Request::get(url, MAX_EVENT).header("Accept", "text/event-stream").header("Cache-Control", "no-cache");
     for (k, v) in headers {
         req = req.header(k, v);

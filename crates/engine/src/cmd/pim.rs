@@ -10,8 +10,34 @@ pub(super) use card::card_from;
 use card::picture_kept;
 pub(super) use event::event_from;
 
+fn jmap_edit_field(v: &Value) -> Result<mailcraft_model::pim::JmapEditField, CmdError> {
+    use mailcraft_model::pim::JmapEditField;
+    match p::req_str(v, "field")? {
+        "eventTitle" => Ok(JmapEditField::EventTitle),
+        "eventDescription" => Ok(JmapEditField::EventDescription),
+        "contactName" => Ok(JmapEditField::ContactName),
+        _ => Err(CmdError::Params("unsupported JMAP edit field".into())),
+    }
+}
+
 pub(super) fn commands() -> Vec<CommandSpec> {
     vec![
+        CommandSpec::new("pim.jmapEdit", "Queue a JMAP text edit", "Calendar and People", |s, v| {
+            let account = account_param(s, v)?;
+            let value = v.get("value").and_then(Value::as_str).ok_or_else(|| CmdError::Params("value must be a string".into()))?;
+            s.queue_jmap_text(&account, p::req_str(v, "objectId")?, jmap_edit_field(v)?, value.to_owned())
+        }).params(r#"{"account": string, "objectId": string, "field": "eventTitle"|"eventDescription"|"contactName", "value": string}"#),
+        CommandSpec::new("pim.jmapEdits", "List pending and blocked JMAP edits", "Calendar and People", |s, v| {
+            let account = account_param(s, v)?;
+            let edits: Vec<_> = s.pim.get(&account).into_iter().flat_map(|p| &p.jmap_edits).map(|e| json!({
+                "objectId": e.id, "uid": e.uid, "field": e.field, "value": e.desired, "status": e.status
+            })).collect();
+            Ok(json!({"edits": edits}))
+        }).params(r#"{"account"?: string}"#),
+        CommandSpec::new("pim.jmapDiscardEdit", "Discard a blocked JMAP edit", "Calendar and People", |s, v| {
+            let account = account_param(s, v)?;
+            s.discard_jmap_text(&account, p::req_str(v, "objectId")?, jmap_edit_field(v)?)
+        }).params(r#"{"account": string, "objectId": string, "field": "eventTitle"|"eventDescription"|"contactName"}"#),
         // Calendar and People
         CommandSpec::new("view.module", "Mail, Calendar, People, Tasks or Notes", "Navigation", |s, v| {
             let module = match p::req_str(v, "name")? {

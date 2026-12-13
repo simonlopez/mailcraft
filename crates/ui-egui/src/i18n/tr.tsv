@@ -2708,3 +2708,11 @@ count	occurrences	kez
 	Work time	Çalışma saatleri
 	Write to a mailto: link	Bir mailto: bağlantısına yaz
 	Your details for your organisation's signature	Kuruluşunuzun imzası için bilgileriniz
+	JMAP edit pending	JMAP değişikliği bekliyor
+	JMAP edit conflicts with the server	JMAP değişikliği sunucuyla çakışıyor
+	JMAP edit refused by the server	JMAP değişikliği sunucu tarafından reddedildi
+	JMAP edit belongs to a previous connection	JMAP değişikliği önceki bir bağlantıya ait
+	No published IMAP/SMTP settings: check the server names under Server settings.	Yayımlanmış IMAP/SMTP ayarları yok: sunucu ayarlarında sunucu adlarını kontrol edin.
+	Only use this server if you trust it with your password.	Bu sunucuyu yalnızca parolanızı ona gönderecek kadar güveniyorsanız kullanın.
+	Possible JMAP server: {url}	Olası JMAP sunucusu: {url}
+	Use this JMAP server	Bu JMAP sunucusunu kullan

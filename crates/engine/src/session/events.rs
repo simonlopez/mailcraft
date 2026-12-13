@@ -127,6 +127,7 @@ impl Session {
             Event::Vacation { account, vacation, error } => self.vacation_read(&account, vacation, error),
             Event::WorkTime { account, request, work, error, written } => self.mailbox_work_read(&account, request, work, error, written),
             Event::ServerRules { account, rules, error } => self.server_rules_read(&account, rules, error),
+            Event::SieveSource { account, request, id, source, error } => self.sieve_source_read(&account, request, &id, source, error),
             Event::FreeBusy { account, from, to, answers } => self.free_busy_answered(&account, from, to, answers),
             Event::Rooms { account, rooms, error } => self.rooms_answered(&account, rooms, error),
             // Its text first (issue #24): shown, and nothing else until the whole message comes.
@@ -446,8 +447,17 @@ impl Session {
     fn signed_in(&mut self, account: &str, user: Option<String>) {
         // Who the browser signed in as, kept when it isn't the account's address: tried
         // when the mailbox won't open under that, and named when it still won't.
-        let user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty() && u.len() < 320);
         if let Some(a) = self.account_mut(account) {
+            // Native public-client grants bind the exact verified user,
+            // including when it equals the email. Do not elide or normalize it.
+            if a.config.oauth.as_deref() == Some("public-client") {
+                if user.is_some() && user == a.config.oauth_user {
+                    let config = a.config.clone();
+                    self.jobs.push(Job::Start { account: config, password: None });
+                }
+                return;
+            }
+            let user = user.map(|u| u.trim().to_string()).filter(|u| !u.is_empty() && u.len() < 320);
             let other = user.filter(|u| !u.eq_ignore_ascii_case(&a.config.email));
             let changed = a.config.oauth_user != other;
             a.config.oauth_user = other.clone();

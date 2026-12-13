@@ -39,6 +39,24 @@ fn encode_controls(path: &str) -> String {
     out
 }
 
+/// Convert a DNS hostname to its ASCII representation for DNS, TLS and origin comparisons.
+/// Do not rewrite an email login or a URL's path. A terminal DNS root label is optional.
+pub fn ascii_hostname(name: &str) -> Option<String> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let host = idna::domain_to_ascii_strict(name).ok()?;
+    (!host.is_empty() && host.len() <= 253).then_some(host)
+}
+
+/// Normalize the host of an HTTP URL when it contains an internationalized label.
+/// Plain ASCII local hostnames and IP literals retain their existing handling.
+pub fn url_hostname(host: &str) -> Option<String> {
+    if !host.is_ascii() || host.split('.').any(|label| label.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))) {
+        ascii_hostname(host)
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
 impl Url {
     pub fn parse(s: &str) -> Result<Url> {
         let s = s.trim();
@@ -80,7 +98,8 @@ impl Url {
         } else {
             tail.to_string()
         };
-        Ok(Url { https, host: host.to_ascii_lowercase(), port, path: encode_controls(&path) })
+        let host = url_hostname(&host).ok_or_else(bad)?;
+        Ok(Url { https, host, port, path: encode_controls(&path) })
     }
 
     /// A `Location` (or any reference) resolved against this URL.
@@ -131,6 +150,18 @@ mod tests {
         }
         assert_eq!(Url::parse("http://[::1]:8080").unwrap().origin(), "http://[::1]:8080");
         assert_eq!(pct("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn internationalized_session_urls_share_the_ascii_origin() {
+        let u = Url::parse("https://bücher.example/jmap/session").unwrap();
+        assert_eq!(u.host, "xn--bcher-kva.example");
+        assert_eq!(u.origin(), Url::parse("https://xn--bcher-kva.example/").unwrap().origin());
+        assert_eq!(u.join("https://BÜCHER.example/api").unwrap().full(), "https://xn--bcher-kva.example/api");
+        assert_eq!(ascii_hostname("bücher.example.").as_deref(), Some("xn--bcher-kva.example"));
+        for invalid in ["bücher.example/path", "user@bücher.example", "bad..example", "-bad.example"] {
+            assert!(ascii_hostname(invalid).is_none());
+        }
     }
 
     #[test]

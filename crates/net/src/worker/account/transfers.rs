@@ -48,11 +48,15 @@ impl Worker {
     pub(crate) fn receive_pop(&mut self, store: &Store, path: &str, seen: u64) -> Result<crate::sync::SyncReport> {
         let mut last = Transfer::working(TransferKind::Receiving);
         self.tell_transfer(last.clone());
-        let secret = self.secret();
         let mut pace = Pace::default();
         let mut listed = 0;
         let got = (|| {
-            let mut c = crate::pop::open(&self.acc, &secret?)?;
+            let mut c = if crate::worker::public_oauth::is_public(&self.acc) {
+                self.open_public_pop()?
+            } else {
+                let secret = self.secret()?;
+                crate::pop::open(&self.acc, &secret)?
+            };
             let mut watch = |f: &crate::pop::Fetching| {
                 last = receiving(f);
                 if pace.due() {

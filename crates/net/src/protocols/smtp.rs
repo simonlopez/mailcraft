@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use mailcraft_model::{Security, ServerConfig, SignInMethod};
 
+use crate::oauth::public_client::{Grant, bearer_refused};
 use crate::stream::trust::Distrusting;
 use crate::stream::{Stream, Timeouts, Trusted};
 use crate::{NetError, Result};
@@ -38,6 +39,50 @@ pub fn send_trusting(server: &ServerConfig, sign_in: SignIn<'_>, from: &str, rec
     let envelope = Envelope::new(from, recipients)?;
     let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
     submit(server, sign_in, &envelope, raw, recipients, &trust)
+}
+
+/// Check an explicitly approved PACC submission endpoint with a verified grant.
+pub fn sign_in_oauthbearer(server: &ServerConfig, grant: &Grant) -> Result<()> {
+    let (mut conn, _) = open_oauthbearer(server, grant, &[])?;
+    conn.quit();
+    Ok(())
+}
+
+/// Submit only after OAUTHBEARER succeeds; never fall back to another mechanism
+/// or unauthenticated relay. The grant is checked before connecting.
+pub fn send_oauthbearer(server: &ServerConfig, grant: &Grant, from: &str, recipients: &[String], raw: &[u8]) -> Result<()> {
+    authorized_submission(server, grant, from, recipients)?.send(raw, recipients)
+}
+
+/// A single authenticated SMTP transaction. Keeping the envelope with the
+/// connection lets workers release their shared OAuth lock after AUTH.
+pub(crate) struct AuthorizedSubmission {
+    conn: Conn<Stream>,
+    offers: Offers,
+    envelope: Envelope,
+}
+
+impl AuthorizedSubmission {
+    pub(crate) fn send(mut self, raw: &[u8], recipients: &[String]) -> Result<()> {
+        let sent = hand_over(&mut self.conn, &self.offers, &self.envelope, raw, recipients);
+        self.conn.quit();
+        sent
+    }
+}
+
+pub(crate) fn authorized_submission(server: &ServerConfig, grant: &Grant, from: &str, recipients: &[String]) -> Result<AuthorizedSubmission> {
+    let envelope = Envelope::new(from, recipients)?;
+    let (conn, offers) = open_oauthbearer(server, grant, recipients)?;
+    Ok(AuthorizedSubmission { conn, offers, envelope })
+}
+
+fn open_oauthbearer(server: &ServerConfig, grant: &Grant, recipients: &[String]) -> Result<(Conn<Stream>, Offers)> {
+    let ir = grant.mail_bearer(server, 465)?;
+    let trusted = Trusted { tls13: true, ..Trusted::default() };
+    let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
+    let (mut conn, offers) = open(server, recipients, &trust)?;
+    oauthbearer(&mut conn, &offers, &ir)?;
+    Ok((conn, offers))
 }
 
 /// Who signs in, and how: a password as `method` says, or an OAuth access token (XOAUTH2) when
@@ -99,7 +144,11 @@ struct Trust<'a> {
 /// in the handshake, so one the system distrusts, or the account doesn't, never hears a word.
 fn submit(server: &ServerConfig, sign_in: SignIn<'_>, envelope: &Envelope, raw: &[u8], recipients: &[String], trust: &Trust<'_>) -> Result<()> {
     let (mut conn, offers) = open(server, recipients, trust)?;
-    let sent = after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients);
+    let sent = if trust.trusted.tls13 {
+        pacc_sign_in(&offers, &sign_in).and_then(|()| after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients))
+    } else {
+        after_greeting(&mut conn, &offers, sign_in, envelope, raw, recipients)
+    };
     conn.quit();
     sent
 }
@@ -109,7 +158,11 @@ fn submit(server: &ServerConfig, sign_in: SignIn<'_>, envelope: &Envelope, raw: 
 pub fn sign_in_only(server: &ServerConfig, sign_in: SignIn<'_>, trusted: Trusted<'_>) -> Result<()> {
     let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
     let (mut conn, offers) = open(server, &[], &trust)?;
-    let signed = sign_in_to(&mut conn, &offers, &sign_in, &[]);
+    let signed = if trusted.tls13 {
+        pacc_sign_in(&offers, &sign_in).and_then(|()| sign_in_to(&mut conn, &offers, &sign_in, &[]))
+    } else {
+        sign_in_to(&mut conn, &offers, &sign_in, &[])
+    };
     conn.quit();
     signed
 }
@@ -117,6 +170,9 @@ pub fn sign_in_only(server: &ServerConfig, sign_in: SignIn<'_>, trusted: Trusted
 /// The connection made, secured as `server` says (from the start, or by STARTTLS), greeted and
 /// asked what it offers: ready to sign in.
 fn open(server: &ServerConfig, recipients: &[String], trust: &Trust<'_>) -> Result<(Conn<Stream>, Offers)> {
+    if trust.trusted.tls13 && server.security != Security::Tls {
+        return Err(NetError::Tls("PACC submission requires implicit TLS 1.3".into()));
+    }
     let host = server.host.as_str();
     let sock = crate::stream::tcp(host, server.port)?;
     // Greeted with this computer's own address on the way to the server (#50).
@@ -229,6 +285,39 @@ fn sign_in_to<S: Read + Write + Timeouts>(conn: &mut Conn<S>, offers: &Offers, s
     }
 }
 
+/// Probe authenticated-submission support without sending AUTH or any mail.
+pub(crate) fn probe_pacc_password(server: &ServerConfig) -> Result<bool> {
+    let trusted = Trusted { tls13: true, ..Trusted::default() };
+    let trust = Trust { verifier: crate::stream::system_verifier().map_err(NetError::Tls)?, trusted };
+    let (mut conn, offers) = open(server, &[], &trust)?;
+    let compatible = pacc_compatible(&offers, SignInMethod::Automatic, false);
+    conn.quit();
+    Ok(compatible)
+}
+
+fn pacc_compatible(offers: &Offers, method: SignInMethod, oauth: bool) -> bool {
+    let offered = offers.sign_ins();
+    let has = |mechanism: &str| offered.iter().any(|name| name == mechanism);
+    if oauth {
+        return method != SignInMethod::None && has("XOAUTH2");
+    }
+    match method {
+        SignInMethod::Automatic => has("PLAIN") || has("LOGIN") || has("NTLM"),
+        SignInMethod::Password => has("PLAIN") || has("LOGIN"),
+        SignInMethod::Ntlm => has("NTLM"),
+        SignInMethod::None => false,
+    }
+}
+
+/// A discovered PACC submission server must actually offer authenticated submission.
+/// Unlike manual SMTP accounts, a missing AUTH extension is not an implicit relay.
+fn pacc_sign_in(offers: &Offers, sign_in: &SignIn<'_>) -> Result<()> {
+    if sign_in.user.is_empty() || !pacc_compatible(offers, sign_in.method, sign_in.oauth) {
+        return Err(NetError::Auth(format!("the PACC submission server offers no compatible sign-in; it offers: {}", names(&offers.sign_ins()))));
+    }
+    Ok(())
+}
+
 /// The sign-in methods a server offers, for an error to name.
 fn names(offered: &[String]) -> String {
     if offered.is_empty() { "none".to_string() } else { offered.join(", ") }
@@ -252,6 +341,33 @@ fn password_sign_in<S: Read + Write + Timeouts>(conn: &mut Conn<S>, sign_in: &Si
         conn.command(&b64(sign_in.password))?
     };
     signed_in(conn, r, recipients)
+}
+
+/// RFC 4954/7628: only the mechanism advertised by EHLO, using a separate
+/// initial response when necessary to stay within the AUTH command line limit.
+fn oauthbearer<S: Read + Write + Timeouts>(conn: &mut Conn<S>, offers: &Offers, ir: &str) -> Result<()> {
+    if !offers.sign_ins().iter().any(|name| name == "OAUTHBEARER") {
+        return Err(bearer_refused());
+    }
+    let cmd = format!("AUTH OAUTHBEARER {ir}");
+    let reply = if cmd.len() + 2 <= 512 {
+        conn.command(&cmd)
+    } else {
+        let challenge = conn.command("AUTH OAUTHBEARER").map_err(|_| bearer_refused())?;
+        if challenge.code != 334 || challenge.lines.iter().any(|line| !line.trim().is_empty()) {
+            return Err(bearer_refused());
+        }
+        conn.command(ir)
+    }
+    .map_err(|_| bearer_refused())?;
+    match reply.code {
+        235 => Ok(()),
+        334 => {
+            let _ = conn.command("AQ==");
+            Err(bearer_refused())
+        }
+        _ => Err(bearer_refused()),
+    }
 }
 
 /// An OAuth access token, as Gmail and Microsoft 365 take it (SASL XOAUTH2).

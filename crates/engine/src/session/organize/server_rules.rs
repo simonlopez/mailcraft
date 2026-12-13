@@ -3,7 +3,7 @@
 //! keeps its rules in its own script. Asked for when the Rules dialog opens, changed by the
 //! `rules.server…` commands, and shown as the server has them once it says.
 
-use mailcraft_model::organize::{NO_SERVER_RULES, Rule, ServerRule, ServerRuleOp, ServerRules};
+use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, NO_SERVER_RULES, Rule, ServerRule, ServerRuleOp, ServerRules};
 
 use super::*;
 
@@ -24,18 +24,29 @@ pub enum ServerRulesState {
     NotOffered,
 }
 
+/// A single in-memory source viewer, tied to its account configuration and request number.
+pub struct SieveView {
+    config: AccountConfig,
+    request: u64,
+    id: String,
+    /// None while reading; the source itself has a redacted Debug representation.
+    pub result: Option<Result<Secret, String>>,
+}
+
 /// Why a change isn't made while Outlook's own copy of the rules is beside them, until it's
 /// asked to remove it.
 pub const OUTLOOK_LIST: &str =
     "Outlook keeps its own copy of these rules: changing them here removes it, with Outlook's rules that are turned off or run only on its computer";
 
 impl Session {
-    /// The accounts whose rules can be on their server: Exchange's (EWS), and IMAP accounts but
-    /// those whose server said it keeps none.
+    /// Exchange and Sieve accounts, excluding those whose server does not offer Sieve.
     pub fn server_rule_accounts(&self) -> Vec<String> {
         self.accounts
             .iter()
-            .filter(|a| a.config.ews.is_some() || (a.config.is_imap() && a.server_rules != ServerRulesState::NotOffered))
+            .filter(|a| {
+                let sieve = a.config.is_imap() || a.config.jmap.is_some();
+                a.config.ews.is_some() || (sieve && a.server_rules != ServerRulesState::NotOffered)
+            })
             .map(|a| a.config.id.clone())
             .collect()
     }
@@ -46,13 +57,57 @@ impl Session {
         self.account(account).map_or(&NONE, |a| &a.server_rules)
     }
 
-    /// Ask an Exchange account's server for its rules.
+    /// The source viewer belongs only to the explicitly selected script on this configuration.
+    pub fn sieve_source(&self, account: &str, id: &str) -> Option<&SieveView> {
+        let view = self.sieve_view.as_ref()?;
+        (view.id == id && self.account(account).is_some_and(|a| a.config == view.config)).then_some(view)
+    }
+
+    /// Read a script that was listed for this account, never a caller-supplied blob.
+    pub fn load_sieve_source(&mut self, account: &str, id: &str) -> CmdResult {
+        let a = self.account(account).filter(|a| a.config.jmap.is_some()).ok_or_else(|| CmdError::Params("a JMAP account is required".into()))?;
+        let listed = matches!(&a.server_rules, ServerRulesState::Loaded { rules, .. }
+            if rules.sieve_scripts.as_ref().is_some_and(|scripts| scripts.iter().any(|script| script.id == id)));
+        if !listed {
+            return Err(CmdError::Params("read the Sieve scripts from the server first".into()));
+        }
+        let config = a.config.clone();
+        self.sieve_requests = self.sieve_requests.saturating_add(1);
+        let request = self.sieve_requests;
+        self.sieve_view = Some(SieveView { config, request, id: id.into(), result: None });
+        self.jobs.push(Job::GetSieveSource { account: account.into(), request, id: id.into() });
+        Ok(serde_json::json!({"pending": true}))
+    }
+
+    /// Close the viewer; a late response must not reopen it.
+    pub fn close_sieve_source(&mut self) {
+        self.sieve_view = None;
+    }
+
+    pub(crate) fn sieve_source_read(&mut self, account: &str, request: u64, id: &str, source: Option<Secret>, error: Option<String>) {
+        if !self.sieve_source(account, id).is_some_and(|view| view.request == request && view.result.is_none()) {
+            return;
+        }
+        if let Some(view) = self.sieve_view.as_mut() {
+            view.result = Some(match (source, error) {
+                (Some(text), None) if text.0.len() <= 1 << 20 => Ok(text),
+                (_, Some(error)) => Err(error),
+                _ => Err("the server gave no Sieve source".into()),
+            });
+        }
+    }
+
+    /// Ask the server for its rules or JMAP script metadata.
     pub fn load_server_rules(&mut self, account: &str) -> CmdResult {
         let a = self.account_mut(account).ok_or_else(|| CmdError::Params(format!("no account `{account}`")))?;
-        if a.config.ews.is_none() && !a.config.is_imap() {
-            return Err(CmdError::Params("only an Exchange or IMAP account keeps rules on its server that MailCraft can show".into()));
+        let offered = a.config.ews.is_some() || a.config.is_imap() || a.config.jmap.is_some();
+        if !offered {
+            return Err(CmdError::Params("this account's server rules are not supported here".into()));
         }
         a.server_rules = ServerRulesState::Loading;
+        if self.sieve_view.as_ref().is_some_and(|view| view.config.id == account) {
+            self.close_sieve_source();
+        }
         self.jobs.push(Job::GetServerRules { account: account.to_string() });
         Ok(serde_json::json!({"pending": true}))
     }
@@ -79,7 +134,7 @@ impl Session {
                 }
                 ServerRulesState::Loaded { rules, error }
             }
-            (None, Some(e)) if e == NO_SERVER_RULES => ServerRulesState::NotOffered,
+            (None, Some(e)) if e == NO_SERVER_RULES || e == NO_JMAP_SERVER_RULES => ServerRulesState::NotOffered,
             (None, error) => ServerRulesState::Failed(error.unwrap_or_else(|| "the server gave no rules".into())),
         };
     }
@@ -87,7 +142,13 @@ impl Session {
     /// The rules as last read, ready to be changed: not while a change is on its way, nor
     /// beside Outlook's own copy of them unless `drop_outlook_list` says it goes.
     fn rules_to_change(&self, account: &str, drop_outlook_list: bool) -> std::result::Result<&ServerRules, CmdError> {
+        // Scripts are not individual rules. The legacy rule editor must never write them.
+        const READ_ONLY: &str = "JMAP Sieve scripts are read-only here";
+        if self.account(account).is_some_and(|a| a.config.jmap.is_some()) {
+            return Err(CmdError::Failed(READ_ONLY.into()));
+        }
         match self.server_rules(account) {
+            ServerRulesState::Loaded { rules, .. } if rules.sieve_scripts.is_some() => Err(CmdError::Failed(READ_ONLY.into())),
             ServerRulesState::Loaded { rules, .. } if rules.outlook_list && !drop_outlook_list => Err(CmdError::Failed(OUTLOOK_LIST.into())),
             ServerRulesState::Loaded { rules, .. } => Ok(rules),
             ServerRulesState::Loading => Err(CmdError::Failed("the rules are being read from the server".into())),

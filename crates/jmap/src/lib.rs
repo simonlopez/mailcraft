@@ -19,6 +19,7 @@
 //! a search of the server found it ([`find_on_server`]): that stays while the mailbox has it.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod discovery;
 pub mod sse;
 pub mod url;
 
@@ -34,14 +35,18 @@ pub use url::{Url, pct};
 
 mod client;
 mod mailboxes;
+pub mod pim;
 mod replace;
 mod search;
+mod service;
+pub mod stalwart;
 mod state;
 mod sync;
-pub use client::Client;
+pub use client::{Client, ServiceSnapshot, SessionCapabilities, SieveEdit, SieveListing, SieveScript, SieveSource};
 pub use mailboxes::{Mailbox, folders, list_folders, name_special};
 pub use replace::set_subject;
 pub use search::*;
+pub use service::{ChangeOutcome, ChangePage, MutationOutcome, ServiceKind, ServiceMutation, ServiceRead};
 pub use state::*;
 pub use sync::{sync_folder, sync_folder_as};
 
@@ -306,20 +311,35 @@ pub async fn apply_remote<H: Http>(c: &Client<H>, st: &State, op: &Op) -> Result
         // JMAP keeps no follow-up days (MailCraft keeps them).
         Op::SetKeyword { .. } | Op::SetFollowUp { .. } | Op::SetReminder { .. } => Ok(()),
         Op::Move { keys, to } => {
-            let to_box = st.mailbox(to)?.to_string();
-            let mut update = Map::new();
+            let to_box = st.mailbox(to)?;
+            let to_role = st.mailbox_roles.get(to_box).copied();
+            let mut update: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
             for (id, from) in ids(keys) {
                 if from == *to {
                     continue;
                 }
-                let mut p = Map::new();
+                // One Email may appear in several selected mailboxes. Keep all its source
+                // removals and any explicit junk transition in the same patch.
+                let p = update.entry(id).or_default();
                 if let Ok(b) = st.mailbox(&from) {
                     p.insert(format!("mailboxIds/{b}"), Value::Null);
+                    let from_role = st.mailbox_roles.get(b).copied();
+                    // RFC 8621 junk keywords are mutually exclusive. Moving into the actual
+                    // Junk mailbox or recovering to Inbox also conveys classification.
+                    // Deleting or archiving junk is not an explicit report that it is good.
+                    let junk = match (from_role, to_role) {
+                        (Some(role), Some(FolderRole::Junk)) if role != FolderRole::Junk => Some(true),
+                        (Some(FolderRole::Junk), Some(FolderRole::Inbox)) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(junk) = junk {
+                        p.insert("keywords/$junk".into(), if junk { Value::Bool(true) } else { Value::Null });
+                        p.insert("keywords/$notjunk".into(), if junk { Value::Null } else { Value::Bool(true) });
+                    }
                 }
                 p.insert(format!("mailboxIds/{to_box}"), Value::Bool(true));
-                update.insert(id, Value::Object(p));
             }
-            c.set_emails(update, Vec::new()).await
+            c.set_emails(update.into_iter().map(|(id, patch)| (id, Value::Object(patch))).collect(), Vec::new()).await
         }
         Op::Expunge { keys } => c.set_emails(Map::new(), ids(keys).into_iter().map(|(id, _)| id).collect()).await,
         // Made with its source and the numbering kept: [`set_subject`].

@@ -9,7 +9,7 @@ use super::*;
 /// What an account trusts: these fingerprints, and these certificates imported from files.
 fn own(host: &str, here: bool, pinned: &[String], imported: &[CertificateDer<'static>], distrusted: &[CertificateDer<'static>]) -> Arc<Own> {
     let files: Vec<String> = imported.iter().map(|c| mailcraft_model::base64::encode(c)).collect();
-    Own::new(check(vec![], distrusted), Trusted { certificates: pinned, authorities: &files }, host, here)
+    Own::new(check(vec![], distrusted), Trusted { certificates: pinned, authorities: &files, tls13: false }, host, here)
 }
 
 fn chain(certs: &[CertificateDer<'static>]) -> Vec<Vec<u8>> {

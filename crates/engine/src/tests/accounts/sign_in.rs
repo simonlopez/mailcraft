@@ -2,7 +2,7 @@
 //! with it, and refused where there's nothing to choose.
 
 use super::*;
-use mailcraft_model::SignInMethod;
+use mailcraft_model::{AccountConfig, SignInMethod};
 
 /// NTLM for the incoming server and no sign-in for the outgoing one, as a company's own Exchange
 /// may want: kept with the account (in its settings file, never "automatic"), a change
@@ -98,4 +98,119 @@ fn a_portable_copy_keeps_a_password_on_this_computer_when_asked() {
     s.run("account.setPassword", &json!({"account": id, "password": "pw", "remember": false})).unwrap();
     assert!(matches!(s.take_jobs().as_slice(), [Job::Start { .. }]));
     assert!(s.remembered.is_empty());
+}
+
+#[test]
+fn public_client_add_requires_current_approval_and_preserves_exact_identity() {
+    let mut s = sample_session("public-client-add");
+    s.oauth_available = vec!["public-client".into()];
+    let email = "alice@example.org";
+    let approval = "PACC OAuth: issuer https://auth.example.org";
+    let dav = mailcraft_model::DavSettings {
+        caldav: "https://mail.example.org/cal/".into(),
+        carddav: "https://mail.example.org/card/".into(),
+        username: None,
+    };
+    let candidate = AccountConfig {
+        email: email.into(),
+        username: email.into(),
+        oauth: Some("public-client".into()),
+        jmap: Some("https://mail.example.org/jmap/session".into()),
+        jmap_tls13: true,
+        public_jmap_pim: Some((true, true)),
+        dav: Some(dav.clone()),
+        pacc_dav_tls13: Some(dav),
+        ..Default::default()
+    };
+    s.discovered.insert(email.into(), Some((Some(candidate), approval.into())));
+    assert!(s.run("account.add", &json!({"email": email, "password": "do-not-send"})).is_err());
+    assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": "old"})).is_err());
+    assert!(s.run("account.addPublic", &json!({"email": email, "username": email, "approval": approval, "mailProtocol": "imap"})).is_err());
+    let mut params = json!({"email": email, "username": email, "approval": approval, "calendars": true, "contacts": false, "mailProtocol": "jmap"});
+    params["jmapCalendars"] = json!(true);
+    assert!(s.run("account.addPublic", &params).is_err());
+    params["jmapCalendars"] = json!(false);
+    params["jmapContacts"] = json!(true);
+    let id = s.run("account.addPublic", &params).unwrap()["account"].as_str().unwrap().to_string();
+    let config = &s.account(&id).unwrap().config;
+    assert_eq!(config.oauth_user.as_deref(), Some(email));
+    assert!(config.jmap_tls13);
+    assert_eq!(config.public_jmap_pim, Some((false, true)));
+    assert_eq!(config.dav.as_ref(), config.pacc_dav_tls13.as_ref());
+    assert!(config.dav.as_ref().unwrap().carddav.is_empty());
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, approval: text, .. } if account.id == id && text == approval)));
+
+    for wrong in [None, Some("wrong@example.org"), Some("Alice@example.org"), Some(" alice@example.org ")] {
+        s.apply(Event::SignedIn { account: id.clone(), user: wrong.map(str::to_string) });
+        assert!(!s.take_jobs().iter().any(|j| matches!(j, Job::Start { .. } | Job::StartPublic { .. })));
+    }
+    s.apply(Event::SignedIn { account: id.clone(), user: Some(email.into()) });
+    assert_eq!(s.account(&id).unwrap().config.oauth_user.as_deref(), Some(email));
+    let jobs = s.take_jobs();
+    assert!(!jobs.iter().any(|j| matches!(j, Job::Start { .. })));
+    assert!(jobs.iter().any(|j| matches!(j, Job::StartPublic { account, rules } if account.id == id && rules == &s.discover_rules())));
+
+    // Reauthorization requires refreshed discovery and explicit approval;
+    // it cannot change the user name or selected services via command params.
+    assert!(s.run("account.signIn", &json!({"account": id})).is_err());
+    assert!(s.run("account.setPassword", &json!({"account": id, "password": "do-not-store"})).is_err());
+    let saved = s.account(&id).unwrap().config.clone();
+    s.run("account.discoverPublicAgain", &json!({"account": id})).unwrap();
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::Discover { email: asked, .. } if asked == email)));
+    assert!(s.run("account.signIn", &json!({"account": id, "approval": approval})).is_err());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(saved.clone())), source: approval.into() });
+    s.run("account.signIn", &json!({"account": id, "approval": approval, "username": "wrong"})).unwrap();
+    assert!(s.take_jobs().iter().any(|j| matches!(j, Job::SignInPublic { account, .. } if account == &saved)));
+}
+
+#[test]
+fn public_client_start_always_uses_current_discovery_rules() {
+    let mut s = sample_session("public-client-start-policy");
+    let account = AccountConfig { id: "public-test".into(), oauth: Some("public-client".into()), ..Default::default() };
+    let rules = s.discover_rules();
+    s.org.lookups.dns = !rules.dns;
+    s.push_job(Job::Start { account: account.clone(), password: None });
+    s.push_job(Job::StartPublic { account: account.clone(), rules });
+    s.push_job(Job::SignInPublic { account: account.clone(), rules: Default::default(), approval: "reviewed".into() });
+    let current = s.discover_rules();
+    let jobs = s.take_jobs();
+    assert_eq!(jobs.len(), 3);
+    for job in &jobs[..2] {
+        assert!(matches!(job, Job::StartPublic { account: a, rules } if a == &account && rules == &current));
+    }
+    assert!(matches!(&jobs[2], Job::SignInPublic { account: a, rules, approval } if a == &account && rules == &current && approval == "reviewed"));
+}
+
+#[test]
+fn redirected_pacc_dav_requires_exact_approval_and_selected_mail_server() {
+    let mut s = Session::blank();
+    let email = "alice@example.org";
+    let mut found = mailcraft_model::AccountConfig::guess(email);
+    found.imap.host = "imap.example.org".into();
+    found.pacc_mail_tls13 = vec![found.imap.clone()];
+    let dav = mailcraft_model::DavSettings {
+        caldav: "https://dav.example.org/cal/".into(),
+        carddav: "https://dav.example.org/card/".into(),
+        username: None,
+    };
+    found.dav = Some(dav.clone());
+    found.pacc_dav_tls13 = Some(dav.clone());
+    found.pacc_dav_redirect_from = Some(found.imap.clone());
+    s.apply(Event::Discovered { email: email.into(), config: Some(Box::new(found.clone())), source: "PACC".into() });
+    let mut args = json!({
+        "email": email, "password": "pw", "imapHost": found.imap.host, "imapPort": found.imap.port,
+        "imapSecurity": found.imap.security.code(), "caldav": dav.caldav, "carddav": dav.carddav
+    });
+    assert!(s.run("account.add", &args).is_err());
+    args["paccDavApproved"] = json!([dav.caldav]);
+    assert!(s.run("account.add", &args).is_err());
+    args["paccDavApproved"] = json!([dav.caldav, dav.carddav]);
+    args["imapHost"] = json!("unapproved.example.org");
+    assert!(s.run("account.add", &args).is_err());
+    args["imapHost"] = json!(found.imap.host);
+    let id = s.run("account.add", &args).unwrap()["account"].as_str().unwrap().to_string();
+    let saved = &s.account(&id).unwrap().config;
+    assert_eq!(saved.pacc_dav_redirect_from, found.pacc_dav_redirect_from);
+    assert_eq!(saved.pacc_dav_tls13, Some(dav));
+    assert!(s.run("account.update", &json!({"account": id, "imapHost": "unapproved.example.org"})).is_err());
 }

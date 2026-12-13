@@ -40,6 +40,13 @@ pub(super) fn view(ui: &mut Ui, s: &Session, t: &Tokens, f: &mut EventForm, acts
         ui.add_space(crate::sizes::GAP_L);
         column::column(ui, s, t, f);
     }
+    if let Some(uid) = &f.uid
+        && f.calendar_was.as_deref().is_some_and(mailcraft_engine::model::pim::is_jmap_collection)
+    {
+        use mailcraft_engine::model::pim::JmapEditField;
+        super::jmap_text::text_edit(ui, s, t, &f.account, uid, JmapEditField::EventTitle, acts);
+        super::jmap_text::text_edit(ui, s, t, &f.account, uid, JmapEditField::EventDescription, acts);
+    }
     if let Some(e) = &f.error {
         ui.add_space(6.0);
         crate::dialogs::field_error(ui, t, e);

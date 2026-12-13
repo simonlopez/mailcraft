@@ -90,11 +90,21 @@ pub(super) async fn job(sh: &Rcs, id: &str, j: Job) {
         Job::ExpandGroups { addresses, .. } => {
             emit(sh, Event::GroupsExpanded { account: id.to_string(), groups: addresses.into_iter().map(|a| (a, None)).collect(), error: None })
         }
-        // Rules on a server are an Exchange mailbox's (issue #139): the browser's accounts are JMAP.
-        Job::GetServerRules { .. } | Job::SetServerRules { .. } => emit(
-            sh,
-            Event::ServerRules { account: id.to_string(), rules: None, error: Some("only an Exchange account keeps rules on its server".into()) },
-        ),
+        Job::GetServerRules { .. } => server_rules(sh, id, false).await,
+        Job::GetSieveSource { request, id: script, .. } => {
+            use mailcraft_engine::model::job::Secret;
+
+            let result = match client(sh, id) {
+                Some(c) => c.primary_sieve_source(&script).await,
+                None => Err(Error::No(OFFLINE.into())),
+            };
+            let (source, error) = match result {
+                Ok(read) => (Some(Secret(read.source)), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            emit(sh, Event::SieveSource { account: id.to_string(), request, id: script, source, error });
+        }
+        Job::SetServerRules { .. } => server_rules(sh, id, true).await,
         // A mailbox's own work time is an Exchange or Microsoft 365 one's: the browser's accounts
         // are JMAP (the engine doesn't ask them).
         Job::WorkTime { request, .. } => emit(
@@ -161,6 +171,8 @@ pub(super) async fn job(sh: &Rcs, id: &str, j: Job) {
             Event::Identity { account: id.to_string(), chain: Vec::new(), older: Vec::new(), for_reading: false, error: Some(BROWSER_SMIME.into()) },
         ),
         Job::Start { .. }
+        | Job::StartPublic { .. }
+        | Job::SignInPublic { .. }
         | Job::SmtpPassword { .. }
         | Job::DavPassword { .. }
         | Job::Remember { .. }
@@ -275,6 +287,21 @@ async fn save_draft(sh: &Rcs, id: &str, raw: Vec<u8>, folder: String, replaces: 
             failed(sh, id, e)
         }
     }
+}
+
+/// JMAP scripts are distinct from the legacy rule editor, which cannot change them.
+async fn server_rules(sh: &Rcs, id: &str, write: bool) {
+    use mailcraft_engine::model::organize::NO_JMAP_SERVER_RULES;
+
+    let Some(c) = client(sh, id) else {
+        return emit(sh, Event::ServerRules { account: id.to_string(), rules: None, error: Some(OFFLINE.into()) });
+    };
+    let (rules, error) = match c.primary_sieve_rules().await {
+        Ok(Some(rules)) => (Some(rules), write.then(|| "JMAP Sieve scripts are read-only here".into())),
+        Ok(None) => (None, Some(NO_JMAP_SERVER_RULES.into())),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    emit(sh, Event::ServerRules { account: id.to_string(), rules, error });
 }
 
 /// The automatic replies read, after `change` is made to them if given.

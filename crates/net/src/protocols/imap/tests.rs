@@ -75,6 +75,63 @@ fn a_literal_login_needs_its_continuation() {
 }
 
 #[test]
+fn oauthbearer_imap_negotiation_and_error_acknowledgement() {
+    for (caps, challenge, prefix) in [
+        ("AUTH=OAUTHBEARER SASL-IR", "", "M1 AUTHENTICATE OAUTHBEARER dG9rZW4=\r\n"),
+        ("AUTH=OAUTHBEARER", "+ \r\n", "M1 AUTHENTICATE OAUTHBEARER\r\ndG9rZW4=\r\n"),
+    ] {
+        for (verdict, suffix, ok) in [
+            ("M1 OK [CAPABILITY IMAP4rev1] done\r\n", "", true),
+            ("+ eyJzdGF0dXMiOiI0MDEifQ==\r\nM1 NO token-secret\r\n", "AQ==\r\n", false),
+            ("M1 NO token-secret\r\n", "", false),
+        ] {
+            let input = format!("* OK [CAPABILITY IMAP4rev1 {caps}] ready\r\n{challenge}{verdict}");
+            let mut c = Client::from_stream(Script::new(input.as_bytes())).unwrap();
+            let result = c.login_oauthbearer("dG9rZW4=");
+            assert_eq!(result.is_ok(), ok);
+            if let Err(e) = result {
+                assert!(!e.to_string().contains("token-secret"));
+            }
+            assert_eq!(c.conn.into_inner().written, format!("{prefix}{suffix}").as_bytes());
+        }
+    }
+    let mut c = Client::from_stream(Script::new(b"* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2] ready\r\n")).unwrap();
+    assert!(c.login_oauthbearer("dG9rZW4=").is_err());
+    assert!(c.conn.into_inner().written.is_empty());
+}
+
+#[test]
+fn pacc_imap_capability_probe_does_not_send_credentials() {
+    use mailcraft_model::SignInMethod;
+    for (caps, available) in [("AUTH=PLAIN LOGINDISABLED", true), ("AUTH=OAUTHBEARER LOGINDISABLED", false)] {
+        let input = format!("* OK ready\r\n* CAPABILITY IMAP4rev1 {caps}\r\nM1 OK done\r\n");
+        let mut c = Client::from_stream(Script::new(input.as_bytes())).unwrap();
+        assert_eq!(c.pacc_password_available(SignInMethod::Automatic).unwrap(), available);
+        assert_eq!(c.conn.into_inner().written, b"M1 CAPABILITY\r\n");
+    }
+}
+
+#[test]
+fn pacc_plain_negotiates_without_sasl_ir() {
+    use mailcraft_model::SignInMethod;
+    let input = b"* OK ready\r\n* CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED\r\nM1 OK done\r\n\
++ \r\nM2 OK [CAPABILITY IMAP4rev1] signed in\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    c.login_pacc("u", "p", SignInMethod::Automatic).unwrap();
+    assert_eq!(c.conn.into_inner().written, b"M1 CAPABILITY\r\nM2 AUTHENTICATE PLAIN\r\nAHUAcA==\r\n");
+
+    let input = b"* OK [CAPABILITY IMAP4rev1 AUTH=OAUTHBEARER LOGINDISABLED] ready\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    assert!(matches!(c.login_pacc("u", "p", SignInMethod::Automatic), Err(NetError::Auth(_))));
+    assert!(c.conn.into_inner().written.is_empty());
+
+    let input = b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN LOGINDISABLED] ready\r\nM1 NO refused\r\n";
+    let mut c = Client::from_stream(Script::new(input)).unwrap();
+    assert!(c.login_pacc("u", "p", SignInMethod::Automatic).is_err());
+    assert_eq!(c.conn.into_inner().written, b"M1 AUTHENTICATE PLAIN\r\n");
+}
+
+#[test]
 fn login_quoted_then_fetch() {
     let server = b"* OK hi\r\n\
 M1 OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] logged in\r\n\

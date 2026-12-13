@@ -3,6 +3,7 @@
 use super::*;
 
 mod checking;
+mod pacc_dav;
 
 pub(super) fn commands() -> Vec<CommandSpec> {
     let mut all = checking::commands();
@@ -24,6 +25,12 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("account.add", "Add account", "File › Accounts", add_account)
             .params(r#"{"email": string, "password"?: string, "oauth"?: "google"|"microsoft", "deferSignIn"?: bool, "local"?: bool, "name"?: string, "username"?: string, "imapHost"?: string, "imapPort"?: number, "imapSecurity"?: "tls"|"starttls"|"none", "smtpHost"?: string, "smtpPort"?: number, "smtpSecurity"?: …, "smtpUsername"?: string and "smtpPassword"?: string (the outgoing server's own sign-in, when it isn't the incoming server's), "signIn"?: "automatic"|"password"|"ntlm" (how the incoming server is signed in to), "smtpSignIn"?: "automatic"|"password"|"ntlm"|"none" (the outgoing server's; "none": it takes mail without a sign-in), "jmap"?: string (a JMAP session URL, instead of IMAP and SMTP), "pop"?: true (POP3 instead of IMAP: popHost, popPort, popSecurity, "popDelete"?: bool to remove mail from the server once downloaded, else a copy stays: "popKeepDays"?: number (removed that many days after downloading; 14 when not given, 0 for never), "popDeleteWithTrash"?: bool (removed once deleted here for good)), "pst"?: string (an existing Outlook data file whose mail comes in first), "ews"?: string|true (on-premises Exchange: its EWS address or server name, or true to find it with Autodiscover; username DOMAIN\\user or an address), "graph"?: true|string (Exchange Online through Microsoft Graph; signs in with Microsoft), "dav"?: string (calendars and contacts only, with no mail server: its CalDAV and CardDAV server's address; signs in as username, or the address, with password), "caldav"?: string and "carddav"?: string (a mail account's calendar and contacts servers, as its provider's settings name them; else found from the address), "userAgent"?: string (with ews: the User-Agent its requests name instead of MailCraft's, for a server that lets in only clients it knows), "onlineOnly"?: bool (keep none of its mail on this computer; not for POP), "rootFolder"?: string (IMAP: the folder the server keeps the others in, such as INBOX), "trustedCertificates"?: [string] (fingerprints of servers' own certificates the user trusted as the settings were checked)}"#)
             .asks(),
+        CommandSpec::new("account.addPublic", "Authorize discovered OAuth account", "File › Accounts", add_public_account)
+            .params(
+                r#"{"email": string, "approval": string, "username": string, "mailProtocol"?: "jmap"|"imap"|"pop"|"none",
+                    "calendars"?: bool, "contacts"?: bool, "jmapCalendars"?: bool, "jmapContacts"?: bool}"#,
+            )
+            .asks(),
         CommandSpec::new("account.exportPst", "Export to Outlook data file", "File › Open & Export", |s, v| {
             let path = p::req_str(v, "path")?.to_string();
             let account = account_param(s, v)?;
@@ -42,7 +49,7 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             }
             match s.discovered.get(&email) {
                 Some(Some((Some(c), source))) => {
-                    Ok(json!({"found": true, "source": source, "imap": c.imap, "smtp": c.smtp, "pop": c.pop, "username": c.username}))
+                    Ok(json!({"found": true, "source": source, "imap": c.imap, "smtp": c.smtp, "pop": c.pop, "username": c.username, "jmap": c.jmap}))
                 }
                 Some(Some((None, _))) => Ok(json!({"found": false})),
                 Some(None) => Ok(json!({"pending": true})),
@@ -74,9 +81,41 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         })
         .params(r#"{"account": string}"#)
         .asks(),
+        CommandSpec::new("account.discoverPublicAgain", "Refresh OAuth account discovery", "File › Accounts", |s, v| {
+            let config = s.config_of(p::req_str(v, "account")?)?;
+            if config.oauth.as_deref() != Some("public-client") || s.jmap_only {
+                return Err(CmdError::Params("this is not a native public-client OAuth account".into()));
+            }
+            let email = config.email.trim().to_ascii_lowercase();
+            let rules = s.discover_rules();
+            s.discovered.insert(email.clone(), None);
+            s.push_job(mailcraft_model::Job::Discover { email, rules });
+            Ok(json!({"pending": true}))
+        })
+        .params(r#"{"account": string}"#),
         CommandSpec::new("account.signIn", "Sign in with the browser", "File › Accounts", |s, v| {
             let id = p::req_str(v, "account")?;
             let config = s.config_of(id)?;
+            if config.oauth.as_deref() == Some("public-client") {
+                if s.jmap_only || !s.oauth_available.iter().any(|p| p == "public-client") || config.oauth_user.is_none() {
+                    return Err(CmdError::Params("native OAuth requires a desktop account with an approved user name".into()));
+                }
+                let approval = p::req_str(v, "approval")?;
+                let email = config.email.trim().to_ascii_lowercase();
+                let valid = matches!(
+                    s.discovered.get(&email),
+                    Some(Some((Some(candidate), source))) if candidate.oauth.as_deref() == Some("public-client")
+                        && source == approval && source.starts_with("PACC OAuth: ")
+                );
+                if !valid {
+                    return Err(CmdError::Params("refresh discovery and approve the OAuth authorization server again".into()));
+                }
+                // Keep the existing identity and service selection. The network
+                // worker must revalidate them before registration or exchange.
+                let rules = s.discover_rules();
+                s.push_job(mailcraft_model::Job::SignInPublic { account: config, rules, approval: approval.into() });
+                return Ok(json!({"signingIn": id}));
+            }
             if config.oauth.is_none() {
                 // A Microsoft account signing in with a password (refused there) switches over.
                 if mailcraft_model::microsoft_password_account(&config) {
@@ -255,6 +294,7 @@ pub(super) fn server(v: &Value, prefix: &str, guess: &ServerConfig) -> Result<Se
 }
 
 pub(super) fn add_account(s: &mut Session, v: &Value) -> CmdResult {
+    refuse_public_password_path(s, v)?;
     // The organisation's servers for the address, where none are named (issue #245).
     let with_org = s.with_org_servers(v);
     let v = &with_org;
@@ -272,6 +312,72 @@ pub(super) fn add_account(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"account": id}))
 }
 
+/// Do not let a discovered public-client candidate enter the legacy password
+/// check/add or provider OAuth path, including a direct command invocation.
+fn refuse_public_password_path(s: &Session, v: &Value) -> Result<(), CmdError> {
+    let candidate = p::str(v, "email").and_then(|email| s.discovered.get(&email.trim().to_ascii_lowercase()));
+    if p::str(v, "oauth") == Some("public-client") || matches!(candidate, Some(Some((Some(c), _))) if c.oauth.as_deref() == Some("public-client")) {
+        return Err(CmdError::Params("use the explicit public-client OAuth approval command for this account".into()));
+    }
+    Ok(())
+}
+
+fn add_public_account(s: &mut Session, v: &Value) -> CmdResult {
+    if s.jmap_only || !s.oauth_available.iter().any(|p| p == "public-client") {
+        return Err(CmdError::Params("public-client OAuth requires the desktop app".into()));
+    }
+    let email = p::req_str(v, "email")?.trim().to_ascii_lowercase();
+    let approval = p::req_str(v, "approval")?;
+    let username = p::req_str(v, "username")?.trim();
+    if username.is_empty() || username.len() >= 320 || !username.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CmdError::Params("enter the exact OAuth sign-in user name".into()));
+    }
+    let Some(Some((Some(candidate), source))) = s.discovered.get(&email) else {
+        return Err(CmdError::Params("discover and review the public-client OAuth services first".into()));
+    };
+    if candidate.oauth.as_deref() != Some("public-client") || source != approval || !source.starts_with("PACC OAuth: ") {
+        return Err(CmdError::Params("the OAuth discovery approval changed; review the candidate again".into()));
+    }
+    let choices = candidate.public_mail_choices();
+    let choice = p::str(v, "mailProtocol").or_else(|| choices.first().copied()).unwrap_or_default();
+    let mut config = candidate.select_public_mail(choice).ok_or_else(|| CmdError::Params("choose an advertised OAuth mail protocol".into()))?;
+    config.name = p::str(v, "name").unwrap_or(&candidate.name).trim().to_string();
+    config.username = username.into();
+    config.oauth_user = Some(username.into());
+    config.online_only = p::bool(v, "onlineOnly").unwrap_or(false) && config.can_be_online_only();
+    // Optional services must be individually selected; no new endpoint is
+    // taken from the command parameters or inferred from the mail server.
+    if let Some(dav) = &mut config.dav {
+        if p::bool(v, "calendars") != Some(true) {
+            dav.caldav.clear();
+        }
+        if p::bool(v, "contacts") != Some(true) {
+            dav.carddav.clear();
+        }
+        if dav.caldav.is_empty() && dav.carddav.is_empty() {
+            config.dav = None;
+        }
+    }
+    config.pacc_dav_tls13.clone_from(&config.dav);
+    let offered = config.public_jmap_pim.unwrap_or_default();
+    let selected = (p::bool(v, "jmapCalendars") == Some(true), p::bool(v, "jmapContacts") == Some(true));
+    if (selected.0 && !offered.0) || (selected.1 && !offered.1) {
+        return Err(CmdError::Params("the selected JMAP collaboration scope was not advertised".into()));
+    }
+    if selected != (false, false) && config.jmap.is_none() {
+        return Err(CmdError::Params("JMAP collaboration requires the approved JMAP session".into()));
+    }
+    if config.dav.as_ref().is_some_and(|dav| (selected.0 && !dav.caldav.is_empty()) || (selected.1 && !dav.carddav.is_empty())) {
+        return Err(CmdError::Params("choose either JMAP or DAV for each collaboration service".into()));
+    }
+    config.public_jmap_pim = (selected != (false, false)).then_some(selected);
+    if !config.has_server() {
+        return Err(CmdError::Params("choose at least one discovered OAuth service".into()));
+    }
+    let id = s.add_public_account(config, approval.to_string())?;
+    Ok(json!({"account": id}))
+}
+
 /// The account `account.add` makes from its params (the organisation's servers already in), and
 /// what goes with it: what `account.check` checks before it's added.
 pub(super) struct NewAccount {
@@ -284,6 +390,7 @@ pub(super) struct NewAccount {
 }
 
 pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError> {
+    refuse_public_password_path(s, v)?;
     let email = p::req_str(v, "email")?;
     let guess = AccountConfig::guess(email);
     let local = p::bool(v, "local").unwrap_or(false);
@@ -316,6 +423,16 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         None
     };
     let plain = local || jmap.is_some() || graph.is_some() || ews.is_some();
+    if !plain && matches!(s.discovered.get(&email.trim().to_ascii_lowercase()), Some(Some((Some(_), source))) if source.starts_with("PACC (partial)"))
+    {
+        // A partial discovery cannot be completed by the usual implicit guesses in
+        // account.check/add. Require the caller to choose both endpoints explicitly.
+        let (host, port) = if pop.is_some() { ("popHost", "popPort") } else { ("imapHost", "imapPort") };
+        let named = |host, port| p::str(v, host).is_some_and(|h| !h.trim().is_empty()) && p::u64(v, port).is_some_and(|p| (1..=65535).contains(&p));
+        if !named(host, port) || !named("smtpHost", "smtpPort") {
+            return Err(CmdError::Params("partial PACC discovery: choose both incoming and outgoing server names and ports".into()));
+        }
+    }
     let user_agent = if ews.is_some() { user_agent_param(v)?.flatten() } else { None };
     let root_folder = if plain || pop.is_some() { None } else { root_folder_param(v)?.flatten() };
     let password = p::str(v, "password").map(str::to_string);
@@ -323,6 +440,15 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     let oauth = p::str(v, "oauth")
         .map(str::to_string)
         .or_else(|| (graph.is_some() && password.as_deref().is_none_or(str::is_empty)).then(|| "microsoft".to_string()));
+    // Only the discovery result for this address and the selected Session URL can
+    // supply automatic DAV alternatives. Manual URLs and the browser remain separate.
+    let discovered = match s.discovered.get(&email.trim().to_ascii_lowercase()) {
+        Some(Some((Some(config), _))) if !s.jmap_only => Some(config),
+        _ => None,
+    };
+    let discovered_jmap = discovered.filter(|c| jmap.is_some() && c.jmap == jmap);
+    let jmap_tls13 = discovered_jmap.is_some_and(|c| c.jmap_tls13);
+    let jmap_dav_fallback = discovered_jmap.and_then(|c| c.jmap_dav_fallback.clone());
     let config = AccountConfig {
         id: String::new(),
         name: p::str(v, "name").map(str::to_string).unwrap_or(guess.name.clone()),
@@ -330,6 +456,7 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         username: p::str(v, "username").map(str::to_string).unwrap_or(guess.username.clone()),
         imap: if plain || pop.is_some() { ServerConfig::default() } else { server(v, "imap", &guess.imap)? },
         smtp: if plain { ServerConfig::default() } else { server(v, "smtp", &guess.smtp)? },
+        pacc_mail_tls13: if plain { Vec::new() } else { discovered.map_or_else(Vec::new, |c| c.pacc_mail_tls13.clone()) },
         smtp_username: None,
         sign_in: mailcraft_model::SignInMethod::default(),
         smtp_sign_in: mailcraft_model::SignInMethod::default(),
@@ -342,6 +469,8 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
         color: 0,
         oauth,
         jmap,
+        jmap_tls13,
+        public_jmap_pim: None,
         graph,
         ews,
         pop,
@@ -367,6 +496,9 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
             let carddav = crate::session::dav_address(p::str(v, "carddav").unwrap_or_default())?;
             (!caldav.is_empty() || !carddav.is_empty()).then_some(mailcraft_model::DavSettings { caldav, carddav, username: None })
         },
+        jmap_dav_fallback,
+        pacc_dav_tls13: if plain { None } else { discovered.and_then(|c| c.pacc_dav_tls13.clone()) },
+        pacc_dav_redirect_from: None,
         user_agent,
         root_folder,
         trusted_certificates: Vec::new(),
@@ -391,6 +523,11 @@ pub(super) fn new_account(s: &Session, v: &Value) -> Result<NewAccount, CmdError
     }
     // The outgoing server's own sign-in (IMAP or POP with SMTP).
     let mut config = config;
+    config.retain_pacc_mail_tls13();
+    if config.pacc_dav_tls13 != config.dav {
+        config.pacc_dav_tls13 = None;
+    }
+    pacc_dav::approve_redirect(v, discovered, &mut config)?;
     sign_in_methods(v, &mut config)?;
     let smtp_password = smtp_sign_in(v, &mut config, true)?;
     // `pst`: an existing data file whose mail comes into the account first. Checked before the
@@ -492,6 +629,9 @@ pub(super) fn set_password(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`password` is empty".into()));
     }
     let config = s.config_of(id)?;
+    if config.oauth.as_deref() == Some("public-client") {
+        return Err(CmdError::Params("public-client OAuth accounts must sign in through the browser".into()));
+    }
     let before = s.jobs.len();
     let done = s.update_account(config.clone(), Some(pw.to_string()))?;
     // A portable copy keeps passwords in memory unless asked to keep one on this computer
@@ -554,10 +694,15 @@ pub(super) fn updated_account(s: &Session, v: &Value) -> Result<(AccountConfig, 
         }
         c.email = e.to_string();
     }
+    let previous_jmap = c.jmap.clone();
     match v.get("jmap") {
         Some(Value::String(u)) if !u.trim().is_empty() => c.jmap = Some(u.trim().to_string()),
         Some(Value::String(_) | Value::Null) => c.jmap = None,
         _ => {}
+    }
+    if c.jmap != previous_jmap {
+        c.jmap_dav_fallback = None;
+        c.jmap_tls13 = false;
     }
     if let Some(u) = p::str(v, "ews").map(str::trim).filter(|u| !u.is_empty())
         && c.ews.is_some()
@@ -594,6 +739,7 @@ pub(super) fn updated_account(s: &Session, v: &Value) -> Result<(AccountConfig, 
     if let Some(on) = p::bool(v, "onlineOnly") {
         c.online_only = on;
     }
+    c.retain_pacc_mail_tls13();
     sign_in_methods(v, &mut c)?;
     let smtp_password = smtp_sign_in(v, &mut c, false)?;
     // A server's own certificate trusted as the changed settings were checked: added to those

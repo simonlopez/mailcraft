@@ -2,7 +2,7 @@
 //! rules (issue #139), and on an IMAP server MailCraft's rules written as Sieve through
 //! ManageSieve (issue #243); their folders told by their paths here.
 
-use mailcraft_model::organize::{NO_SERVER_RULES, ServerRuleOp, ServerRules};
+use mailcraft_model::organize::{NO_JMAP_SERVER_RULES, NO_SERVER_RULES, ServerRuleOp, ServerRules};
 
 use super::*;
 
@@ -20,6 +20,21 @@ fn role_of(distinguished: &str) -> Option<FolderRole> {
 }
 
 impl Worker {
+    /// Explicit source inspection only. Neither download nor error is written to the cache.
+    pub(crate) fn sieve_source(&mut self, request: u64, id: String) {
+        use mailcraft_model::job::Secret;
+
+        let result = self.connected_for_job().map_err(NetError::No).and_then(|()| match &self.conn {
+            Some(Conn::Jmap(c)) => c.primary_sieve_source(&id),
+            _ => Err(NetError::No(NO_JMAP_SERVER_RULES.into())),
+        });
+        let (source, error) = match result {
+            Ok(read) => (Some(Secret(read.source)), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        self.sink.emit(Event::SieveSource { account: self.id(), request, id, source, error });
+    }
+
     /// Read the rules, or change them (`set`: the changes, and whether Outlook's own copy of the
     /// rules goes) and read them again; said in [`Event::ServerRules`], with why a change failed
     /// beside the rules as the server still has them.
@@ -28,6 +43,7 @@ impl Worker {
         let r = self.connected_for_job().map_err(NetError::No).and_then(|()| self.rules_on_server(set.as_ref(), keywords));
         let event = match r {
             Ok(rules) => Event::ServerRules { account: self.id(), rules: Some(rules), error: None },
+            Err(NetError::No(e)) if e == NO_JMAP_SERVER_RULES => Event::ServerRules { account: self.id(), rules: None, error: Some(e) },
             Err(e) if set.is_some() => {
                 log::info!("{}: changing the rules on the server: {e}", self.acc.id);
                 let back = self.rules_on_server(None, keywords).ok();
@@ -44,6 +60,12 @@ impl Worker {
     fn rules_on_server(&mut self, set: Option<&(Vec<ServerRuleOp>, bool)>, keywords: &[(String, String)]) -> Result<ServerRules> {
         if self.acc.is_imap() {
             return self.sieve_rules(set.map(|(ops, _)| ops.as_slice()), keywords);
+        }
+        if let Some(Conn::Jmap(c)) = &self.conn {
+            if set.is_some() {
+                return Err(NetError::No("JMAP Sieve scripts are read-only here".into()));
+            }
+            return c.primary_sieve_rules()?.ok_or_else(|| NetError::No(NO_JMAP_SERVER_RULES.into()));
         }
         let (rules, missed) = self.exchange_rules(set)?;
         // A folder a rule names that the last listing didn't have: the account's folders not

@@ -401,3 +401,39 @@ fn each_accounts_copy_opens_and_changes_alone() {
     assert_eq!(notes(&a, "sample"), "Mine");
     assert_ne!(notes(&a, &desk), "Mine");
 }
+
+/// An unresolved JMAP edit is visible in the read view even after cached
+/// permissions are revoked. The ordinary full event form stays read-only.
+#[test]
+fn jmap_event_read_view_shows_pending_and_conflicting_edits() {
+    use mailcraft_engine::model::pim::{JmapEdit, JmapEditField, JmapEditStatus, JmapRawService};
+    let (mut a, _) = zoes_meeting("jmap-edit-status");
+    let Some(Dialog::Event(f)) = &mut a.ui.dialog else { panic!("event window") };
+    f.read_only = true;
+    f.calendar_was = Some("jmap:P/calendar/C".into());
+    let account = f.account.clone();
+    let raw = JmapRawService {
+        endpoint: "https://mail.example.org/jmap".into(),
+        login: "me".into(),
+        principal: "me".into(),
+        account: "P".into(),
+        state: "s0".into(),
+        objects: std::collections::BTreeMap::from([("e".into(), json!({"id":"e","uid":UID,"title":"Before"}))]),
+        writable_ids: Default::default(),
+    };
+    let edit = JmapEdit::from_raw(&raw, "e", JmapEditField::EventTitle, "Changed remotely".into()).unwrap();
+    let p = a.session.pim_mut(&account);
+    p.jmap_raw.calendars = Some(raw);
+    p.jmap_edits.push(edit);
+    let dialog = a.ui.dialog.clone();
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let pending = in_its_window(&mut a, egui::vec2(900.0, 900.0));
+    find(&pending, "JMAP edit pending");
+    find(&pending, "Changed remotely");
+    assert!(!pending.iter().any(|n| n.name() == Some("Discard")));
+    a.session.pim_mut(&account).jmap_edits[0].status = JmapEditStatus::Conflict;
+    a.ui.dialog = dialog;
+    let conflict = in_its_window(&mut a, egui::vec2(900.0, 900.0));
+    find(&conflict, "JMAP edit conflicts with the server");
+    find(&conflict, "Discard");
+}

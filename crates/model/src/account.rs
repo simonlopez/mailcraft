@@ -127,6 +127,10 @@ pub struct AccountConfig {
     pub username: String,
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
+    /// Exact implicit-TLS mail endpoints obtained from a digest-checked PACC document.
+    /// Require TLS 1.3 and normal certificate validation only at these endpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pacc_mail_tls13: Vec<ServerConfig>,
     /// The outgoing server's own user name, when it doesn't share the incoming server's sign-in
     /// (its password is kept apart in the keychain); otherwise SMTP signs in as IMAP or POP does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +169,14 @@ pub struct AccountConfig {
     /// SMTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jmap: Option<String>,
+    /// Require TLS 1.3 for a Session discovered through PACC, including subsequent
+    /// API, upload, download and push requests. Old/manual accounts keep their policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jmap_tls13: bool,
+    /// Explicit native public-client JMAP calendar/contact scope selection.
+    /// Absent on old accounts: no collaboration scope is implied by mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_jmap_pim: Option<(bool, bool)>,
     /// Syncs and sends through Microsoft Graph (Exchange Online) at this API address instead of
     /// IMAP and SMTP; signs in with the account's OAuth token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +240,18 @@ pub struct AccountConfig {
     /// address on its own, or one that wants a password of its own (an app password).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav: Option<DavSettings>,
+    /// Digest-checked DAV candidates for a discovered JMAP Session, used only when
+    /// that authenticated Session does not grant the service. Separate from manual DAV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jmap_dav_fallback: Option<DavSettings>,
+    /// Exact automatically configured DAV addresses from a verified PACC document.
+    /// Keep the TLS 1.3 and origin policy only while these addresses remain selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacc_dav_tls13: Option<DavSettings>,
+    /// For an explicitly approved password DAV redirect, the exact incoming
+    /// PACC mail endpoint whose credentials the new DAV origin may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacc_dav_redirect_from: Option<ServerConfig>,
     /// The User-Agent its Exchange (EWS) requests name instead of MailCraft's (issue #9), for a
     /// server that lets in only the clients it knows. Checked by [`user_agent`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +285,72 @@ impl AccountConfig {
         if self.username.is_empty() { &self.email } else { &self.username }
     }
 
+    /// Available mail choices of a verified public-client discovery candidate.
+    /// The candidate may carry alternatives that must not coexist in a saved account.
+    pub fn public_mail_choices(&self) -> Vec<&'static str> {
+        if self.oauth.as_deref() != Some("public-client") {
+            return Vec::new();
+        }
+        let mut choices = Vec::new();
+        if self.jmap_tls13 && self.jmap.as_ref().is_some_and(|url| !url.is_empty()) {
+            choices.push("jmap");
+        }
+        let approved = |server: &ServerConfig, port| {
+            !server.host.is_empty() && server.port == port && server.security == Security::Tls && self.pacc_mail_tls13.contains(server)
+        };
+        if approved(&self.smtp, 465) {
+            if approved(&self.imap, 993) {
+                choices.push("imap");
+            }
+            if self.pop.as_ref().is_some_and(|pop| approved(pop, 995)) {
+                choices.push("pop");
+            }
+        }
+        if self.dav.as_ref().is_some_and(|dav| !dav.caldav.is_empty() || !dav.carddav.is_empty()) {
+            choices.push("none");
+        }
+        choices
+    }
+
+    /// Retain only the exact chosen mail endpoints from discovery. No default
+    /// host is guessed, and a non-JMAP choice cannot inherit JMAP scopes.
+    pub fn select_public_mail(&self, choice: &str) -> Option<Self> {
+        if !self.public_mail_choices().contains(&choice) {
+            return None;
+        }
+        let mut config = self.clone();
+        if choice != "jmap" {
+            config.jmap = None;
+            config.jmap_tls13 = false;
+            config.public_jmap_pim = None;
+            config.jmap_dav_fallback = None;
+        }
+        if choice != "imap" {
+            config.imap = ServerConfig::default();
+        }
+        if choice != "pop" {
+            config.pop = None;
+        }
+        if matches!(choice, "jmap" | "none") {
+            config.smtp = ServerConfig::default();
+            config.pacc_mail_tls13.clear();
+        } else {
+            config.retain_pacc_mail_tls13();
+        }
+        if !config.can_be_online_only() {
+            config.online_only = false;
+        }
+        Some(config)
+    }
+
+    /// Drop PACC transport metadata for endpoints no longer selected by the account.
+    /// A manually edited endpoint must not inherit another endpoint's security policy.
+    pub fn retain_pacc_mail_tls13(&mut self) {
+        let incoming = self.pop.as_ref().unwrap_or(&self.imap);
+        let smtp = &self.smtp;
+        self.pacc_mail_tls13.retain(|server| server.security == Security::Tls && (server == incoming || server == smtp));
+    }
+
     /// Whether `other` connects and signs in as this does: the same servers, sign-in names
     /// (the address is one, when there's no user name), mailboxes and how often it looks. Every
     /// field is named in [`Self::connection`], so one added to the account is decided on there
@@ -292,11 +382,14 @@ impl AccountConfig {
             username,
             imap,
             smtp,
+            pacc_mail_tls13,
             smtp_username,
             sign_in,
             smtp_sign_in,
             oauth,
             jmap,
+            jmap_tls13,
+            public_jmap_pim,
             graph,
             ews,
             pop,
@@ -309,15 +402,18 @@ impl AccountConfig {
             check_every,
             check_by_hand,
             dav,
+            jmap_dav_fallback,
+            pacc_dav_tls13,
+            pacc_dav_redirect_from,
             user_agent,
             trusted_certificates,
             trusted_authorities,
         } = self;
         (
-            (email, username, imap, smtp, pop),
-            (jmap, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
+            (email, username, imap, smtp, pop, pacc_mail_tls13),
+            (jmap, jmap_tls13, public_jmap_pim, graph, ews, smtp_username, oauth, oauth_user, (sign_in, smtp_sign_in)),
             (pop_delete, pop_keep_days, pop_delete_with_trash, shared_mailboxes, online_only, (check_every, check_by_hand)),
-            (dav, user_agent, trusted_certificates, trusted_authorities),
+            (dav, jmap_dav_fallback, pacc_dav_tls13, pacc_dav_redirect_from, user_agent, trusted_certificates, trusted_authorities),
         )
     }
 }

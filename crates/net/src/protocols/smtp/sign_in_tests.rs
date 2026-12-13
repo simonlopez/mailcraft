@@ -81,6 +81,19 @@ fn send_ok(port: u16, method: SignInMethod, lines: &Arc<Mutex<Vec<String>>>) {
     }
 }
 
+#[test]
+fn pacc_submission_cannot_silently_become_an_unauthenticated_relay() {
+    for (mechanisms, ok) in [("", false), ("OAUTHBEARER", false), ("PLAIN LOGIN", true), ("NTLM", true)] {
+        let reply = Reply { code: 250, lines: vec!["hello".into(), format!("AUTH {mechanisms}")] };
+        let offers = Offers::of(&reply);
+        let sign_in = SignIn { user: "u", password: "p", oauth: false, method: SignInMethod::Automatic };
+        assert_eq!(pacc_compatible(&offers, SignInMethod::Automatic, false), ok);
+        assert_eq!(pacc_sign_in(&offers, &sign_in).is_ok(), ok);
+        let unsigned = SignIn { method: SignInMethod::None, ..sign_in };
+        assert!(pacc_sign_in(&offers, &unsigned).is_err());
+    }
+}
+
 /// A server that takes NTLM alone (an Exchange server whose plain passwords are turned off) is
 /// signed in to with it, left to MailCraft or chosen: the answer proves the password, which
 /// never crosses. It was refused ("No compatible authentication mechanism was found").
@@ -174,4 +187,55 @@ fn a_server_that_says_hello_once_is_signed_in_to() {
     let lines = sent(&lines);
     assert_eq!(lines.iter().filter(|l| l.starts_with("EHLO")).count(), 1, "{lines:?}");
     assert!(lines.iter().any(|l| l == "AUTH NTLM") && lines.iter().any(|l| l.starts_with("MAIL FROM")), "{lines:?}");
+}
+
+#[test]
+fn oauthbearer_smtp_negotiation_and_error_acknowledgement() {
+    use std::io::{Cursor, Read};
+
+    struct Talk {
+        input: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+    impl Read for Talk {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(b)
+        }
+    }
+    impl Write for Talk {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Timeouts for Talk {
+        fn set_read_timeout(&mut self, _: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for (mechanisms, verdict, expected, ok) in [
+        ("OAUTHBEARER", "235 signed in\r\n", "AUTH OAUTHBEARER dG9rZW4=\r\n", true),
+        ("OAUTHBEARER", "334 e30=\r\n535 token-secret\r\n", "AUTH OAUTHBEARER dG9rZW4=\r\nAQ==\r\n", false),
+        ("OAUTHBEARER", "535 token-secret\r\n", "AUTH OAUTHBEARER dG9rZW4=\r\n", false),
+        ("XOAUTH2 PLAIN", "", "", false),
+    ] {
+        let offers = Offers::of(&Reply { code: 250, lines: vec!["hello".into(), format!("AUTH {mechanisms}")] });
+        let mut conn = Conn::new(Talk { input: Cursor::new(verdict.as_bytes().to_vec()), written: Vec::new() });
+        let result = oauthbearer(&mut conn, &offers, "dG9rZW4=");
+        assert_eq!(result.is_ok(), ok);
+        if let Err(e) = result {
+            assert!(!e.to_string().contains("token-secret"));
+        }
+        assert_eq!(conn.into_stream().unwrap().written, expected.as_bytes());
+    }
+    let offers = Offers::of(&Reply { code: 250, lines: vec!["hello".into(), "AUTH OAUTHBEARER".into()] });
+    let ir = "a".repeat(512);
+    let mut conn = Conn::new(Talk { input: Cursor::new(b"334 \r\n235 signed in\r\n".to_vec()), written: Vec::new() });
+    oauthbearer(&mut conn, &offers, &ir).unwrap();
+    assert_eq!(conn.into_stream().unwrap().written, format!("AUTH OAUTHBEARER\r\n{ir}\r\n").as_bytes());
 }
