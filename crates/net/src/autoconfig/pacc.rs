@@ -197,9 +197,7 @@ pub(super) fn merge(email: &str, found: Option<Found>, settings: &Settings, lega
     // final slash. Promote those same endpoints to the verified PACC policy,
     // but do not replace unrelated legacy DAV addresses or a separate login.
     let matches = |old: &str, new: &str| old.is_empty() || (!new.is_empty() && old.trim_end_matches('/') == new.trim_end_matches('/'));
-    let compatible = c.dav.as_ref().is_none_or(|old| {
-        old.username.is_none() && matches(&old.caldav, &caldav) && matches(&old.carddav, &carddav)
-    });
+    let compatible = c.dav.as_ref().is_none_or(|old| old.username.is_none() && matches(&old.caldav, &caldav) && matches(&old.carddav, &carddav));
     if (!caldav.is_empty() || !carddav.is_empty()) && compatible {
         let dav = DavSettings { caldav, carddav, username: None };
         c.pacc_dav_tls13 = Some(dav.clone());
