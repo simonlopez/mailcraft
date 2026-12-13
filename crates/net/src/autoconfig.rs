@@ -266,7 +266,7 @@ pub fn discover_all(email: &str, rules: &DiscoverRules) -> Option<Found> {
     let traditional = discover_by(email, rules);
     let legacy = traditional.is_some();
     let mut document = None;
-    let jmap = discover_jmap_cached(email, rules, &mut document);
+    let jmap = discover_jmap_cached(email, rules, &mut document, traditional.as_ref());
     let found = with_jmap_candidate(email, traditional, jmap);
     match document.unwrap_or_else(|| pacc::discover(email, rules, &mut crate::dns::lookup, &mut |url| fetch_json(url, true))) {
         Some(settings) => pacc::merge(email, found, &settings, legacy),
@@ -416,7 +416,7 @@ fn probe_jmap(
 /// DNS and domain switches apply. No username, password, cookie or bearer token is sent, and
 /// a failure leaves the existing IMAP/POP/Exchange discovery paths untouched.
 pub fn discover_jmap(email: &str, rules: &DiscoverRules) -> Option<JmapCandidate> {
-    discover_jmap_cached(email, rules, &mut None)
+    discover_jmap_cached(email, rules, &mut None, None)
 }
 
 fn fetch_json(url: &str, pacc: bool) -> Option<crate::http::Response> {
@@ -425,8 +425,13 @@ fn fetch_json(url: &str, pacc: bool) -> Option<crate::http::Response> {
     conn.send(&request).ok()
 }
 
-fn discover_jmap_cached(email: &str, rules: &DiscoverRules, document: &mut Option<Option<pacc::Settings>>) -> Option<JmapCandidate> {
-    discover_jmap_with(email, rules, &mut crate::dns::lookup, &mut fetch_json, &mut jmap_draw, document)
+fn discover_jmap_cached(
+    email: &str,
+    rules: &DiscoverRules,
+    document: &mut Option<Option<pacc::Settings>>,
+    provider: Option<&Found>,
+) -> Option<JmapCandidate> {
+    discover_jmap_with(email, rules, &mut crate::dns::lookup, &mut fetch_json, &mut jmap_draw, document, provider)
 }
 
 fn discover_jmap_with(
@@ -436,6 +441,7 @@ fn discover_jmap_with(
     fetch: &mut impl FnMut(&str, bool) -> Option<crate::http::Response>,
     draw: &mut impl FnMut(u32) -> u32,
     document: &mut Option<Option<pacc::Settings>>,
+    provider: Option<&Found>,
 ) -> Option<JmapCandidate> {
     let (local, domain) = email.trim().rsplit_once('@')?;
     if local.is_empty() || local.contains('@') {
@@ -462,6 +468,28 @@ fn discover_jmap_with(
         let settings = document.get_or_insert_with(|| pacc::discover(email, rules, lookup, &mut |url| fetch(url, true)));
         if let Some(url) = settings.as_ref().and_then(|settings| settings.jmap.as_deref()) {
             return probe_jmap(url, "JMAP PACC", true, &mut |url| fetch(url, true));
+        }
+        // Some providers serve all protocols on the same host but publish only
+        // traditional autoconfig for the email domain. Probe the actual encrypted
+        // mail hosts, not guessed names or arbitrary MX servers. Never send credentials.
+        // An explicit no-service SRV answer has already returned above.
+        if let Some(found) = provider {
+            let config = &found.config;
+            let mut tried = vec![domain];
+            for server in std::iter::once(&config.imap).chain(config.pop.iter()).chain(std::iter::once(&config.smtp)) {
+                if server.security == Security::None {
+                    continue;
+                }
+                let Some(host) = jmap_host(&server.host) else { continue };
+                if tried.contains(&host) {
+                    continue;
+                }
+                let address = jmap_well_known(&host, 443);
+                tried.push(host);
+                if let Some(candidate) = probe_jmap(&address, "JMAP discovered mail host", false, &mut |url| fetch(url, false)) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -532,6 +560,7 @@ mod jmap_discovery_tests {
             },
             &mut |max| max,
             &mut None,
+            None,
         )
         .unwrap();
         assert_eq!(candidate.session_url, "https://mail.example.org:8443/jmap/session");
@@ -565,6 +594,7 @@ mod jmap_discovery_tests {
             },
             &mut |_| 0,
             &mut None,
+            None,
         )
         .unwrap();
         assert_eq!(asked, ["https://bad.example.org/.well-known/jmap", "https://example.org/.well-known/jmap"]);
@@ -607,6 +637,7 @@ mod jmap_discovery_tests {
             },
             &mut |_| 0,
             &mut None,
+            None,
         )
         .unwrap();
         assert_eq!(found.session_url, "https://xn--bcher-kva.example/.well-known/jmap");
@@ -657,12 +688,62 @@ mod jmap_discovery_tests {
             },
             &mut |_| 0,
             &mut None,
+            None,
         )
         .unwrap();
         assert_eq!(found.session_url, "https://mail.example.org/jmap/session");
         assert_eq!(found.source, "JMAP PACC");
         assert!(found.requires_authentication);
         assert_eq!(asked.len(), 3);
+    }
+
+    #[test]
+    fn discovers_jmap_on_the_configured_mail_host_after_domain_discovery_fails() {
+        let email = "alice@example.org";
+        let mut config = AccountConfig::guess(email);
+        config.imap = ServerConfig { host: "mail.provider.example".into(), port: 993, security: Security::Tls };
+        config.smtp = ServerConfig { host: "mail.provider.example".into(), port: 465, security: Security::Tls };
+        let provider = Found { config, source: "provider autoconfig".into() };
+        let body = serde_json::json!({"capabilities": {(JMAP_CORE): {}, (JMAP_MAIL): {}}}).to_string().into_bytes();
+        let mut asked = Vec::new();
+        let candidate = discover_jmap_with(
+            email,
+            &DiscoverRules::default(),
+            &mut |_, _| Vec::new(),
+            &mut |url, strict| {
+                assert!(!strict);
+                asked.push(url.to_string());
+                match url {
+                    "https://example.org/.well-known/jmap" => None,
+                    "https://mail.provider.example/.well-known/jmap" => Some(redirect("/jmap/session")),
+                    "https://mail.provider.example/jmap/session" => Some(Response { status: 200, body: body.clone(), ..Response::default() }),
+                    _ => panic!("unexpected probe"),
+                }
+            },
+            &mut |_| 0,
+            &mut None,
+            Some(&provider),
+        )
+        .unwrap();
+        assert_eq!(candidate.session_url, "https://mail.provider.example/jmap/session");
+        assert_eq!(candidate.source, "JMAP discovered mail host");
+        let merged = with_jmap_candidate(email, Some(provider.clone()), Some(candidate)).unwrap();
+        assert_eq!(merged.config.jmap.as_deref(), Some("https://mail.provider.example/jmap/session"));
+        assert_eq!(merged.config.imap, provider.config.imap);
+        assert_eq!(asked.len(), 3);
+
+        assert!(
+            discover_jmap_with(
+                email,
+                &DiscoverRules::default(),
+                &mut |_, _| vec![srv(0, 0, 0, "")],
+                &mut |_, _| panic!("explicit no-service must not probe the mail host"),
+                &mut |_| 0,
+                &mut None,
+                Some(&provider),
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -676,6 +757,7 @@ mod jmap_discovery_tests {
                 &mut |_, _| panic!("domain disabled"),
                 &mut |_| 0,
                 &mut None,
+                None,
             )
             .is_none()
         );
@@ -687,6 +769,7 @@ mod jmap_discovery_tests {
                 &mut |_, _| panic!("service explicitly unavailable"),
                 &mut |_| 0,
                 &mut None,
+                None,
             )
             .is_none()
         );
@@ -698,6 +781,7 @@ mod jmap_discovery_tests {
                 &mut |_, _| panic!("invalid domain"),
                 &mut |_| 0,
                 &mut None,
+                None,
             )
             .is_none()
         );
