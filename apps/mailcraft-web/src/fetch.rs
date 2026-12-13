@@ -78,12 +78,21 @@ async fn fetch_response(request: &web_sys::Request) -> Result<web_sys::Response>
     answer.dyn_into().map_err(|e| Error::Protocol(js(&e)))
 }
 
-/// Probe a well-known URL without cookies, authorization or redirects. A 401 is
-/// only a candidate when CORS exposes a compatible Basic challenge. If the browser
-/// hides the header or a redirect, the user can still type the final URL manually.
-pub async fn probe_jmap(url: &str) -> Result<bool> {
-    let req = request("GET", url, [("Accept", "application/json")], &[], (Some(web_sys::RequestCache::NoStore), false, true))?;
+/// Probe a well-known URL without cookies or authorization. Allow the browser's
+/// bounded redirect handling for this anonymous request (Stalwart redirects to
+/// /jmap/session), but retain only its final HTTPS URL for explicit approval.
+/// Authenticated requests still refuse redirects.
+pub async fn probe_jmap(url: &str) -> Result<Option<String>> {
+    let req = request("GET", url, [("Accept", "application/json")], &[], (Some(web_sys::RequestCache::NoStore), false, false))?;
     let resp = fetch_response(&req).await?;
+    let final_url = mailcraft_jmap::Url::parse(&resp.url())?;
+    if !final_url.https || final_url.full().len() > 2048 || mailcraft_jmap::url::ascii_hostname(&final_url.host).is_none() {
+        if let Some(body) = resp.body() {
+            let _ = body.cancel();
+        }
+        return Ok(None);
+    }
+    let address = final_url.full();
     if resp.status() == 401 {
         let auth = resp.headers().get("WWW-Authenticate").ok().flatten().unwrap_or_default();
         if let Some(body) = resp.body() {
@@ -91,16 +100,16 @@ pub async fn probe_jmap(url: &str) -> Result<bool> {
         }
         // Accept an unambiguous leading Basic challenge; never mistake a quoted
         // parameter of another scheme for Basic.
-        return Ok(auth.split_ascii_whitespace().next().is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic")));
+        return Ok(auth.split_ascii_whitespace().next().is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic")).then_some(address));
     }
     if resp.status() != 200 {
         if let Some(body) = resp.body() {
             let _ = body.cancel();
         }
-        return Ok(false);
+        return Ok(None);
     }
     let answer = read_response(resp, 1 << 20).await?;
-    Ok(mailcraft_jmap::discovery::looks_like_mail_session(&answer.body))
+    Ok(mailcraft_jmap::discovery::looks_like_mail_session(&answer.body).then_some(address))
 }
 
 async fn read_response(resp: web_sys::Response, max: usize) -> Result<Response> {

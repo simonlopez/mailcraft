@@ -624,10 +624,10 @@ async fn discover_jmap(sh: Rcs, email: String, rules: DiscoverRules) {
     let mut config = None;
     if rules.domain
         && let Some(url) = mailcraft_jmap::discovery::well_known(&email)
-        && crate::fetch::probe_jmap(&url).await.is_ok_and(|found| found)
+        && let Ok(Some(session)) = crate::fetch::probe_jmap(&url).await
     {
         let mut found = AccountConfig::guess(&email);
-        found.jmap = Some(url);
+        found.jmap = Some(session);
         config = Some(Box::new(found));
     }
     let source = if config.is_some() { "JMAP well-known".into() } else { String::new() };
